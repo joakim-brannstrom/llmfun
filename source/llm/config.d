@@ -48,6 +48,7 @@ private string composeAgentMdRagPointer(string topic) @safe pure {
 struct RagDatabaseConfig {
     Path path;
     string description;
+    bool inMemory;
 }
 
 enum PathCategory {
@@ -1700,6 +1701,12 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
                 throw new Exception("rag 'description' must be a string");
             }
         }
+        if ("inMemory" in elem) {
+            auto memoryVal = elem["inMemory"];
+            if (memoryVal.type != JSONType.true_ && memoryVal.type != JSONType.false_) {
+                throw new Exception("rag 'inMemory' must be a boolean");
+            }
+        }
     }
 
     logger.trace("apply config start: " ~ ConfigT.stringof);
@@ -1727,8 +1734,9 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
                             validateRagDatabase(elem);
                             string path = elem["path"].str;
                             string desc = elem["description"].str;
+                            bool inMemory = "inMemory" in elem && elem["inMemory"].boolean;
                             __traits(getMember, conf, llmMemberName) = RagDatabaseConfig(path.Path,
-                                    desc);
+                                    desc, inMemory);
                         } else static if (is(Type == RagDatabaseConfig[][string])) {
                             foreach (key, ref JSONValue dbs; json[yamlKey].object) {
                                 RagDatabaseConfig[] configs;
@@ -1736,7 +1744,8 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
                                     validateRagDatabase(db);
                                     string path = db["path"].str;
                                     string desc = db["description"].str;
-                                    configs ~= RagDatabaseConfig(path.Path, desc);
+                                    bool inMemory = "inMemory" in db && db["inMemory"].boolean;
+                                    configs ~= RagDatabaseConfig(path.Path, desc, inMemory);
                                 }
                                 __traits(getMember, conf, llmMemberName)[key] = configs;
                             }
@@ -4052,6 +4061,25 @@ codeModels:
     assert(model.toolBroker.groups.get["workarea"].tools == [
         "readFile", "listDirectory"
     ], "model groups must parse: " ~ model.toolBroker.groups.get["workarea"].tools.to!string);
+}
+
+@("ragPrimary inMemory parses explicitly")
+unittest {
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    auto tmpDir = buildPath("llmfun_test", "config_rag_inmemory");
+    mkdirRecurse(tmpDir);
+    scope (exit)
+        rmdirRecurse(tmpDir);
+    auto tmpFile = buildPath(tmpDir, "test.yaml");
+    File(tmpFile, "w").write(`ragPrimary:
+  path: ignored-memory
+  description: memory primary
+  inMemory: true
+`);
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)));
+    assert(conf.ragPrimary.inMemory, "ragPrimary.inMemory must parse as true");
 }
 
 @("absent toolBroker keys keep the struct defaults") unittest {

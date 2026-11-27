@@ -8,6 +8,9 @@
 tags
 *.swp
 
+# sqlite artifact from a test that opens ':memory:' as a path
+:memory:
+
 # dlang
 build/
 .dub
@@ -22,6 +25,9 @@ target/
 
 # python
 *.pyc
+
+# test output (llm.test_util testArea scratch copies)
+llmfun_test/
 
 dub.selections.json
 llmfun/workarea

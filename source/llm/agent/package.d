@@ -28,6 +28,7 @@ import llm.config;
 import llm.metric.feedback : FeedbackEngine;
 import llm.metric.monitor : MetricMonitor, ToolCallEvent, brokerEvent;
 import llm.query : LlmRequester;
+import llm.rag.access : RagAccess;
 import llm.rag.rag : RAG;
 import llm.skill : SkillManager, makeSkillManager;
 import llm.summary_agent;
@@ -62,6 +63,9 @@ class Agent : IBasicAgent {
         int continueStrikes;
 
         AgentContext toolCtx;
+        bool taskDone_;
+        string taskDoneMessage_;
+        bool waitingForVisionResponse;
 
         // Armed by syncContextFromChat after a session load/change: the context
         // size is then a pessimistic approximation (chars / ApproxTokenSize) and
@@ -75,12 +79,9 @@ class Agent : IBasicAgent {
     private {
         LlmRequester rq;
         string modelName_;
-        RAG rag;
         SummaryAgent summary;
         FeedbackEngine feedbackEngine;
         IStreamCallback streamCallback;
-        bool taskDone_;
-        string taskDoneMessage_;
         long contextSize_;
         LlmConfig conf;
 
@@ -91,7 +92,6 @@ class Agent : IBasicAgent {
         ReFilter toolFilter;
 
         string[] neverHideTools_;
-        bool waitingForVisionResponse;
         ServerStat prevStat;
 
         // Invoked with the freshly resolved (global + per-model) config on
@@ -110,15 +110,15 @@ class Agent : IBasicAgent {
         this(name, llmConf, makeSkillManager(llmConf), monitor, rag, filter);
     }
 
-    this(string name, LlmConfig llmConf, SkillManager mgr, MetricMonitor monitor,
-            RAG rag, ReFilter filter) {
+    this(R)(string name, LlmConfig llmConf, SkillManager mgr,
+            MetricMonitor monitor, R rag, ReFilter filter)
+            if (is(R == typeof(null)) || is(R : RAG) || is(R : RagAccess)) {
         import llm.tool_call : getFunctions;
         import llm.tool_call.broker : BrokerState, filterRegFunctions, hiddenNeverHideTools;
 
         this.name = name;
         this.conf = llmConf;
         this.monitor = monitor;
-        this.rag = rag;
         this.toolFilter = filter;
         this.toolCtx = new AgentContext(llmConf, rag, monitor);
         toolCtx.setSkillManager(mgr);
@@ -477,15 +477,11 @@ class Agent : IBasicAgent {
             compressNudgeSent = false;
         }
 
-        // Stamp the owning session into any checkpoint this compression
-        // fires. The agent-internal compress paths (the requestCompression
-        // tool, the automatic threshold compression in runToCompletion) never
-        // went through AgentApp.doCompress, the only place that used to set
-        // the id, so their checkpoints carried an empty session id and the
-        // dialogue indexer refused every one of them - no session database
-        // was ever created. The tool context knows the owning session for
-        // the whole process lifetime, and pooled agents carry it in their
-        // own conf, so stamping here covers every compress path.
+        // Stamp the owning session into any checkpoint this compression fires. The compress paths
+        // that run here (requestCompression, automatic threshold, turn-start and forced compaction)
+        // reach the summarizer without a per-call session id, and the dialogue indexer refuses a
+        // checkpoint with an empty id. The tool context knows the owning session for the process
+        // lifetime and a pooled agent carries it in its conf, so stamping here covers every path.
         summary.setCheckpointSessionId(toolCtx.currentSessionId());
         // Prune scan: the intact pre-compression chat is the
         // usage corpus. Runs after the early-return gate, before summary.compress
@@ -541,14 +537,15 @@ Continue your work from where you left off.";
         summary.addCheckpointListener(listener);
     }
 
-    /// Public accessor for the tool context (needed by app_agent to inject the DialogueIndex after construction).
+    /// Public accessor for the tool context (used by the agent's resource
+    /// factory to wire the dialogue and reasoning indices before the first run).
     AgentContext toolContext() {
         return toolCtx;
     }
 
     // Set the session id stamped into each checkpoint event. Call sites that
-    // know the owning session (doCompress: activeSession.id) set it before
-    // compressing; pool callbacks set their own or leave "". The dialogue
+    // know the owning session stamp it before compressing (the agent's load
+    // and run paths); pool callbacks set their own or leave "". The dialogue
     // indexer refuses checkpoints with an empty or invalid sessionId.
     void setCompressionCheckpointSessionId(string sessionId) {
         summary.setCheckpointSessionId(sessionId);
@@ -557,119 +554,10 @@ Continue your work from where you left off.";
     /// Run the agent until completion (no more tool calls, no more thinking needed)
     override ProcessResult runToCompletion(void delegate(ProcessResult) step = null,
             SummaryAgent.ProgressCallback compressCallback = null, bool delegate() interrupt = null) @trusted {
-        taskDone_ = false;
-        taskDoneMessage_ = null;
-        ProcessResult result;
+        import llm.agent.run_driver : AgentRunDriver;
 
-        bool keepRunning;
-
-        ProcessResult.Status lastStatus = ProcessResult.Status.unknownFailure;
-
-        size_t consecutiveSameStatus;
-        immutable MaxConsecutiveSameStatus = 3;
-        size_t consecutiveNoToolCallOk;
-        immutable MaxConsecutiveNoToolCallOk = 5;
-
-        void resetStrikes() {
-            keepReasoningStrikes = 0;
-            continueStrikes = 0;
-        }
-
-        resetStrikes();
-
-        do {
-            result = this.process(interrupt);
-            if (step)
-                step(result);
-            if (taskDone_ || (interrupt && interrupt()))
-                break;
-            keepRunning = result.hasToolCall;
-
-            final switch (result.status) with (ProcessResult.Status) {
-            case ok:
-                if (!result.hasToolCall && waitingForVisionResponse) {
-                    waitingForVisionResponse = false;
-                    keepRunning = true;
-                    resetStrikes;
-                } else if (!result.hasToolCall) {
-                    // No tool call: continue the turn via the configurable
-                    // recovery ladder
-                    if (!addEscalatedNudge(NudgeKind.recovery)) {
-                        result.status = ProcessResult.Status.agentStuckInLoop;
-                        keepRunning = false;
-                        break;
-                    }
-                    keepRunning = true;
-                } else {
-                    // ok WITH tool calls
-                    keepRunning = true;
-                    resetStrikes;
-                }
-                break;
-            case needCompression:
-                this.compress(force: true, callback: compressCallback);
-                keepRunning = true;
-                resetStrikes;
-                break;
-            case unknownFailure:
-                keepRunning = false;
-                break;
-            case retryLater:
-                keepRunning = true;
-                break;
-            case networkFailure:
-                keepRunning = false;
-                break;
-            case needMoreThinking:
-                if (!addEscalatedNudge(NudgeKind.keepReasoning)) {
-                    result.status = ProcessResult.Status.agentStuckInLoop;
-                    keepRunning = false;
-                    break;
-                }
-                keepRunning = true;
-                break;
-            case agentStuckInLoop:
-                // unreachable: the only place this status is set is inside this
-                // very switch (ladder exhaustion), which ends the turn in the
-                // same pass (keepRunning = false).
-                keepRunning = false;
-            }
-
-            // Safety check: detect stuck loops
-            if (result.status == lastStatus && result.status != ProcessResult.Status.ok) {
-                consecutiveSameStatus++;
-                if (consecutiveSameStatus > MaxConsecutiveSameStatus) {
-                    logger.warningf("Agent stuck in loop with status %s after %s iterations, breaking",
-                            result.status, consecutiveSameStatus);
-                    result.status = ProcessResult.Status.agentStuckInLoop;
-                    keepRunning = false;
-                }
-            } else {
-                lastStatus = result.status;
-                consecutiveSameStatus = 1;
-            }
-            // Safety check: detect LLM failing to call tools (continue spam loop)
-            if (result.status == ProcessResult.Status.ok && !result.hasToolCall) {
-                consecutiveNoToolCallOk++;
-                if (consecutiveNoToolCallOk > MaxConsecutiveNoToolCallOk) {
-                    logger.warningf("Agent stuck in continue loop without tool calls after %s iterations, breaking",
-                            consecutiveNoToolCallOk);
-                    result.status = ProcessResult.Status.agentStuckInLoop;
-                    keepRunning = false;
-                }
-            } else {
-                consecutiveNoToolCallOk = 0;
-            }
-
-            if (needCompression || toolCtx.agentCompressionRequest) {
-                // compress at the end because it could be filled with junk
-                this.compress(callback: compressCallback);
-            } else {
-                addCompressionNudge();
-            }
-        }
-        while (keepRunning);
-        return result;
+        auto driver = new AgentRunDriver(this);
+        return driver.runToCompletion(step, compressCallback, interrupt);
     }
 
     /// Get the text content of the last assistant message

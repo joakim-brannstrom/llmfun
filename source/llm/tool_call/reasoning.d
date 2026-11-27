@@ -74,13 +74,12 @@ struct QueryReasoningHistoryParams {
     if (ri is null)
         return ExecuteFuncResult("error: reasoning index not available", false);
 
-    // The agent's RAG embedder supplies the model/dimensions for the read-only
-    // DB open and embeds the vector query (same as the dialogue tool).
+    // The indexing worker's embedder is never used for this synchronous query.
     auto ragCtx = cast(RAGContext) baseCtx;
-    if (ragCtx is null || ragCtx.getRAG() is null)
+    if (ragCtx is null || ragCtx.getRagAccess() is null)
         return ExecuteFuncResult("error: RAG not available", false);
 
-    auto result = ri.query(ragCtx.getRAG().embedder, SessionId(sid),
+    auto result = ragCtx.getRagAccess().queryReasoning(ri, SessionId(sid),
             params.textQuery.cleanFts5, params.vectorQuery, params.topK, params.maxTurnAge);
 
     if (!result.hasHistory) {

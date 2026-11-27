@@ -1,6 +1,6 @@
 # Slash Commands in llmfun
 
-llmfun's agent mode supports slash commands (`/help`, `/quit`, `/model`, `/plan`, ...). They are implemented as a delegate-based command registry inside the `llm.app_agent` package, with per-group command modules and a public plugin API that lets code outside the package register its own commands.
+The interactive `llmfun agent` command supports slash commands (`/help`, `/quit`, `/model`, `/plan`, ...). They are implemented as a delegate-based command registry inside the `llm.app_agent` package, with per-group command modules and a public plugin API that lets code outside the package register its own commands. The registry and its dispatch live on the shell; the stateful work belongs to the `AgentActor`.
 
 ---
 
@@ -21,7 +21,7 @@ llmfun's agent mode supports slash commands (`/help`, `/quit`, `/model`, `/plan`
 - [Visibility Rules](#visibility-rules)
 - [Cross-Cutting Behavior](#cross-cutting-behavior)
   - [Pending-Delete Rule](#pending-delete-rule)
-  - [Input Strip Asymmetry](#input-strip-asymmetry)
+  - [Input Normalization](#input-normalization)
   - [Stop Reachability](#stop-reachability)
 - [Trust Model](#trust-model)
 - [Testing](#testing)
@@ -46,15 +46,18 @@ The pre-refactor implementation was an `if-else if` chain on the query string in
 
 ```
 source/llm/app_agent/
-├── package.d            # AgentApp + appMain (module llm.app_agent)
-├── slash.d              # Registry machinery + plugin API
-├── slash_core.d         # /help /quit /q /exit /stop /compact /debug
-├── slash_session.d      # /sessions /switch /new /rename /delete /clear (+ delete state machine)
-├── slash_model.d        # /model
-├── slash_pipeline.d     # /plan /code
-├── slash_skills.d       # /skills /refresh-agent-md
-├── ui.d                 # UiMessenger + stream updaters
-└── tests.d              # Golden help test + built-in surface tests
+|-- package.d            # AgentApp + AppAgentActor + appMain (module llm.app_agent)
+|-- slash.d              # Registry machinery + plugin API
+|-- slash_core.d         # /help /quit /q /exit /stop /continue /c /cont /compact /debug
+|-- slash_session.d      # /sessions /switch /new /rename /delete /clear (+ delete state machine)
+|-- slash_model.d        # /model
+|-- slash_pipeline.d     # /plan /code
+|-- slash_skills.d       # /skills /refresh-agent-md
+|-- actor_command_client.d # Correlated command/result adapter to the AgentActor
+|-- actor_session_host.d # Shell half of the session host: non-active sessions and global state
+|-- pipeline_invocation.d # Synchronous /plan and /code invocation on the shell
+|-- ui.d                 # UiMessenger + stream updaters
+`-- tests.d              # Golden help test + built-in surface tests
 ```
 
 ## Registry Mechanics
@@ -89,6 +92,8 @@ struct SlashCommand {
 - `ArgMode.required` + empty arg -> unknown-command path
 - Duplicate registration (canonical name or alias) -> throws
 
+The registry and dispatch stay on the shell. A handler that needs agent state forwards a typed request instead of reading it: `/model`, `/compact`, `/clear`, `/stop`, `/continue` (`/c`, `/cont`), `/skills` and `/refresh-agent-md` use `ActorCommandClient` (`actor_command_client.d`), while session switch, rename, delete and active metadata use the `ActorSessionHost` in `actor_session_host.d`. The `AgentActor` owns the run, the session commit and the view, and answers with a correlated `CommandResult`; the shell renders it. A waiting-only command completes from its correlated result without creating a run or terminal, and no UI event decides a control result.
+
 ### Help Generation
 
 `helpText()` renders the header plus every command's help lines, sorted stably by `(order asc, registration index asc)`. Registration order is the tiebreak, so two commands with the same `order` keep their registration order.
@@ -105,13 +110,13 @@ Descriptions start at column 22 for usage <= 19 chars; longer usage gets a two-s
 
 | Module | Commands | Orders |
 |--------|----------|--------|
-| `slash_core.d` | help, quit (+q, exit), stop, compact, debug | 10, 20, 30, 40, 140 |
+| `slash_core.d` | help, quit (+q, exit), stop, continue (+c, cont), compact, debug | 10, 20, 30, 30, 40, 140 |
 | `slash_session.d` | sessions, switch, new, rename, delete, clear | 50, 60, 70, 80, 90, 100 |
 | `slash_model.d` | model | 110 |
 | `slash_pipeline.d` | plan, code | 120, 130 |
 | `slash_skills.d` | skills, refresh-agent-md | 150, 160 |
 
-Order is a property of the command, not the file (`/debug` keeps 140 although it lives in the core file). Each group module exposes a package registrar (`registerCoreCommands`, `registerSessionCommands`, ...) invoked by `registerBuiltinCommands` in `slash.d`.
+Order is a property of the command, not the file (`/debug` keeps 140 although it lives in the core file). `/stop` and `/continue` share order 30, so their help order falls back to registration order (`/stop` first). Each group module exposes a package registrar (`registerCoreCommands`, `registerSessionCommands`, ...) invoked by `registerBuiltinCommands` in `slash.d`.
 
 ## Plugin API
 
@@ -168,10 +173,12 @@ does) so they never leak into production or pollute other tests.
 | Scope | Members |
 |-------|---------|
 | Public (plugin contract) | `SlashCommand`, `SlashCommandRegistry`, `SlashArgMode`, `AgentStatus`, `addStartupSlashCommand`, `AgentApp.registerSlashCommand`, `AgentApp.slashCommands()`, `AgentApp.sendChatMessage` |
-| Package (`llm.app_agent` only) | The five group registrars, `AgentApp`'s command-facing members (`llmConf`, `rag`, `monitor`, `agent_`, `sessionStore`, `activeSession`, `pendingDeleteId`, `lastServerStat`, `debugMode`, `conf_`, `uiMsg`, `skillManager_`, `slashCommands_`, `doCompress`, `doListSessions`, `doCreateSession`, `doRenameSession`, `doDeleteSession`, `switchToSession`, `commitActiveSession`, `shortSessionId`, `pickFallbackAfterDelete`, `makeStreamCallback`, `makePipelineStreamCallback`, `printHelp`), `PendingDeleteAction`, `decideDeleteCommand` |
-| Private | `runAgent`, `run`, `oneShotQuery`, `uiTid`, `dispose`, `processChatMessage`, `processResult`, `activateSession`, `sendRuntimeStatus`, `progressCallback`, `sendChatThinkMessage`, `updateRagMemory`, `setupSession` |
+| Package, `AgentApp` (`llm.app_agent` only) | Fields `llmConf`, `dialogueIndex`, `reasoningIndex`, `sessionStore`, `activeSession`, `pendingDeleteId`, `conf_`, `debugMode`, `uiMsg`, `slashCommands_`, `runInFlight`, `actorCommands_`, `actorSessions_`, `pipelineInvocations_`; command/run entry `runAgent`, `printHelp`, `finishDispose`, `acknowledgeAgentStats`, `acknowledgeModelSelection`, `acknowledgeSkillManifest`, `currentSkillManifest`, `installActorCommandClient`, `installActorSessionHost`, `setSessionAckScheduler`, `actorCommandsOrNotify`, `rebuildSystemPrompt`, `changeModel`, `resumeActorTurn`, `forceCompactActor`, `stopActorTurn`, `clearActorChat`, `emitNoticeTyped`, `agentBusy`/`agentReady`, `completePipelineInvocation`, `releasePipelineInvocationInput`; session/sidebar `shortSessionId`, `mapSessionItems`, `sendSessionList`, `onDropReport`, `savePinsEagerly`, the `do*Session` and `doSidebar*` handlers, `switchToSession`; package declarations `PendingDeleteAction`, `decideDeleteCommand` and the five group registrars |
+| Package, `AppAgentActor` (`llm.app_agent` only) | `app`, `dropWorker_`, `prepareActorPipelineRuntime`, `setRecoveryViewPreparation`, `startInitialAgentView`, `setInitialViewPreparation`, `acceptsActorInput` |
+| Public, `AppAgentActor` | `operationalSnapshot()`; actor message handlers and the `TUIListener`/supervisor/recovery overrides are public by D's default and are transport entry points, not plugin API |
+| Private | `AgentApp`: `setupSession`, `sendRuntimeStatus`, `formatSessionDate`. `AppAgentActor`: `startSetup`, `operationalMetricsOrCreate`, `compositionBackends`, `sampleMailboxes`, `watchMainAgentTransport`, `prepareRecoverySupervisor`, `prepareShutdownSupervisor`, `startActorAgentRuntime`, `installActorAgentTransport`, `initialViewAccepted`, `routeRecoveryViewUnavailable`, the stable-resume checkpoint helpers, `finalizeUncomposedRootBackend` |
 
-`package` protection extends to the package tree but not outside it (empirically verified); the promotion table is the single reviewed boundary.
+`package` protection extends to the package tree but not outside it (empirically verified). This table names the members that matter for command dispatch, not the whole type surface.
 
 ## Cross-Cutting Behavior
 
@@ -179,16 +186,15 @@ does) so they never leak into production or pollute other tests.
 
 The rule "any input not starting with `/delete` clears `pendingDeleteId`" lives in the dispatcher (`runAgent`), not the registry - it applies to bare queries and unknown commands too. A registered `/delete`-prefixed command is left to its handler; unregistered `/delete`-prefixed typos (`/deletefoo`) clear a stale confirmation before dispatch, matching the pre-refactor chain.
 
-### Input Strip Asymmetry
+### Input Normalization
 
-The interactive receive loop strips queries before dispatch; one-shot mode passes the prompt unstripped. The registry applies interactive (stripped) semantics uniformly, with these documented one-shot edge deltas:
+The TUI sends the composed query, and the shell strips it before dispatch and drops empty input. Slash dispatch therefore always sees stripped input.
 
-- `-p "/plan "` and `-p "/code "`: today run empty pipelines; after the refactor they become "Unknown command" (an improvement).
-- `-p "/switch "` / `-p "/rename "`: today produce a usage error message; after the refactor they become "Unknown command" (cosmetic regression, accepted).
+The one-shot entry (`-p`) never builds the registry: it sends the prompt as one user query to the `AgentActor`. A prompt such as `-p "/plan ..."` is model text, not a pipeline invocation, and no slash command can run in one-shot mode.
 
 ### Stop Reachability
 
-The TUI intercepts only the exact raw string `/stop` (no strip before the comparison). Anything else reaches the agent: `/stop ` with a trailing space (interactive) and one-shot `-p "/stop"` both dispatch to the registered `/stop` handler, which prints the neutral message "assistant: Stop requested.".
+The composer Stop and the exact raw string `/stop` both reach the shell as the typed `/stop` command. The handler signals the process-global stop immediately (an in-flight request and any pipeline observe it) and then submits the correlated `StopTurn`; the actor's result carries the user-facing notice. Any other text reaches the shell as a query, so `/stop ` with a trailing space dispatches to the same handler through the normal strip-then-dispatch path.
 
 ## Trust Model
 

@@ -23,6 +23,8 @@ enum PreviewMaxChars = 25;
 alias SessionId = NamedType!(string, Tag!"SessionId", null, Comparable,
         ForwardStringable, Lengthable);
 
+alias Sha256 = NamedType!(string, Tag!"Sha256", null, Comparable, Lengthable);
+
 /// Regex for valid session ids: YYYYMMDD-HHMMSS-4hex.
 private Regex!char IdPattern;
 
@@ -39,6 +41,7 @@ static this() {
  */
 struct SessionMeta {
     SessionId id; // immutable; == filename (no extension)
+    Sha256 documentRevision;
     string title;
     long createdAt; // unix seconds
     long updatedAt; // unix seconds; bumped on every save

@@ -44,29 +44,44 @@ extern (C) void deinitLlmfunLocalModel() {
     llamaDeinit();
 }
 
+string localModelCacheKey(LocalEmbedConfig local) {
+    import std.conv : text;
+
+    return text(local.modelName, "\0", local.modelPath.toString, "\0",
+            local.chunkSize, "\0", local.nBatch, "\0", local.uBatch, "\0",
+            local.cpuThreads, "\0", local.cpuThreadsBatch, "\0", cast(int) local.mode);
+}
+
+Embedder constructLlamaEmbedder(LocalEmbedConfig local, Model context, int smallTokenSize = 0) {
+    import llm.local.llama_embedder : LlamaEmbedder;
+
+    scope (failure)
+        context.destroy();
+    return new LlamaEmbedder(local, context, destroyModel: true, smallTokenSize: smallTokenSize);
+}
+
 Embedder createLocalEmbedder(EmbedConfig config) {
     return config.match!((RemoteEmbedConfig _) => null, // not our type
             (LocalEmbedConfig local) {
-        import llm.llama.model : Model, LlamaParams, contextEmbedding, applyMode;
-        import llm.local.llama_embedder : LlamaEmbedder;
+        import llm.llama.model : LlamaParams, contextEmbedding, applyMode;
 
         createEmbedder.lock_nothrow();
         scope (exit)
             createEmbedder.unlock_nothrow();
 
-        if (auto m = getModel(local.modelName)) {
-            return new LlamaEmbedder(local, new Model(m), destroyModel: true);
+        const cacheKey = localModelCacheKey(local);
+        auto base = getModel(cacheKey);
+        if (base is null) {
+            auto params = contextEmbedding(LlamaParams.make(), ctxSize: cast(uint) local.chunkSize,
+                nBatch: cast(uint) local.nBatch,
+                uBatch: cast(uint) local.uBatch, threads: cast(int) local.cpuThreads,
+                threadsBatch: cast(int) local.cpuThreadsBatch);
+            params = params.applyMode(local.mode);
+            base = new Model(local.modelPath, params);
+            addModel(cacheKey, base);
         }
 
-        auto params = contextEmbedding(LlamaParams.make(), ctxSize: cast(uint) local.chunkSize, nBatch: cast(
-            uint) local.nBatch, uBatch: cast(uint) local.uBatch, threads: cast(int) local.cpuThreads,
-            threadsBatch: cast(int) local.cpuThreadsBatch);
-        params = params.applyMode(local.mode);
-
-        auto model = new Model(local.modelPath, params);
-        addModel(local.modelName, model);
-
-        return new LlamaEmbedder(local, model, destroyModel: false);
+        return constructLlamaEmbedder(local, new Model(base));
     });
 }
 
@@ -150,4 +165,51 @@ void llamaDeinit() nothrow {
         }
     }
     models = null;
+}
+
+version (unittest) {
+    import core.sync.condition : Condition;
+    import core.sync.mutex : Mutex;
+    import core.thread : Thread;
+    import std.algorithm : canFind;
+    import std.exception : collectException;
+    import std.process : environment;
+
+    import llm.common.embedder : EmbedError;
+
+    private final class LocalEmbedPairGate {
+        private Mutex mutex;
+        private Condition changed;
+        private size_t arrivals;
+        private bool released;
+
+        this() {
+            mutex = new Mutex;
+            changed = new Condition(mutex);
+        }
+
+        void awaitPair() {
+            synchronized (mutex) {
+                ++arrivals;
+                if (arrivals == 2) {
+                    released = true;
+                    changed.notifyAll();
+                }
+            }
+            synchronized (mutex) {
+                while (!released)
+                    changed.wait();
+            }
+        }
+    }
+
+    private float[] embedded(Embedder owner, string text) {
+        return owner.embedQuery(text).match!((float[] values) {
+            assert(values.length > 0);
+            return values.dup;
+        }, (EmbedError error) {
+            assert(false, error.errorMsg);
+            return float[].init;
+        });
+    }
 }

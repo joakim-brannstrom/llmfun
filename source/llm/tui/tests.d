@@ -19,11 +19,15 @@ module llm.tui.tests;
 import core.sync : Condition, Mutex;
 import std.datetime : Duration, SysTime, Clock, dur;
 import std.logger;
+import std.sumtype : match;
 
 import my.actor.registration : implActor;
 import my.actor;
-import my.path : Path;
+import my.path : AbsolutePath, Path;
 
+import llm.agent.protocol;
+import llm.app_agent.actor_command_client;
+import llm.dragdrop : DropWorker;
 import llm.session : SessionId;
 import llm.tui;
 import llm.utility : clearStopAgent, isStopAgentTriggered;
@@ -56,6 +60,14 @@ private final class FiredLatch {
     }
 }
 
+private final class TuiRecordingRequestPort : AgentRequestPort {
+    AgentRequest[] sent;
+
+    override void send(AgentRequest request) {
+        sent ~= request;
+    }
+}
+
 private class RecordingTUIListener : TUIListener {
     private FiredLatch latch;
     // Call records. The manual-drive tests dispatch and read them on the
@@ -70,6 +82,9 @@ private class RecordingTUIListener : TUIListener {
     SessionId[] clones;
     int terminated;
     string startupFailure;
+    long[] dropChipIds;
+    AbsolutePath[] dropPaths;
+    void delegate(string) onUserQuery;
 
     this(FiredLatch l) {
         latch = l;
@@ -77,6 +92,13 @@ private class RecordingTUIListener : TUIListener {
 
     void userQuery(string s) {
         queries ~= s;
+        if (onUserQuery !is null)
+            onUserQuery(s);
+    }
+
+    void drop(long chipId, AbsolutePath path) {
+        dropChipIds ~= chipId;
+        dropPaths ~= path;
     }
 
     void sessionSelect(SessionId id) {
@@ -244,7 +266,7 @@ private final class TuiDriveFixture {
         // 3-arg ctor: raw C state (owned once by `ui`), no backend, so the
         // C render path no-ops (headless).
         actor = new TextUserInterfaceActor(TypedAddress!TUIListener(dListener.address.lock),
-                Path.init, 80, tuiCreateState());
+                Path.init, 80, tuiCreateState(), 0, [], TypedAddress!DropWorker.init);
         dActor = new DrivenActor!TextUserInterfaceActor(actor);
 
         // Bootstrap: onSpawn queues the first continuation tick AND the
@@ -298,22 +320,79 @@ unittest {
     f.teardown();
 }
 
-@("TUI actor: /stop handling")
+@("actor-command TUI stop controls reach the correlated adapter")
 unittest {
-    auto f = new TuiDriveFixture();
+    import std.conv : to;
 
-    clearStopAgent(); // normalize the process-wide flag before asserting
+    import llm.test_util : lockGlobalStopTest, unlockGlobalStopTest;
+
+    auto f = new TuiDriveFixture(true);
+    scope (exit)
+        f.teardown();
+    auto port = new TuiRecordingRequestPort;
+    string[] notices;
+    ActorCommandCallbacks callbacks;
+    callbacks.notice = (string notice) { notices ~= notice; };
+    auto client = new ActorCommandClient(port, WeakAddress.init, callbacks, "tui-stop-test");
+    auto turnRequestId = client.startTurn("work");
+    client.commandResult(CommandResult(turnRequestId, CommandResultKind.accepted));
+
+    string[] stopRequestIds;
+    f.listener.onUserQuery = (string query) {
+        assert(query == "/stop");
+        stopRequestIds ~= client.stopTurn();
+    };
+    // The stop flag is process-wide: serialize against the other tests that
+    // use it while this test's window is open.
+    lockGlobalStopTest();
+    scope (exit)
+        unlockGlobalStopTest();
+
+    clearStopAgent();
+    scope (exit)
+        clearStopAgent();
+    void frame() {
+        f.actor.uiTick();
+        f.dListener.process();
+    }
+
+    f.actor.uiMsg(UiRuntimeStatus(TuiPhase.thinking, "x"));
     f.actor.ui.query_ = "/stop";
-    f.drive();
+    frame();
+    assert(stopRequestIds.length == 1, "after typed stop: " ~ stopRequestIds.length.to!string);
+    f.actor.uiAgentReady();
+    tuiRequestCancel(f.actor.state);
+    frame();
+    assert(stopRequestIds.length == 2, "after composer cancel: " ~ stopRequestIds.length.to!string);
+    f.actor.uiAgentReady();
+    f.actor.ui.query_ = "/stop";
+    tuiRequestCancel(f.actor.state);
+    frame();
+    assert(stopRequestIds.length == 3,
+            "after simultaneous controls: " ~ stopRequestIds.length.to!string);
 
-    // /stop is consumed locally: nothing reaches the listener, the
-    // stop-agent flag is raised and the status line tells the user.
-    assert(f.listener.queries.length == 0, "/stop must not be forwarded");
-    assert(isStopAgentTriggered(), "/stop must raise the stop-agent flag");
-    assert(f.actor.ui.runtimeStatus_.detail == "Stopping agent");
-    assert(f.actor.ui.runtimeStatus_.phase == TuiPhase.waiting);
-    clearStopAgent(); // hygiene: do not leak the flag into other tests
-    f.teardown();
+    assert(f.listener.queries == ["/stop", "/stop", "/stop"], f.listener.queries.to!string);
+    assert(port.sent.length == 4, port.sent.length.to!string);
+    assert(stopRequestIds.length == 3, stopRequestIds.length.to!string);
+    foreach (request; port.sent[1 .. $])
+        request.match!((StopTurn command) {
+            assert(command.runId == turnRequestId ~ "-run");
+        }, (_) => assert(false));
+    assert(f.actor.ui.runtimeStatus_.detail == "x");
+    assert(!isStopAgentTriggered());
+
+    foreach (requestId; stopRequestIds)
+        client.commandResult(CommandResult(requestId, CommandResultKind.accepted));
+    assert(notices == [
+        "harness: Stop requested", "harness: Stop requested",
+        "harness: Stop requested"
+    ]);
+    assert(f.actor.ui.runtimeStatus_.detail == "x");
+
+    f.listener.onUserQuery = (string query) { assert(query == "ordinary"); };
+    f.actor.ui.query_ = "ordinary";
+    f.drive();
+    assert(port.sent.length == 4);
 }
 
 @("TUI actor: session action forwarding")

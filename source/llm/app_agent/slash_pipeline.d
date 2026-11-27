@@ -1,18 +1,54 @@
 /// Pipeline slash commands: /plan and /code.
-/// Self-contained pipeline dispatch (System Designer → Implementation
-/// Planner for /plan; Coder → Code Reviewer loop for /code. Both are `SlashArgMode.required` — bare `/plan`/`/code` take the
-/// unknown-command path; the handler receives the raw unstripped arg.
+/// Self-contained pipeline dispatch (System Designer -> Implementation
+/// Planner for /plan; Coder -> Code Reviewer loop for /code. Both are `SlashArgMode.required` -
+/// bare `/plan`/`/code` take the unknown-command path, and the handler receives the raw unstripped arg.
 module llm.app_agent.slash_pipeline;
 
-import std.conv : text;
 import std.functional : toDelegate;
 
 import llm.app_agent; // AgentApp (cyclic package import, same pattern as slash.d)
+import llm.app_agent.pipeline_invocation;
 import llm.app_agent.slash;
 import llm.coder : runCoderPipeline;
-import llm.pipeline : prettyPrint;
+import llm.pipeline : PipelineResult, prettyPrint;
 import llm.plan : runPlanPipeline;
-import llm.utility : isStopAgentTriggered;
+import llm.utility : isStopAgentTriggered, stopAgent;
+
+/// One synchronous pipeline invocation, where the graph itself runs unchanged on invocation-local resources.
+/// The shell owns only the actor display transport: park, acknowledged start, fence before close, restore.
+private AgentStatus runPipeline(ref AgentApp app, string query, PipelineGraph graph, bool coder) {
+    app.agentBusy();
+    scope (exit)
+        app.agentReady();
+    auto invocation = app.pipelineInvocations_ is null
+        ? null : app.pipelineInvocations_.create(query, graph, toDelegate(&stopAgent));
+    if (invocation is null) {
+        app.sendChatMessage("error: pipeline invocation transport is unavailable");
+        return AgentStatus.active;
+    }
+
+    app.pipelineInvocationActive_ = true;
+    app.actorPipelineDisplayActive_ = true;
+    PipelineInvocationResult outcome;
+    scope (exit) {
+        if (outcome.closed)
+            app.completePipelineInvocation();
+    }
+    outcome = invocation.run(() => isStopAgentTriggered, () {
+        app.sendChatMessage(coder
+            ? "assistant: Running coder pipeline: %s" : "assistant: Running plan pipeline: %s",
+            query);
+    }, (PipelineResult result) {
+        if (coder && result.wasInterrupted) {
+            app.sendChatMessage("assistant: Pipeline interrupted by user.");
+            return;
+        }
+        app.sendChatMessage(coder ? "assistant: " ~ prettyPrint(result) : prettyPrint(result));
+    });
+    if (outcome.error.length != 0)
+        app.sendChatMessage("error: %s", outcome.error);
+    return AgentStatus.active;
+}
 
 package void registerPipelineCommands(ref SlashCommandRegistry registry) {
     auto ignore = registry.register(SlashCommand("plan", [], [
@@ -23,73 +59,12 @@ package void registerPipelineCommands(ref SlashCommandRegistry registry) {
     ], SlashArgMode.required, 130, toDelegate(&codeHandler)));
 }
 
-/// `/plan <arg>`: run the plan pipeline (System Designer → Implementation
-/// Planner). `arg` is the raw remainder after "/plan " (registry
-/// tokenization, no strip — the required rule supplies the empty-arg guard).
 private AgentStatus planHandler(ref AgentApp app, string arg) {
-    app.uiMsg.pipelineClear;
-    auto q = arg;
-    bool interrupted;
-    // The display-only turn opens BEFORE the run's notices so they
-    // attach to it (a notice targets the store's newest turn).
-    if (app.uiMsg.isActive())
-        app.openPipelineTurnTyped(q);
-    // The close bracket registers immediately after the open (a throw in
-    // between must not strand the turn Running on the wire with /c's
-    // displaced context lost), and the failure scope runs FIRST (reverse
-    // registration order): the flag is set before the close reads it.
-    scope (exit) {
-        // Close on every exit (the run-exit bracket discipline), BEFORE the
-        // ready edge crosses - runAgent closes the turn (emitRunEndedTyped)
-        // before its unwinding releases the composer, so the pipeline
-        // brackets keep the same order. The result notice is already in
-        // the turn when the scope unwinds.
-        if (app.uiMsg.isActive())
-            app.closePipelineTurnTyped(interrupted);
-        app.agentReady();
-    }
-    scope (failure)
-        interrupted = true; // an exceptional exit is an interrupted run
-    app.sendChatMessage("assistant: Running plan pipeline: %s", q);
-    app.agentBusy();
-    auto result = runPlanPipeline(q, app.llmConf, app.rag, app.monitor, () {
-        return isStopAgentTriggered;
-    }, app.llmConf.toolFilter.to(), app.makePipelineStreamCallback);
-    interrupted = result.wasInterrupted;
-    app.sendChatMessage(prettyPrint(result));
-    return AgentStatus.active;
+    return runPipeline(app, arg, &runPlanPipeline, false);
 }
 
-/// `/code <arg>`: run the coder pipeline (Coder → Code Reviewer loop).
-/// Checks `result.wasInterrupted` and emits an interrupted message — the plan
-/// branch never checked it (both branches feed the same flag to the
-/// display-only turn's close; only the message stays /code-only).
 private AgentStatus codeHandler(ref AgentApp app, string arg) {
-    app.uiMsg.pipelineClear;
-    auto q = arg;
-    bool interrupted;
-    // Same display-only turn bracket as /plan (planHandler's comment).
-    if (app.uiMsg.isActive())
-        app.openPipelineTurnTyped(q);
-    scope (exit) {
-        if (app.uiMsg.isActive())
-            app.closePipelineTurnTyped(interrupted);
-        app.agentReady();
-    }
-    scope (failure)
-        interrupted = true; // an exceptional exit is an interrupted run
-    app.sendChatMessage("assistant: Running coder pipeline: %s", q);
-    app.agentBusy();
-    auto result = runCoderPipeline(q, app.llmConf, app.rag, app.monitor, () {
-        return isStopAgentTriggered;
-    }, app.llmConf.toolFilter.to(), app.makePipelineStreamCallback);
-    interrupted = result.wasInterrupted;
-    if (result.wasInterrupted) {
-        app.sendChatMessage("assistant: Pipeline interrupted by user.");
-        return AgentStatus.active;
-    }
-    app.sendChatMessage(i"assistant: $(prettyPrint(result))".text);
-    return AgentStatus.active;
+    return runPipeline(app, arg, &runCoderPipeline, true);
 }
 
 @("bare /plan and /code take the unknown-command path, and the help lines render in order")
@@ -105,14 +80,11 @@ unittest {
     registerPipelineCommands(reg);
 
     // SlashArgMode.required is asserted directly via the registry getter
-    // (primary guard — decoupled from dispatch behavior; the stub-based
+    // (primary guard - decoupled from dispatch behavior; the stub-based
     // registry test in slash.d pins the required-rule mechanics). The
     // execute calls below are the behavioral fallback: bare /plan and /code
-    // (with or without a trailing space — the registry tokenizes "/plan "
-    // as an empty arg) take the unknown-command path. Dispatching WITH
-    // an argument is not exercised here: the handlers call
-    // runPlanPipeline/runCoderPipeline via makePipelineStreamCallback, which
-    // dereferences agent_ (only created in run()).
+    // (with or without a trailing space - the registry tokenizes "/plan "
+    // as an empty arg) take the unknown-command path.
     assert(reg.argModeOf("plan") == SlashArgMode.required);
     assert(reg.argModeOf("code") == SlashArgMode.required);
     assert(reg.execute(app, "/plan") == AgentStatus.active);
@@ -127,4 +99,29 @@ unittest {
 
     // Help ordering is (order asc, registration index asc): 120, 130
     assert(help.indexOf("   /plan") < help.indexOf("   /code"));
+}
+
+@(
+        "a qualified pipeline command without an invocation transport reports and restores the run bracket")
+unittest {
+    import llm.app_agent.ui : TuiRecordingSink, UiMessenger;
+    import llm.app_config : UserConfig;
+    import std.algorithm.searching : canFind;
+
+    auto app = AgentApp(UserConfig.AgentChatConfig.init);
+    auto sink = new TuiRecordingSink;
+    app.uiMsg = new UiMessenger(sink);
+    SlashCommandRegistry reg;
+    registerPipelineCommands(reg);
+
+    assert(reg.execute(app, "/plan initialize the subsystem") == AgentStatus.active);
+
+    assert(sink.lastNoticeBody.canFind("pipeline invocation transport is unavailable"),
+            sink.lastNoticeBody);
+    assert(sink.countOf("busy") == 1 && sink.countOf("ready") == 1,
+            "the refused command still closes its busy bracket");
+    assert(!app.runInFlight, "the in-flight flag is restored");
+    assert(!app.pipelineInvocationActive_ && !app.actorPipelineDisplayActive_,
+            "no display or input guard survives the refusal");
+    assert(sink.countOf("pipelineClear") == 0, "the shell opens no display turn of its own");
 }

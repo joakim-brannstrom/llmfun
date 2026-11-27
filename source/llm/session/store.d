@@ -7,20 +7,22 @@ import logger = std.logger;
 import std.algorithm : canFind, map, sort;
 import std.conv : text;
 import std.datetime : Clock;
-import std.file : dirEntries, exists, readText, stdRemove = remove,
+import std.digest : toHexString;
+import std.digest.sha : sha256Of;
+import std.file : dirEntries, exists, isFile, readText, stdRemove = remove,
     stdRename = rename, SpanMode, mkdirRecurse;
 import std.json : JSONValue, parseJSON, JSONType, JSONOptions;
 import std.path : buildPath, baseName;
 import std.range : take;
 import std.stdio : File;
-import std.string : strip;
+import std.string : representation, strip;
 import std.uni : byCodePoint, byGrapheme, isControl;
 
 import my.optional : Optional, none, some, hasValue, orElse;
 import my.path : AbsolutePath, Path;
 
 import llm.session.types : KnownHeaderKeys, PreviewMaxChars, SessionFile,
-    SessionId, SessionMeta, generateDateTitle, generateId, isValidId;
+    SessionId, SessionMeta, Sha256, generateDateTitle, generateId, isValidId;
 import llm.utility : getValue;
 
 /** Log a warning safely: the nested catch keeps `@safe nothrow` logging
@@ -30,6 +32,22 @@ private void safeWarn(Args...)(string fmt, Args args) @safe nothrow {
         logger.warningf(fmt, args);
     } catch (Exception) {
     }
+}
+
+enum SessionDeleteStatus {
+    deleted,
+    notFound,
+    failed
+}
+
+struct SessionDeleteResult {
+    SessionDeleteStatus status;
+    string error;
+}
+
+private struct StoredDocument {
+    JSONValue document;
+    Sha256 documentRevision;
 }
 
 /** Persistent store for chat session files.
@@ -69,8 +87,9 @@ class SessionStore {
     }
 
     /** Absolute path of the session file for an id (no format check - callers
-     * validate). */
-    private AbsolutePath filePathFor(SessionId id) @trusted {
+     * validate). The active-session adapter uses this canonical mapping when
+     * constructing trusted descriptors. */
+    AbsolutePath filePathFor(SessionId id) @safe {
         return AbsolutePath(buildPath(chatDir.toString, id.get ~ ".json"));
     }
 
@@ -184,24 +203,27 @@ class SessionStore {
         return meta;
     }
 
-    /** Read and parse a session file, returning none on missing/corrupt file. */
-    private Optional!JSONValue readFile(SessionId id) @trusted {
+    /** Read the persisted text and parsed document as one revision pair. */
+    private Optional!StoredDocument readFile(SessionId id) @safe {
         auto filePath = filePathFor(id);
         try {
             if (!exists(filePath)) {
-                return none!JSONValue();
+                return none!StoredDocument();
             }
             auto content = readText(filePath);
-            auto doc = parseJSON(content);
-            return some(doc);
+            return some(StoredDocument(parseJSON(content), revisionOf(content)));
         } catch (Exception e) {
             safeWarn("Corrupt session file '%s': %s", id.get, e.msg);
-            return none!JSONValue();
+            return none!StoredDocument();
         }
     }
 
+    private static Sha256 revisionOf(string content) @safe {
+        return Sha256(content.representation.sha256Of.toHexString.idup);
+    }
+
     /** Atomic write: write to tmp file then rename (same pattern as Agent.saveHistory). */
-    private void atomicWrite(SessionId id, string content) @trusted {
+    private void atomicWrite(SessionId id, string content) @safe {
         auto filePath = filePathFor(id);
         auto tmpPath = filePath.toString ~ ".tmp";
         {
@@ -257,7 +279,9 @@ class SessionStore {
         JSONValue messages;
         messages.array = [];
         auto doc = buildSessionDoc(meta, now, messages);
-        atomicWrite(id, serializeDoc(doc));
+        auto content = serializeDoc(doc);
+        atomicWrite(id, content);
+        meta.documentRevision = revisionOf(content);
 
         return meta;
     }
@@ -266,7 +290,7 @@ class SessionStore {
      *
      * Returns none if id fails validation, file is missing, or corrupt.
      */
-    Optional!SessionFile load(SessionId id) @trusted {
+    Optional!SessionFile load(SessionId id) @safe {
         if (!isValidId(id)) {
             safeWarn("Invalid session id format: '%s'", id.get);
             return none!SessionFile();
@@ -277,18 +301,19 @@ class SessionStore {
             return none!SessionFile();
         }
 
-        auto doc = orElse(docOpt, JSONValue());
-        auto meta = parseHeader(id, doc);
+        auto stored = orElse(docOpt, StoredDocument());
+        auto meta = parseHeader(id, stored.document);
+        meta.documentRevision = stored.documentRevision;
 
         auto sf = SessionFile();
         sf.meta = meta;
-        sf.doc = doc;
+        sf.doc = stored.document;
         return some(sf);
     }
 
     /** Whether the store holds a session file for the id (no format check -
      * callers validate). */
-    bool has(SessionId id) @trusted {
+    bool has(SessionId id) @safe {
         return filePathFor(id).exists;
     }
 
@@ -299,7 +324,7 @@ class SessionStore {
      * meta with recomputed counts/preview. If `doc["messages"]` is missing,
      * treats it as []. An invalid id returns meta unchanged with a warning.
      */
-    SessionMeta save(SessionId id, SessionMeta meta, JSONValue doc) @trusted {
+    SessionMeta save(SessionId id, SessionMeta meta, JSONValue doc) @safe {
         if (!isValidId(id)) {
             safeWarn("Invalid session id format, skipping save: '%s'", id.get);
             return meta;
@@ -314,9 +339,38 @@ class SessionStore {
         meta = parseHeader(id, outDoc);
         meta.updatedAt = now;
 
-        atomicWrite(id, serializeDoc(outDoc));
+        auto content = serializeDoc(outDoc);
+        atomicWrite(id, content);
+        meta.documentRevision = revisionOf(content);
 
         return meta;
+    }
+
+    SessionDeleteResult removeChecked(SessionId id) @safe {
+        SessionDeleteResult result;
+        if (!isValidId(id)) {
+            result.status = SessionDeleteStatus.failed;
+            result.error = "invalid session id";
+            return result;
+        }
+        auto filePath = filePathFor(id);
+        if (!exists(filePath)) {
+            result.status = SessionDeleteStatus.notFound;
+            return result;
+        }
+        if (!isFile(filePath.toString())) {
+            result.status = SessionDeleteStatus.failed;
+            result.error = "session path is not a regular file";
+            return result;
+        }
+        try {
+            stdRemove(filePath);
+            result.status = SessionDeleteStatus.deleted;
+        } catch (Exception e) {
+            result.status = SessionDeleteStatus.failed;
+            result.error = e.msg;
+        }
+        return result;
     }
 
     /** Remove a session file by id.
@@ -324,20 +378,14 @@ class SessionStore {
      * No-op (silent) if the file does not exist. An invalid id is ignored
      * with a warning.
      */
-    void remove(SessionId id) @trusted {
+    void remove(SessionId id) @safe {
         if (!isValidId(id)) {
             safeWarn("Invalid session id format for remove: '%s'", id.get);
             return;
         }
-        auto filePath = filePathFor(id);
-        if (!exists(filePath)) {
-            return;
-        }
-        try {
-            stdRemove(filePath);
-        } catch (Exception e) {
-            safeWarn("Failed to remove session '%s': %s", id.get, e.msg);
-        }
+        auto result = removeChecked(id);
+        if (result.status == SessionDeleteStatus.failed)
+            safeWarn("Failed to remove session '%s': %s", id.get, result.error);
     }
 
     /** Remove every listed session with no user messages, except `keep`.
@@ -353,7 +401,7 @@ class SessionStore {
      *
      * Returns: the ids whose files were actually removed (for logging/tests)
      */
-    SessionId[] sweepEmptySessions(SessionId keep) @trusted {
+    SessionId[] sweepEmptySessions(SessionId keep) @safe {
         SessionId[] removed;
 
         foreach (s; list()) {
@@ -377,7 +425,7 @@ class SessionStore {
      * Updates the header title only, resaves, preserves updatedAt.
      * Returns none on empty title, unknown id, or invalid id.
      */
-    Optional!SessionMeta rename(SessionId id, string newTitle) @trusted {
+    Optional!SessionMeta rename(SessionId id, string newTitle) @safe {
         if (newTitle.strip.length == 0) {
             safeWarn("Rename rejected: empty title");
             return none!SessionMeta();
@@ -397,12 +445,14 @@ class SessionStore {
         sf.meta.title = newTitle.strip;
 
         auto outDoc = buildSessionDoc(sf.meta, sf.meta.updatedAt, getMessagesArray(sf.doc));
+        auto content = serializeDoc(outDoc);
         try {
-            atomicWrite(id, serializeDoc(outDoc));
+            atomicWrite(id, content);
         } catch (Exception e) {
             safeWarn("Rename save failed for '%s': %s", id.get, e.msg);
             return none!SessionMeta();
         }
+        sf.meta.documentRevision = revisionOf(content);
 
         return some(sf.meta);
     }
@@ -441,8 +491,9 @@ class SessionStore {
         meta.extra = sf.meta.extra;
 
         auto outDoc = buildSessionDoc(meta, now, getMessagesArray(sf.doc));
+        auto content = serializeDoc(outDoc);
         try {
-            atomicWrite(cloneId, serializeDoc(outDoc));
+            atomicWrite(cloneId, content);
         } catch (Exception e) {
             safeWarn("Clone save failed for '%s': %s", cloneId.get, e.msg);
             return none!SessionMeta();
@@ -450,6 +501,7 @@ class SessionStore {
 
         // Recompute counts/preview from the written document (the save path).
         auto cloneMeta = parseHeader(cloneId, outDoc);
+        cloneMeta.documentRevision = revisionOf(content);
         return some(cloneMeta);
     }
 
@@ -483,8 +535,9 @@ class SessionStore {
                 continue; // already warned in readFile
             }
 
-            auto doc = orElse(docOpt, JSONValue());
-            auto meta = parseHeader(id, doc);
+            auto stored = orElse(docOpt, StoredDocument());
+            auto meta = parseHeader(id, stored.document);
+            meta.documentRevision = stored.documentRevision;
             result ~= meta;
         }
 

@@ -1,0 +1,2901 @@
+/// Execution-owner actor for main-agent resources and correlated resumable runs.
+/// Thread-affine construction is deferred to the actor path and concrete services stay behind generic interfaces.
+module llm.agent.actor;
+
+import logger = std.logger;
+import core.time : Duration;
+import std.conv : to;
+import std.datetime : Clock;
+import std.exception : collectException, ifThrown;
+import std.json : JSONType, JSONValue;
+
+public import llm.agent.projection : AgentInitialState;
+
+import llm.agent;
+import llm.agent.attachment;
+import llm.agent.pipeline_display;
+import llm.agent.protocol;
+import llm.agent.stats;
+import llm.agent.telemetry : AgentTelemetry, AgentTelemetrySnapshot, SnapshotResendReason;
+import llm.agent_md : agentMdSwitchMaySummarize, processAgentMd;
+import llm.agent.projection : AgentProjectionHostState, AgentProjectionSource,
+    AgentViewProjection, AgentViewProjectionSink;
+import llm.agent.run_driver : AgentRunDriver;
+import llm.agent.run_finalizer;
+import llm.agent.session_controller;
+import llm.agent.session_port;
+import llm.agent.shutdown;
+import llm.config : AgentsMdPrompt, LlmConfig, effectiveAgentsMd;
+import llm.metric.monitor : ToolCallEvent;
+import llm.rag.access : OwnedRagAccess, RagAccess, RagAccessFactory;
+import llm.rag.dialogue_index : DialogueIndex;
+import llm.rag.dialogue_worker : CompletionGate, DiDrained;
+import llm.rag.reasoning_index : ReasoningIndex;
+import llm.summary_agent : SummaryAgent;
+import llm.types : ProcessResult;
+import llm.ui.typed : ToolFlags, buildTypedTurns;
+import llm.ui.types : TuiPhase;
+import llm.utility : clearStopAgent, compressionResultToString, isStopAgentTriggered, stopAgent;
+
+import my.actor : ActorRef, ExitMsg, WeakAddress, dynSend;
+import my.actor.channel : dynDelayedSend;
+import my.path : Path;
+
+struct AgentBootstrap {
+    string agentId;
+    AgentSessionDescriptor initialSession;
+    LlmConfig config;
+    bool noCwdConfig;
+    string agentsMdFile;
+    StableResumeCheckpoint stableResume;
+}
+
+struct AgentBootstrapReady {
+    string agentId;
+    AgentLifecycleState state;
+    SessionMetaSnapshot session;
+    string error;
+}
+
+struct AgentBootstrapFailed {
+    string agentId;
+    AgentLifecycleState state;
+    string error;
+}
+
+struct AgentActorStatus {
+    AgentLifecycleState state;
+    string activeRunId;
+    string expectedContinuationId;
+    bool continuationOutstanding;
+    bool resumeAllowed;
+    bool viewRecoveryRequired;
+    bool dirty;
+}
+
+interface AgentPresentation {
+    void beginQuery(string query);
+    void resumeTurn();
+    void observeResult(ProcessResult result);
+    void replaceCompressedHistory();
+    void clearThread();
+    void clearPipeline();
+    void closeRun(bool stopped);
+    void notice(string text);
+    void afterRun();
+}
+
+interface AgentLocalResources : AgentProjectionSource {
+    void loadAssignedSession(JSONValue document, string sessionId);
+    void installProjection(AgentViewProjection projection);
+    AgentInitialState initialStateSnapshot();
+    AgentStats currentStats();
+    SkillManifestSnapshot skillManifest(string agentId);
+    void ingestRecentEvents(ToolCallEvent[] events);
+    ModelSelectionSnapshot currentModelSelection(string agentId);
+    ModelChangeOutcome changeModel(string selector, string agentId);
+    void rebuildPrompt(bool forceRefresh);
+    LlmConfig configurationSnapshot();
+    JSONValue sessionDocument();
+    long nextTurnId();
+    void beginPipelineTurn();
+    void appendQuery(string query);
+    void beginRun();
+    ProcessResult advance(out bool keepRunning, void delegate(ProcessResult) resultObserver);
+    void observeResult(ProcessResult result);
+    bool taskDone();
+    SummaryAgent.CompressResult compressHistory(bool force, out bool attempted, out string notice);
+    void clearHistory();
+    void beginQueryProjection(string query);
+    void resumeTurnProjection();
+    void replaceCompressionProjection();
+    void clearThreadProjection();
+    void clearPipelineProjection();
+    void closeRunProjection(bool stopped);
+    void publishNotice(string text);
+    void afterRun();
+    bool beginShutdownDrain(WeakAddress replyTo, CompletionGate gate);
+    void releaseForShutdown();
+}
+
+/// Standard agent-local ownership without exposing the Agent, model, monitor, prompt or indices to the host.
+class StandardAgentLocalResources : AgentLocalResources {
+    private {
+        Agent agent;
+        LlmConfig config;
+        RagAccess ragAccess;
+        DialogueIndex dialogueIndex;
+        ReasoningIndex reasoningIndex;
+        AgentRunDriver driver;
+        void delegate(ProcessResult) resultObserver;
+        SummaryAgent.ProgressCallback compressCallback;
+        bool delegate() interrupt;
+        AgentPresentation presentation;
+        AgentViewProjection projection;
+        string sessionId;
+        bool zeroRuntimeStats;
+        bool noCwdConfig;
+        Path agentsMdFile;
+    }
+
+    bool agentMdRebuildPending;
+
+    this(Agent agent, LlmConfig config, RagAccess ragAccess, void delegate(ProcessResult) resultObserver = null,
+            SummaryAgent.ProgressCallback compressCallback = null,
+            bool delegate() interrupt = null, DialogueIndex dialogueIndex = null,
+            ReasoningIndex reasoningIndex = null, AgentPresentation presentation = null,
+            bool noCwdConfig = false, Path agentsMdFile = Path.init)
+    in (agent !is null) {
+        this.agent = agent;
+        this.config = config;
+        this.ragAccess = ragAccess;
+        this.dialogueIndex = dialogueIndex;
+        this.reasoningIndex = reasoningIndex;
+        this.resultObserver = resultObserver;
+        this.compressCallback = compressCallback;
+        if (interrupt is null) {
+            this.interrupt = () => isStopAgentTriggered();
+        } else {
+            this.interrupt = interrupt;
+        }
+        this.presentation = presentation;
+        this.noCwdConfig = noCwdConfig;
+        this.agentsMdFile = agentsMdFile;
+        driver = new AgentRunDriver(agent);
+    }
+
+    override void loadAssignedSession(JSONValue document, string sessionId) {
+        this.sessionId = sessionId.idup;
+        agent.setCompressionCheckpointSessionId(sessionId);
+        agent.chat.clear();
+        agent.chat.load(document);
+        agent.chat.resetResponseIndex();
+        agent.syncContextFromChat();
+        agent.toolContext().broker.activated = null;
+        agent.onMcpServerConnected();
+        agent.seedBrokerFromChat();
+        driver = new AgentRunDriver(agent);
+        zeroRuntimeStats = false;
+    }
+
+    override void installProjection(AgentViewProjection projection) {
+        this.projection = projection;
+        resetModelStream();
+    }
+
+    void resetModelStream() {
+        if (projection !is null) {
+            agent.setStreamUpdate(projection.makeStreamCallback(agent.modelContextSize,
+                    config.activeModelDisplayName()));
+        }
+    }
+
+    override long currentTurnId() {
+        return agent.chat.currentTurnId();
+    }
+
+    override ToolFlags projectionToolFlags() {
+        return ToolFlags((in string name) => config.isHiddenTool(name));
+    }
+
+    override AgentInitialState initialStateSnapshot() {
+        import std.algorithm : map;
+        import std.array : array;
+        import std.json : parseJSON;
+
+        auto persistedProjection = buildTypedTurns(agent.chat.getMessages(), projectionToolFlags());
+        AgentInitialState result;
+        result.document = parseJSON(agent.chat.toSaveJson().toString());
+        result.projection.turns = persistedProjection.turns.dup;
+        result.projection.blocks.length = persistedProjection.blocks.length;
+        foreach (index, block; persistedProjection.blocks) {
+            auto copy = block;
+            copy.id = block.id.idup;
+            copy.batchId = block.batchId.idup;
+            copy.title = block.title.idup;
+            copy.meta = block.meta.idup;
+            copy.body = block.body.idup;
+            copy.resultKeys = block.resultKeys.map!(value => value.idup).array;
+            copy.resultValues = block.resultValues.map!(value => value.idup).array;
+            copy.resultRaw = block.resultRaw.idup;
+            result.projection.blocks[index] = copy;
+        }
+        result.inputHistory = agent.getUserQueries().map!(query => query.content.idup).array;
+        result.stats = currentStats();
+        result.stats.model = result.stats.model.idup;
+        return result;
+    }
+
+    override AgentStats currentStats() {
+        AgentStats stats;
+        stats.contextUsed = zeroRuntimeStats ? 0 : agent.stat.context;
+        stats.contextMax = agent.modelContextSize;
+        stats.compactAt = (stats.contextMax * 9) / 10;
+        stats.tokensPerSecond = zeroRuntimeStats ? 0.0 : agent.stat.predictedPerSecond;
+        stats.model = config.activeModelDisplayName();
+        return stats;
+    }
+
+    override void ingestRecentEvents(ToolCallEvent[] events) {
+        if (agent.monitor is null)
+            throw new Exception("main metric monitor is unavailable");
+        agent.monitor.ingestRecentEvents(events);
+    }
+
+    override SkillManifestSnapshot skillManifest(string agentId) {
+        auto manager = agent.toolContext().getSkillManager();
+        return snapshotSkillManifest(agentId, manager is null ? null : manager.getManifest());
+    }
+
+    override ModelSelectionSnapshot currentModelSelection(string agentId) {
+        ModelSelectionSnapshot selection;
+        selection.agentId = agentId.idup;
+        selection.activeCodeModelIndex = config.activeCodeModelIndex;
+        selection.model = config.activeModelDisplayName().idup;
+        return selection;
+    }
+
+    override ModelChangeOutcome changeModel(string selector, string agentId) {
+        import std.string : strip;
+
+        ModelChangeOutcome outcome;
+        selector = selector.strip;
+        if (config.codeModels.length == 0) {
+            outcome.error = "no models are configured";
+            return outcome;
+        }
+
+        outcome.oldModel = config.activeModelDisplayName().idup;
+        const index = ifThrown(selector.to!long, -1L);
+        if (index >= 0) {
+            if (index >= config.codeModels.length) {
+                outcome.error = "Invalid model index '" ~ selector ~ "'. Valid indices: 0-" ~ (
+                        config.codeModels.length - 1).to!string ~ ".";
+                return outcome;
+            }
+            config.activeCodeModelIndex = index;
+        } else {
+            auto selectionError = selectLocalModelByName(selector);
+            if (selectionError.length != 0) {
+                outcome.error = "failed to switch model: " ~ selectionError;
+                return outcome;
+            }
+        }
+
+        auto selected = config.activeCodeModel();
+        outcome.recomputingPrompt = agentMdSwitchMaySummarize(config, selected, agentsMdFile);
+        agent.resetModel(selected);
+        resetModelStream();
+        rebuildPrompt(false);
+        outcome.selection = currentModelSelection(agentId);
+        return outcome;
+    }
+
+    private string selectLocalModelByName(string name) {
+        import std.algorithm : filter, map;
+        import std.conv : text;
+        import std.string : toLower;
+
+        if (name.length == 0)
+            return "Model name cannot be empty";
+
+        const lowerName = name.toLower;
+        size_t matchCount;
+        size_t matchIndex = size_t.max;
+        foreach (index, model; config.codeModels) {
+            if (model.display.toLower == lowerName) {
+                ++matchCount;
+                matchIndex = index;
+            }
+        }
+        if (matchCount == 0) {
+            return i"No model matches '$(name)'. Available models: $(
+                    config.codeModels.map!(model => model.display))".text;
+        }
+        if (matchCount > 1) {
+            return i"Ambiguous model name '$(name)'. Matches: $(config.codeModels
+                    .filter!(model => model.display.toLower == lowerName)
+                    .map!(model => model.display))".text;
+        }
+        config.activeCodeModelIndex = matchIndex;
+        return null;
+    }
+
+    override void rebuildPrompt(bool forceRefresh) {
+        auto activeModel = config.activeCodeModel();
+        auto agentsMd = effectiveAgentsMd(config, activeModel);
+        auto state = processAgentMd(config, noCwdConfig, ragAccess,
+                forceRefresh, agentsMd, activeModel, agentsMdFile);
+        auto manager = agent.toolContext().getSkillManager();
+        agent.setSystemPrompt(config.getPrompt(skillManager: manager, promptName: config.agentPrompt,
+                addSkills: true, agentsMd: AgentsMdPrompt(state.summary, state.ragTopic)));
+    }
+
+    override LlmConfig configurationSnapshot() {
+        return config;
+    }
+
+    override JSONValue sessionDocument() {
+        import std.json : parseJSON;
+
+        return parseJSON(agent.chat.toSaveJson().toString());
+    }
+
+    override long nextTurnId() {
+        return cast(long) agent.chat.nextTurnId();
+    }
+
+    override void beginPipelineTurn() {
+        agent.chat.beginNewTurn();
+    }
+
+    override void appendQuery(string query) {
+        agent.addUserQuery(query);
+    }
+
+    override void beginRun() {
+        driver.beginRun();
+    }
+
+    override ProcessResult advance(out bool keepRunning, void delegate(ProcessResult) observer) {
+        return driver.advance(keepRunning, observer, compressCallback, interrupt);
+    }
+
+    override void observeResult(ProcessResult result) {
+        zeroRuntimeStats = false;
+        if (presentation !is null)
+            presentation.observeResult(result);
+        if (resultObserver !is null)
+            resultObserver(result);
+    }
+
+    override bool taskDone() {
+        return agent.taskDone_;
+    }
+
+    override SummaryAgent.CompressResult compressHistory(bool force,
+            out bool attempted, out string notice) {
+        attempted = force || agent.needCompression;
+        if (!attempted)
+            return SummaryAgent.CompressResult.init;
+        agent.setCompressionCheckpointSessionId(sessionId);
+        const contextUsed = agent.stat.context;
+        auto compressed = agent.compress(force: force, callback: compressCallback);
+        notice = compressionResultToString(compressed.compressed, compressed.originalLength, compressed.newLength,
+                compressed.keptXCount, compressed.keptXTokens, contextUsed,
+                compressed.newContextSize);
+        return compressed;
+    }
+
+    override void clearHistory() {
+        agent.clearHistory();
+        zeroRuntimeStats = true;
+    }
+
+    override void beginQueryProjection(string query) {
+        if (presentation !is null)
+            presentation.beginQuery(query);
+    }
+
+    override void resumeTurnProjection() {
+        if (presentation !is null)
+            presentation.resumeTurn();
+    }
+
+    override void replaceCompressionProjection() {
+        if (presentation !is null)
+            presentation.replaceCompressedHistory();
+    }
+
+    override void clearThreadProjection() {
+        if (presentation !is null)
+            presentation.clearThread();
+    }
+
+    override void clearPipelineProjection() {
+        if (presentation !is null)
+            presentation.clearPipeline();
+    }
+
+    override void closeRunProjection(bool stopped) {
+        if (presentation !is null)
+            presentation.closeRun(stopped);
+    }
+
+    override void publishNotice(string text) {
+        if (presentation !is null)
+            presentation.notice(text);
+    }
+
+    override void afterRun() {
+        if (agentMdRebuildPending) {
+            agentMdRebuildPending = false;
+            rebuildPrompt(false);
+        }
+        if (presentation !is null)
+            presentation.afterRun();
+    }
+
+    override bool beginShutdownDrain(WeakAddress replyTo, CompletionGate gate) {
+        if (dialogueIndex is null)
+            return false;
+        dialogueIndex.beginDispose(replyTo, gate);
+        return true;
+    }
+
+    override void releaseForShutdown() {
+        if (agent !is null) {
+            auto context = agent.toolContext();
+            if (context !is null) {
+                context.setDialogueIndex(null);
+                context.setReasoningIndex(null);
+            }
+            agent.monitor = null;
+            agent.toolCtx = null;
+        }
+        agent = null;
+        config = LlmConfig.init;
+        ragAccess = null;
+        dialogueIndex = null;
+        reasoningIndex = null;
+        driver = null;
+        resultObserver = null;
+        compressCallback = null;
+        interrupt = null;
+        presentation = null;
+        projection = null;
+        sessionId = null;
+        agentsMdFile = Path.init;
+        agentMdRebuildPending = false;
+    }
+}
+
+interface AgentResourceFactory {
+    RagAccessFactory ragAccessFactory();
+    LlmConfig copyConfigOnAgentThread(LlmConfig source);
+    AgentLocalResources createOnAgentThread(AgentBootstrap bootstrap,
+            RagAccess ragAccess, WeakAddress agentAddress);
+}
+
+private final class ActorViewSink : AgentViewSink, AgentViewProjectionSink {
+    private AgentActor actor;
+
+    this(AgentActor actor) {
+        this.actor = actor;
+    }
+
+    override void sendSnapshot(WeakAddress destination, AgentViewSnapshot snapshot) {
+        dynSend(destination, "snapshotOffer", snapshot);
+    }
+
+    override void sendLifecycleControl(WeakAddress destination, LifecycleControl control) {
+        dynSend(destination, "lifecycleControl", control);
+    }
+
+    override void sendViewDelta(WeakAddress destination, AgentViewDelta delta) {
+        dynSend(destination, "viewDelta", delta);
+    }
+
+    override void attachmentAccepted(string requestId) {
+        actor.attachmentDidAttach(requestId);
+    }
+
+    override void attachmentUnavailable(AttachmentUnavailable outcome) {
+        actor.publishAttachmentUnavailable(outcome);
+    }
+
+    override void sessionSwitchFinalized(SessionSwitchFinalization outcome) {
+        actor.publishSessionSwitchFinalization(outcome);
+    }
+}
+
+private final class ActorPipelineDisplayHost : AgentPipelineDisplayHost, AgentPipelineMetricHost {
+    private AgentActor actor;
+
+    this(AgentActor actor) {
+        this.actor = actor;
+    }
+
+    override void allocateDisplayTurn() {
+        actor.localResources.beginPipelineTurn();
+    }
+
+    override AgentStats displayStats() {
+        return actor.localResources.currentStats();
+    }
+
+    override LlmConfig displayConfiguration() {
+        return actor.localResources.configurationSnapshot();
+    }
+
+    override LlmConfig copyDisplayConfiguration(LlmConfig source) {
+        return actor.resourceFactory.copyConfigOnAgentThread(source);
+    }
+
+    override void publishDisplayGrant(PipelineDisplayGrant grant) {
+        if (actor.pipelineReplies !is null) {
+            actor.pipelineReplies.pipelineGrant(grant);
+            return;
+        }
+        if (actor.supervisor.empty)
+            throw new Exception("pipeline display grant host is unavailable");
+        dynSend(actor.supervisor, "pipelineDisplayGrant", grant);
+    }
+
+    override void publishDisplayResult(CommandResult result) {
+        actor.sendPipelineDisplayResult(result);
+    }
+
+    override void publishDisplayUnavailable(AttachmentUnavailable outcome) {
+        actor.publishAttachmentUnavailable(outcome);
+    }
+
+    override void ingestPipelineEvents(ToolCallEvent[] events) {
+        actor.localResources.ingestRecentEvents(events);
+    }
+
+    override void displayFinished() {
+        actor.pipelineDisplayFinished();
+    }
+}
+
+private final class ActorViewAckScheduler : ViewAckScheduler {
+    private WeakAddress target;
+    private AgentAttachment attachment;
+    AgentPipelineDisplay pipelineDisplay;
+
+    this(WeakAddress target) {
+        this.target = target;
+    }
+
+    override void schedule(string operationId, string snapshotId, Duration timeoutDelay) {
+        auto timeout = attachment.timeoutFor(operationId, snapshotId);
+        if (timeout.operationId.length == 0 && pipelineDisplay !is null)
+            timeout = pipelineDisplay.timeoutFor(operationId, snapshotId);
+        if (timeout.operationId.length == 0)
+            throw new Exception("ack timer does not identify a current view control");
+        dynDelayedSend(target, Clock.currTime + timeoutDelay, "viewAckTimeout", timeout);
+    }
+
+    override void cancel(string operationId) {
+        // Delayed messages are invalidated by operation, snapshot and attempt identity.
+    }
+}
+
+private final class ActorFinalizationPort : RunFinalizationPort {
+    private AgentActor actor;
+
+    this(AgentActor actor) {
+        this.actor = actor;
+    }
+
+    override PersistenceOutcome commitClosedRun() {
+        return actor.commitActiveSession();
+    }
+
+    override PresentationOutcome closeFinalView(TurnTerminal terminal) {
+        PresentationOutcome outcome;
+        const stopped = terminal.execution.kind == ExecutionKind.stopped;
+        try
+            actor.projection.closeRun(stopped, terminal.runId, terminal.terminalId);
+        catch (Exception e)
+            appendPresentationError(outcome, e.msg);
+        try
+            actor.localResources.closeRunProjection(stopped);
+        catch (Exception e)
+            appendPresentationError(outcome, e.msg);
+        if (actor.lastResultAvailable
+                && actor.advanceResult.status == ProcessResult.Status.agentStuckInLoop) {
+            const notice = agentStuckInLoopNotice();
+            try
+                actor.projection.publishNotice(notice);
+            catch (Exception e)
+                appendPresentationError(outcome, e.msg);
+            try
+                actor.localResources.publishNotice(notice);
+            catch (Exception e)
+                appendPresentationError(outcome, e.msg);
+        }
+        try {
+            auto stats = actor.localResources.currentStats();
+            actor.projection.updateRuntimeStatus(stats, TuiPhase.idle);
+        } catch (Exception e)
+            appendPresentationError(outcome, e.msg, "runtime status");
+        try
+            actor.localResources.afterRun();
+        catch (Exception e)
+            appendPresentationError(outcome, e.msg, "afterRun");
+        if (actor.attachment !is null) {
+            auto lifecycle = actor.attachment.closeRun(terminal.runId, terminal.terminalId);
+            if (lifecycle.synchronousFailure)
+                appendPresentationError(outcome, lifecycle.error);
+        }
+        return outcome;
+    }
+
+    private static void appendPresentationError(ref PresentationOutcome outcome,
+            string error, string stage = null) {
+        outcome.kind = PresentationKind.recoveryRequired;
+        if (outcome.error.length != 0)
+            outcome.error ~= "; ";
+        if (stage.length != 0)
+            outcome.error ~= stage ~ ": ";
+        outcome.error ~= error.idup;
+    }
+
+    override AgentStats finalStats() {
+        return actor.localResources.currentStats();
+    }
+
+    override SessionMetaSnapshot finalSession() {
+        return actor.sessions.snapshot();
+    }
+
+    override void publishFinalStats(AgentStats stats) {
+        actor.publishFinalRunStats(stats);
+    }
+
+    override void publishTurnTerminal(TurnTerminal terminal) {
+        actor.publishTerminal(terminal);
+    }
+}
+
+private final class ActorShutdownHost : AgentShutdownHost {
+    private AgentActor actor;
+
+    this(AgentActor actor) {
+        this.actor = actor;
+    }
+
+    override PersistenceOutcome commitForShutdown() {
+        actor.telemetryOrCreate().beginDrain();
+        return actor.commitActiveSession();
+    }
+
+    override bool beginIndexDrain(WeakAddress replyTo, CompletionGate gate) {
+        return actor.localResources is null
+            ? false : actor.localResources.beginShutdownDrain(replyTo, gate);
+    }
+
+    override void scheduleDrainTimeout(AgentShutdownTimeout timeout, Duration delay) {
+        dynDelayedSend(actor.self.address, Clock.currTime + delay, "agentShutdownTimeout", timeout);
+    }
+
+    override void releaseForShutdown() {
+        scope (exit) {
+            actor.localResources = null;
+            actor.sessions = null;
+            actor.attachment = null;
+            actor.projection = null;
+            actor.pipelineDisplay = null;
+            actor.viewSink = null;
+            actor.statsPublisher = null;
+            actor.pipelineReplies = null;
+            actor.hasDeferredPipelineAttachment = false;
+            actor.deferredPipelineAttachment = AttachView.init;
+        }
+        if (actor.localResources !is null)
+            actor.localResources.releaseForShutdown();
+    }
+
+    override string closeRagForShutdown() {
+        return actor.closeOwnedRag();
+    }
+
+    override void publishAgentStopped(AgentStopped stopped) {
+        auto telemetry = actor.telemetryOrCreate();
+        telemetry.recordDrain(stopped.drainOutcome.kind);
+        if (actor.supervisor.empty) {
+            telemetry.recordAgentStopped(false);
+            throw new Exception("shutdown result host is unavailable");
+        }
+        try
+            dynSend(actor.supervisor, "agentStopped", stopped);
+        catch (Exception e) {
+            telemetry.recordAgentStopped(false);
+            throw e;
+        }
+        telemetry.recordAgentStopped(true);
+        actor.publishTelemetrySummary();
+    }
+
+    override void terminateAfterShutdown() {
+        actor.state = AgentLifecycleState.stopped;
+        actor.self.forceShutdown();
+    }
+}
+
+private enum AdvancePhase {
+    beforeResult,
+    observer,
+    decision
+}
+
+class AgentActor {
+    private {
+        AgentResourceFactory resourceFactory;
+        AgentSessionPort sessionPort;
+        AgentBootstrap bootstrap;
+        WeakAddress supervisor;
+        ActorRef self;
+        OwnedRagAccess ownedRag;
+        AgentLocalResources localResources;
+        AgentSessionController sessions;
+        RunFinalizer runFinalizer;
+        RunFinalizationPort finalizationPort;
+        AgentShutdownController shutdownController;
+        AgentAttachment attachment;
+        AgentViewProjection projection;
+        ActorViewSink viewSink;
+        AgentStatsPublisher statsPublisher;
+        AgentTelemetry telemetry;
+        SkillManifestSnapshot publishedSkillManifest;
+        bool hasSkillManifest;
+        ModelSelectionSnapshot publishedModelSelection;
+        bool hasModelSelection;
+        AgentPipelineDisplay pipelineDisplay;
+        AttachView deferredPipelineAttachment;
+        PipelineControlReplyPort pipelineReplies;
+        bool hasDeferredPipelineAttachment;
+        bool pipelineRestorationPending;
+        bool pipelineDisplayActive;
+        bool continuationSent;
+        AgentLifecycleState state = AgentLifecycleState.construction;
+        string activeRunId;
+        string expectedContinuationId;
+        /// Run IDs are unique per incarnation, and lifetime continuation IDs prevent ABA even on invalid run-ID reuse.
+        ulong continuationSequence;
+        bool continuationOutstanding;
+        bool drainAfterAdvance;
+        bool advanceInProgress;
+        AdvancePhase advancePhase;
+        ProcessResult advanceResult;
+        bool lastResultAvailable;
+        bool resumeAllowed;
+        bool viewRecoveryRequired;
+    }
+
+    this(AgentResourceFactory resources, AgentSessionPort sessions, AgentBootstrap bootstrap, WeakAddress supervisor,
+            PipelineControlReplyPort pipelineReplies = null, AgentTelemetry telemetry = null)
+    in (resources !is null)
+    in (sessions !is null) {
+        resourceFactory = resources;
+        sessionPort = sessions;
+        this.bootstrap = bootstrap;
+        this.bootstrap.agentId = bootstrap.agentId.idup;
+        this.bootstrap.agentsMdFile = bootstrap.agentsMdFile.idup;
+        this.bootstrap.initialSession.sessionId = bootstrap.initialSession.sessionId.idup;
+        this.bootstrap.initialSession.absolutePath = bootstrap.initialSession.absolutePath.idup;
+        this.bootstrap.stableResume.session = ownedSessionSnapshot(bootstrap.stableResume.session);
+        this.supervisor = supervisor;
+        this.pipelineReplies = pipelineReplies;
+        this.telemetry = telemetry;
+    }
+
+    void onSpawn(ActorRef self) {
+        captureSelf(self);
+        start();
+    }
+
+    void start() {
+        if (state != AgentLifecycleState.construction) {
+            logger.tracef("agent %s ignored start in state %s", bootstrap.agentId, state);
+            return;
+        }
+        state = AgentLifecycleState.loading;
+        try {
+            auto ragFactory = resourceFactory.ragAccessFactory();
+            if (ragFactory is null)
+                throw new Exception("Agent RAG factory is unavailable");
+            ownedRag = ragFactory.open();
+            if (ownedRag is null)
+                throw new Exception("Agent RAG construction failed");
+
+            auto resourceBootstrap = bootstrap;
+            resourceBootstrap.config = resourceFactory.copyConfigOnAgentThread(bootstrap.config);
+            localResources = resourceFactory.createOnAgentThread(resourceBootstrap,
+                    ownedRag, self.address);
+            resourceBootstrap = AgentBootstrap.init;
+            if (localResources is null)
+                throw new Exception("Agent resource construction failed");
+
+            sessions = new AgentSessionController(sessionPort);
+            string recoveryNotice;
+            auto loaded = sessions.stage(bootstrap.initialSession);
+            if (loaded.ok()) {
+                try {
+                    localResources.loadAssignedSession(loaded.document,
+                            loaded.meta.descriptor.sessionId);
+                    sessions.activateStaged();
+                    restoreStableResumeCheckpoint();
+                } catch (Exception e) {
+                    telemetryOrCreate().recordLoadFailure();
+                    recoveryNotice = recoverInitialSession(e.msg);
+                }
+            } else {
+                telemetryOrCreate().recordLoadFailure();
+                recoveryNotice = recoverInitialSession(loaded.error);
+            }
+            loaded.document = JSONValue.init;
+            projection = new AgentViewProjection(localResources, &projectionHostState, viewSink);
+            localResources.installProjection(projection);
+            if (attachment is null) {
+                auto scheduler = new ActorViewAckScheduler(self.address);
+                attachment = new AgentAttachment(projection, viewSink,
+                        scheduler, &resumeDueContinuation, telemetryOrCreate());
+                scheduler.attachment = attachment;
+            }
+            auto pipelineScheduler = new ActorViewAckScheduler(self.address);
+            pipelineScheduler.attachment = attachment;
+            pipelineDisplay = new AgentPipelineDisplay(projection, localResources, &projectionHostState,
+                    viewSink, viewSink, pipelineScheduler, new ActorPipelineDisplayHost(this));
+            pipelineScheduler.pipelineDisplay = pipelineDisplay;
+            bootstrap.config = LlmConfig.init;
+            state = sessions.sessionBlocked ? AgentLifecycleState.blocked
+                : AgentLifecycleState.waiting;
+            synchronizeAgentMetadata(true);
+            publishRunStats();
+            if (recoveryNotice.length != 0) {
+                try
+                    projection.publishNotice(recoveryNotice);
+                catch (Exception e)
+                    logger.errorf("agent %s recovery view notice failed: %s",
+                            bootstrap.agentId, e.msg).collectException;
+                try
+                    localResources.publishNotice(recoveryNotice);
+                catch (Exception e)
+                    logger.errorf("agent %s recovery notice failed: %s",
+                            bootstrap.agentId, e.msg).collectException;
+            }
+            publishReady();
+        } catch (Exception e) {
+            failBootstrap(e.msg);
+        }
+    }
+
+    private string recoverInitialSession(string originalError) {
+        telemetryOrCreate().recordQuarantineFailure();
+        sessions.block(bootstrap.initialSession, "session could not be loaded: " ~ originalError);
+        auto fresh = sessions.stageFresh(bootstrap.initialSession);
+        if (!fresh.ok()) {
+            sessions.block(bootstrap.initialSession,
+                    "session could not be loaded: " ~ originalError
+                    ~ "; fresh recovery failed: " ~ fresh.error);
+            return null;
+        }
+        try {
+            localResources.loadAssignedSession(fresh.document, fresh.meta.descriptor.sessionId);
+            sessions.activateStaged();
+            return "The selected session could not be loaded (" ~ originalError
+                ~ "). Opened fresh session '" ~ shortSessionId(
+                        fresh.meta.descriptor.sessionId) ~ "' without modifying the original file.";
+        } catch (Exception e) {
+            sessions.block(bootstrap.initialSession, "fresh session activation failed: " ~ e.msg);
+            return null;
+        }
+    }
+
+    void attachView(AttachView command) {
+        const attachable = state == AgentLifecycleState.waiting || state == AgentLifecycleState.running
+            || state == AgentLifecycleState.stopping || state == AgentLifecycleState.blocked;
+        if (attachment is null || localResources is null || !attachable || shutdownRequested
+                || command.destination.empty || command.agentId != bootstrap.agentId) {
+            rejectCommand(command.requestId,
+                    "attach requires a live agent, a matching identity and a selected view");
+            return;
+        }
+        if (pipelineDisplayActive && pipelineDisplay !is null) {
+            deferredPipelineAttachment = command;
+            deferredPipelineAttachment.requestId = command.requestId.idup;
+            deferredPipelineAttachment.agentId = command.agentId.idup;
+            hasDeferredPipelineAttachment = true;
+            projection.disableLive();
+            if (attachment.currentAgentId.length != 0) {
+                auto detach = DetachView(null, attachment.currentAgentId,
+                        attachment.currentAttachmentEpoch);
+                attachment.detach(detach);
+            }
+            pipelineDisplay.detach();
+            if (pipelineRestorationPending)
+                finishPipelineRestoration();
+            return;
+        }
+        projection.disableLive();
+        attachment.attach(command, continuationOutstanding);
+    }
+
+    void detachView(DetachView command) {
+        const deferredMatch = hasDeferredPipelineAttachment && command.agentId == deferredPipelineAttachment.agentId
+            && command.attachmentEpoch == deferredPipelineAttachment.attachmentEpoch;
+        const currentMatch = attachment !is null && command.agentId == attachment.currentAgentId
+            && command.attachmentEpoch == attachment.currentAttachmentEpoch;
+        if (attachment is null || (!currentMatch && !deferredMatch)) {
+            rejectCommand(command.requestId, "detach does not identify the current agent and epoch");
+            return;
+        }
+        if (deferredMatch)
+            hasDeferredPipelineAttachment = false;
+        projection.disableLive();
+        if (currentMatch)
+            attachment.detach(command);
+        if (pipelineDisplayActive && pipelineDisplay !is null)
+            pipelineDisplay.detach();
+        if (pipelineRestorationPending)
+            finishPipelineRestoration();
+        if (command.requestId.length != 0)
+            sendCommandResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.succeeded, null));
+    }
+
+    void snapshotAck(SnapshotAck ack) {
+        if (attachment is null)
+            return;
+        sampleCommandMailbox();
+        const pendingBefore = attachment.state == AttachmentState.snapshotPending;
+        const attemptsBefore = attachment.snapshotAttempts;
+        const offeredBefore = attachment.currentOfferedRevision;
+        const builderRevision = projection is null ? 0UL : projection.projectionRevision();
+        attachment.acknowledge(ack);
+        if (pendingBefore && attachment.state == AttachmentState.attached) {
+            telemetryOrCreate().recordSnapshotAccepted();
+            return;
+        }
+        if (pendingBefore && attachment.snapshotAttempts > attemptsBefore)
+            telemetryOrCreate().recordSnapshotResend(snapshotResendReason(ack,
+                    offeredBefore, builderRevision));
+        recordSnapshotExhaustion(pendingBefore);
+    }
+
+    void readyAck(ReadyAck ack) {
+        if (attachment !is null)
+            attachment.acknowledge(ack);
+        if (pipelineDisplay !is null)
+            pipelineDisplay.acknowledge(ack);
+        if (pipelineRestorationPending && attachment !is null
+                && !attachment.requiredLifecyclePending)
+            finishPipelineRestoration();
+    }
+
+    void laneFenceAck(LaneFenceAck ack) {
+        if (pipelineDisplay !is null)
+            pipelineDisplay.acknowledgeFence(ack);
+        if (pipelineReplies !is null)
+            pipelineReplies.pipelineFenceAck(ack);
+    }
+
+    void pipelineMetricDelta(PipelineMetricDelta delta) {
+        PipelineMetricResult result;
+        if (pipelineDisplay is null) {
+            result.deltaId = delta.deltaId.idup;
+            result.error = "pipeline metric ingestion is unavailable";
+        } else
+            result = pipelineDisplay.ingestMetricDelta(delta);
+        if (pipelineReplies !is null) {
+            pipelineReplies.pipelineMetricResult(result);
+            return;
+        }
+        if (supervisor.empty) {
+            logger.error("pipeline metric result has no display host");
+            return;
+        }
+        try
+            dynSend(supervisor, "pipelineMetricResult", result);
+        catch (Exception e)
+            logger.errorf("pipeline metric result publication failed: %s", e.msg);
+    }
+
+    void viewAckTimeout(ViewAckTimeout timeout) {
+        sampleCommandMailbox();
+        const pendingBefore = attachment !is null
+            && attachment.state == AttachmentState.snapshotPending;
+        const attemptsBefore = attachment is null ? 0 : attachment.snapshotAttempts;
+        if (attachment !is null)
+            attachment.expire(timeout);
+        if (pendingBefore && attachment !is null && attachment.snapshotAttempts > attemptsBefore) {
+            telemetryOrCreate().recordSnapshotAckTimeout();
+            telemetryOrCreate().recordSnapshotResend(SnapshotResendReason.ackTimeout);
+        }
+        recordSnapshotExhaustion(pendingBefore);
+        if (pipelineDisplay !is null)
+            pipelineDisplay.expire(timeout);
+    }
+
+    void beginPipelineDisplay(BeginPipelineDisplay command) {
+        if (pipelineDisplay is null) {
+            sendPipelineDisplayResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.rejected, "pipeline display support is unavailable"));
+            return;
+        }
+        if (!pipelineDisplay.known(command.displayId)) {
+            const attachable = waitingWithResources && !pipelineDisplayActive
+                && sessions.hasValidAssignment && !sessions.sessionBlocked
+                && !viewRecoveryRequired && attachment !is null
+                && attachment.state == AttachmentState.attached
+                && !attachment.requiredLifecyclePending && !attachment.currentDestination.empty;
+            if (!attachable) {
+                sendPipelineDisplayResult(CommandResult(command.requestId.idup, CommandResultKind.rejected,
+                        "pipeline display requires an idle agent with an acknowledged attached view"));
+                return;
+            }
+        }
+        pipelineDisplayActive = true;
+        auto result = pipelineDisplay.begin(command, attachment.currentDestination,
+                attachment.currentAgentId, attachment.currentAttachmentEpoch);
+        pipelineDisplayActive = pipelineDisplay.active();
+        sendPipelineDisplayResult(result);
+    }
+
+    void endPipelineDisplay(EndPipelineDisplay command) {
+        if (pipelineDisplay is null) {
+            sendPipelineDisplayResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.rejected, "pipeline display support is unavailable"));
+            return;
+        }
+        auto result = pipelineDisplay.end(command);
+        if (pipelineReplies !is null || result.kind != CommandResultKind.accepted)
+            sendPipelineDisplayResult(result);
+    }
+
+    void subscribeStats(SubscribeStats command) {
+        if (statsPublisher is null || command.subscriber.empty || shutdownRequested) {
+            rejectCommand(command.requestId, "stats subscription requires a live subscriber");
+            return;
+        }
+        const added = statsPublisher.subscribe(command.subscriber);
+        if (added)
+            publishCurrentMetadata(command.subscriber);
+        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+    }
+
+    void startTurn(StartTurn command) {
+        sampleCommandMailbox();
+        if (!canAcceptRun || command.runId.length == 0 || command.query.length == 0) {
+            rejectCommand(command.requestId,
+                    "a new query requires waiting state, a non-empty query and a fresh run id");
+            return;
+        }
+        if (!acceptRunIdentity(command.runId)) {
+            rejectCommand(command.requestId, "the requested run id is already active");
+            return;
+        }
+        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.accepted, null));
+        try {
+            projection.activateRun();
+            localResources.appendQuery(command.query);
+            sessions.markDirty();
+            compressForTurnStart();
+            projection.beginQuery(command.query);
+            localResources.beginQueryProjection(command.query);
+            localResources.beginRun();
+            publishRunStats();
+            scheduleNextContinuation();
+        } catch (Exception e) {
+            sessions.markDirty();
+            failRunSetup(e.msg);
+        }
+    }
+
+    void resumeTurn(ResumeTurn command) {
+        if (!canAcceptRun || !resumeAllowed || command.runId.length == 0) {
+            rejectCommand(command.requestId,
+                    "resume requires waiting state, a stable resumable boundary and a run id");
+            return;
+        }
+        if (!acceptRunIdentity(command.runId)) {
+            rejectCommand(command.requestId, "the requested run id is already active");
+            return;
+        }
+        resumeAllowed = false;
+        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.accepted, null));
+        try {
+            projection.resumeTurn();
+            localResources.resumeTurnProjection();
+            compressForTurnStart();
+            localResources.beginRun();
+            publishRunStats();
+            scheduleNextContinuation();
+        } catch (Exception e) {
+            sessions.markDirty();
+            failRunSetup(e.msg);
+        }
+    }
+
+    void stageSuccessor(StageSuccessor command) {
+        if (!sessionDeletionAllowed) {
+            rejectCommand(command.requestId,
+                    "active deletion requires waiting state without pipeline display or pending lifecycle");
+            return;
+        }
+        sendCommandResult(sessions.stageSuccessor(command));
+    }
+
+    void recoverActiveDelete(RecoverActiveDelete command) {
+        const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+        CommandResultKind kind;
+        string error;
+        if (!sessionDeletionAllowed) {
+            kind = CommandResultKind.rejected;
+            error = "active deletion recovery requires waiting state without pipeline display or pending lifecycle";
+        } else if (current.descriptor.sessionId != command.successorId) {
+            kind = CommandResultKind.failed;
+            error = "the actual active session does not match the deletion successor";
+        } else {
+            error = publishAssignedActivation();
+            kind = error.length == 0 ? CommandResultKind.succeeded : CommandResultKind.failed;
+            if (kind == CommandResultKind.failed)
+                telemetryOrCreate().recordDeletePartialOutcome();
+        }
+        ActiveSessionChanged changed;
+        changed.operationId = command.operationId;
+        changed.oldActiveId = command.expectedActiveId;
+        changed.newActiveId = current.descriptor.sessionId;
+        changed.result = CommandResult(command.requestId, kind, error);
+        changed.session = sessions is null ? current : sessions.snapshot();
+        publishActiveSessionChanged(changed);
+    }
+
+    void activateSuccessor(ActivateSuccessor command) {
+        ActiveSessionChanged cached;
+        if (sessions !is null && sessions.cachedSuccessorActivation(command.operationId, cached)) {
+            publishActiveSessionChanged(cached);
+            return;
+        }
+        if (!sessionDeletionAllowed) {
+            const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+            ActiveSessionChanged rejected;
+            rejected.operationId = command.operationId;
+            rejected.oldActiveId = current.descriptor.sessionId;
+            rejected.result = CommandResult(command.requestId, CommandResultKind.rejected,
+                    "active deletion requires waiting state without pipeline display or pending lifecycle");
+            rejected.session = current;
+            publishActiveSessionChanged(rejected);
+            return;
+        }
+        auto changed = sessions.activateSuccessor(command,
+                () => localResources.sessionDocument(), (JSONValue document, string sessionId) {
+            localResources.loadAssignedSession(document, sessionId);
+        }, () => publishAssignedActivation());
+        if (sessions.sessionBlocked)
+            state = AgentLifecycleState.blocked;
+        if (changed.result.kind == CommandResultKind.failed
+                && changed.newActiveId.length != 0 && changed.newActiveId != changed.oldActiveId)
+            telemetryOrCreate().recordDeletePartialOutcome();
+        publishActiveSessionChanged(changed);
+    }
+
+    void renameActive(RenameActive command) {
+        const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+        auto kind = CommandResultKind.succeeded;
+        string error;
+        if (!activeMetadataAllowed) {
+            kind = CommandResultKind.rejected;
+            error = "active metadata requires a valid assignment and no pipeline display";
+        } else {
+            auto renamed = sessions.renameActive(command.title);
+            if (!renamed.ok) {
+                kind = CommandResultKind.failed;
+                error = renamed.error;
+            } else {
+                publishRunStats(true);
+            }
+        }
+        ActiveSessionChanged changed;
+        changed.operationId = command.requestId;
+        changed.oldActiveId = current.descriptor.sessionId;
+        changed.newActiveId = current.descriptor.sessionId;
+        changed.result = CommandResult(command.requestId, kind, error);
+        changed.session = kind == CommandResultKind.succeeded ? sessions.snapshot() : current;
+        publishActiveSessionChanged(changed);
+    }
+
+    void setActivePin(SetActivePin command) {
+        const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+        const allowed = activeMetadataAllowed;
+        ActiveSessionChanged changed;
+        changed.operationId = command.requestId;
+        changed.oldActiveId = current.descriptor.sessionId;
+        changed.newActiveId = current.descriptor.sessionId;
+        changed.result = CommandResult(command.requestId, allowed
+                ? CommandResultKind.succeeded : CommandResultKind.rejected,
+                allowed ? null : "active pin requires a valid assignment and no pipeline display");
+        changed.session = current;
+        if (allowed)
+            publishRunStats(true);
+        publishActiveSessionChanged(changed);
+    }
+
+    void assignSession(AssignSession command) {
+        const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+        const assignable = localResources !is null && projection !is null
+            && runFinalizer !is null && !runFinalizer.active
+            && !pipelineDisplayActive && (attachment is null || !attachment.requiredLifecyclePending)
+            && (state == AgentLifecycleState.waiting || state == AgentLifecycleState.blocked);
+        if (sessions is null || !assignable || command.requestId.length == 0
+                || command.descriptor.sessionId.length == 0
+                || command.descriptor.absolutePath.length == 0) {
+            publishActiveSessionChanged(command.requestId, current.descriptor.sessionId,
+                    null, current, CommandResultKind.rejected,
+                    "assignment requires a finalized waiting or blocked agent and a valid descriptor");
+            return;
+        }
+        if (sessions.hasValidAssignment) {
+            auto persistence = commitActiveSession();
+            if (persistence.kind == PersistenceKind.error) {
+                publishActiveSessionChanged(command.requestId, current.descriptor.sessionId, null, sessions.snapshot(),
+                        CommandResultKind.failed,
+                        "current session commit failed: " ~ persistence.error);
+                return;
+            }
+            if (current.descriptor.sessionId == command.descriptor.sessionId
+                    && current.descriptor.absolutePath == command.descriptor.absolutePath) {
+                string metadataError;
+                try
+                    synchronizeAgentMetadata(true);
+                catch (Exception e)
+                    metadataError = "same-session metadata synchronization failed: " ~ e.msg;
+                publishActiveSessionChanged(command.requestId,
+                        current.descriptor.sessionId, current.descriptor.sessionId,
+                        sessions.snapshot(), metadataError.length == 0
+                        ? CommandResultKind.succeeded : CommandResultKind.failed, metadataError);
+                return;
+            }
+        }
+
+        auto loaded = sessions.stage(command.descriptor);
+        if (!loaded.ok()) {
+            sessions.discardStaged();
+            publishActiveSessionChanged(command.requestId, current.descriptor.sessionId,
+                    null, sessions.snapshot(), CommandResultKind.failed, loaded.error);
+            return;
+        }
+
+        JSONValue rollbackDocument;
+        const hadValidAssignment = sessions.hasValidAssignment;
+        if (hadValidAssignment) {
+            try
+                rollbackDocument = localResources.sessionDocument();
+            catch (Exception e) {
+                sessions.discardStaged();
+                publishActiveSessionChanged(command.requestId, current.descriptor.sessionId,
+                        null, sessions.snapshot(), CommandResultKind.failed,
+                        "could not preserve the current session before activation: " ~ e.msg);
+                return;
+            }
+        }
+        string activationError;
+        try {
+            localResources.loadAssignedSession(loaded.document, loaded.meta.descriptor.sessionId);
+            sessions.activateStaged();
+        } catch (Exception e) {
+            activationError = e.msg;
+            sessions.discardStaged();
+            if (hadValidAssignment) {
+                try {
+                    localResources.loadAssignedSession(rollbackDocument,
+                            current.descriptor.sessionId);
+                } catch (Exception rollbackFailure) {
+                    sessions.block(current.descriptor,
+                            "assignment failed and the previous session could not be restored: "
+                            ~ rollbackFailure.msg);
+                    state = AgentLifecycleState.blocked;
+                }
+            }
+            publishActiveSessionChanged(command.requestId, current.descriptor.sessionId, null, sessions.snapshot(),
+                    CommandResultKind.failed, "staged session activation failed: " ~ activationError);
+            return;
+        }
+
+        state = AgentLifecycleState.waiting;
+        resumeAllowed = false;
+        viewRecoveryRequired = false;
+        string[] failures;
+        try
+            projection.replaceAssignedState();
+        catch (Exception e)
+            appendFailure(failures, "assigned-session projection", e.msg);
+        try
+            publishAssignedSessionStats();
+        catch (Exception e)
+            appendFailure(failures, "assigned-session stats", e.msg);
+        try
+            synchronizeAgentMetadata(true);
+        catch (Exception e)
+            appendFailure(failures, "assigned-session metadata", e.msg);
+        import std.array : join;
+
+        publishActiveSessionChanged(command.requestId, current.descriptor.sessionId,
+                sessions.snapshot().descriptor.sessionId, sessions.snapshot(), failures.length == 0
+                ? CommandResultKind.succeeded : CommandResultKind.failed, failures.join("; "));
+    }
+
+    void stopTurn(StopTurn command) {
+        if (activeRunId.length != 0 && command.runId.length != 0 && command.runId != activeRunId) {
+            rejectCommand(command.requestId, "stop identifies a different active run");
+            return;
+        }
+        requestStop();
+        if (state == AgentLifecycleState.running || state == AgentLifecycleState.stopping) {
+            state = AgentLifecycleState.stopping;
+            sendCommandResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.accepted, null));
+        } else {
+            sendCommandResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.succeeded, null));
+        }
+    }
+
+    void shutdown(Shutdown command) {
+        if (shutdownController is null) {
+            rejectCommand(command.requestId, "shutdown controller is unavailable");
+            return;
+        }
+        auto decision = shutdownController.request(command, state);
+        if (decision.reply.kind == CommandResultKind.accepted)
+            requestStop();
+        sendCommandResult(decision.reply);
+        if (!decision.first)
+            return;
+
+        state = AgentLifecycleState.stopping;
+        drainAfterAdvance = runFinalizer !is null && runFinalizer.active;
+        if (advanceInProgress)
+            return;
+        if (runFinalizer !is null && runFinalizer.active) {
+            finishStableRun();
+            return;
+        }
+        beginShutdownSafePoint();
+    }
+
+    void diDrained(DiDrained outcome) {
+        if (shutdownController !is null)
+            shutdownController.diDrained(outcome);
+    }
+
+    void agentShutdownTimeout(AgentShutdownTimeout timeout) {
+        telemetryOrCreate().recordDrainTimeout();
+        if (shutdownController !is null)
+            shutdownController.deadline(timeout);
+    }
+
+    void clearChat(ClearChat command) {
+        if (!waitingWithResources) {
+            rejectCommand(command.requestId, "clear is waiting-only");
+            return;
+        }
+        string[] failures;
+        const sessionId = sessions.snapshot().descriptor.sessionId;
+        sessions.markDirty();
+        try
+            localResources.clearHistory();
+        catch (Exception e)
+            appendFailure(failures, "clear history", e.msg);
+        try {
+            projection.clearThread();
+            localResources.clearThreadProjection();
+        } catch (Exception e)
+            appendFailure(failures, "thread clear", e.msg);
+        try {
+            projection.clearPipeline();
+            localResources.clearPipelineProjection();
+        } catch (Exception e)
+            appendFailure(failures, "pipeline clear", e.msg);
+
+        auto persistence = commitActiveSession();
+        if (persistence.kind == PersistenceKind.error)
+            appendFailure(failures, "clear commit", persistence.error);
+        try {
+            auto stats = localResources.currentStats();
+            projection.updateRuntimeStatus(stats, TuiPhase.idle);
+            emitStats(stats, false);
+        } catch (Exception e)
+            appendFailure(failures, "clear stats publication", e.msg);
+        resumeAllowed = false;
+        if (failures.length == 0) {
+            try {
+                projection.publishNotice(
+                        "Cleared chat history in session '" ~ shortSessionId(sessionId) ~ "'.");
+                localResources.publishNotice(
+                        "Cleared chat history in session '" ~ shortSessionId(sessionId) ~ "'.");
+            } catch (Exception e)
+                appendFailure(failures, "clear notice", e.msg);
+        }
+        finishHistoryCommand(command.requestId, failures);
+    }
+
+    void forceCompact(ForceCompact command) {
+        if (!waitingWithResources) {
+            rejectCommand(command.requestId, "compact is waiting-only");
+            return;
+        }
+        string[] failures;
+        bool attempted;
+        bool changed;
+        string notice;
+        try {
+            auto compressed = localResources.compressHistory(true, attempted, notice);
+            changed = historyRewritten(compressed);
+            if (changed) {
+                sessions.markDirty();
+                try {
+                    projection.replaceCompressedHistory();
+                    localResources.replaceCompressionProjection();
+                } catch (Exception e)
+                    appendFailure(failures, "compression projection", e.msg);
+            }
+        } catch (Exception e) {
+            sessions.markDirty();
+            changed = true;
+            attempted = true;
+            appendFailure(failures, "forced compression", e.msg);
+        }
+
+        if (changed) {
+            auto persistence = commitActiveSession();
+            if (persistence.kind == PersistenceKind.error)
+                appendFailure(failures, "compression commit", persistence.error);
+        }
+        if (changed) {
+            try {
+                auto stats = localResources.currentStats();
+                projection.updateRuntimeStatus(stats, TuiPhase.idle);
+                emitStats(stats, false);
+            } catch (Exception e)
+                appendFailure(failures, "compression stats publication", e.msg);
+        }
+        if (attempted && notice.length != 0) {
+            try {
+                projection.publishNotice(notice);
+                localResources.publishNotice(notice);
+            } catch (Exception e)
+                appendFailure(failures, "compression notice", e.msg);
+        }
+        finishHistoryCommand(command.requestId, failures);
+    }
+
+    void changeModel(ChangeModel command) {
+        if (!waitingWithResources || pipelineDisplayActive) {
+            rejectCommand(command.requestId,
+                    "model change requires waiting state without pipeline display");
+            return;
+        }
+
+        ModelChangeOutcome outcome;
+        ModelChanged changed;
+        try {
+            outcome = localResources.changeModel(command.selector, bootstrap.agentId);
+            if (outcome.error.length != 0) {
+                rejectCommand(command.requestId, outcome.error);
+                return;
+            }
+            changed = ModelChanged(command.requestId.idup,
+                    outcome.oldModel.idup, ownedModelSelection(outcome.selection),
+                    outcome.recomputingPrompt, ownedAgentStats(localResources.currentStats()));
+        } catch (Exception e) {
+            synchronizeModelChangeState();
+            sendCommandResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.failed, e.msg.idup));
+            return;
+        }
+        synchronizeModelChangeState();
+        try {
+            if (supervisor.empty)
+                throw new Exception("model result host is unavailable");
+            dynSend(supervisor, "modelChanged", changed);
+        } catch (Exception e)
+            logger.errorf("agent %s model result publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+    }
+
+    void refreshPrompt(RefreshPrompt command) {
+        if (!waitingWithResources || pipelineDisplayActive) {
+            rejectCommand(command.requestId,
+                    "prompt refresh requires waiting state without pipeline display");
+            return;
+        }
+        try {
+            localResources.rebuildPrompt(true);
+            synchronizeAgentMetadata(true);
+        } catch (Exception e) {
+            sendCommandResult(CommandResult(command.requestId.idup,
+                    CommandResultKind.failed, e.msg.idup));
+            return;
+        }
+        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+    }
+
+    void continueRun(ContinueRun message) {
+        if ((state != AgentLifecycleState.running && state != AgentLifecycleState.stopping) || !continuationOutstanding
+                || !runFinalizer.active || message.runId != activeRunId
+                || message.continuationId != expectedContinuationId) {
+            logger.tracef("agent %s ignored continuation %s/%s in state %s",
+                    bootstrap.agentId, message.runId, message.continuationId, state);
+            return;
+        }
+
+        sampleCommandMailbox();
+        if (attachment !is null && attachment.deferContinuation()) {
+            continuationSent = false;
+            return;
+        }
+        continuationOutstanding = false;
+        continuationSent = false;
+        lastResultAvailable = false;
+        advanceResult = ProcessResult.init;
+        advancePhase = AdvancePhase.beforeResult;
+        bool keepRunning;
+        advanceInProgress = true;
+        try {
+            auto result = localResources.advance(keepRunning, &observeAdvanceResult);
+            advanceResult = result;
+            lastResultAvailable = true;
+        } catch (Exception e) {
+            advanceInProgress = false;
+            if (lastResultAvailable && advanceResult.chat.length != 0)
+                sessions.markDirty();
+            failAdvance(e.msg);
+            return;
+        }
+        advanceInProgress = false;
+        sampleCommandMailbox();
+
+        if (keepRunning && !drainAfterAdvance && state == AgentLifecycleState.running
+                && !stopRequested() && !shutdownRequested) {
+            try
+                scheduleNextContinuation();
+            catch (Exception e) {
+                advancePhase = AdvancePhase.decision;
+                failAdvance(e.msg);
+            }
+            return;
+        }
+        finishStableRun();
+    }
+
+    void onExit(ExitMsg _) {
+        if (shutdownController is null || shutdownController.state != AgentLifecycleState.stopped)
+            telemetryOrCreate().recordAgentStopped(false);
+        notifyPipelineAgentDied("agent terminated during pipeline control");
+        localResources = null;
+        sessions = null;
+        attachment = null;
+        projection = null;
+        pipelineDisplay = null;
+        deferredPipelineAttachment = AttachView.init;
+        hasDeferredPipelineAttachment = false;
+        pipelineDisplayActive = false;
+        pipelineRestorationPending = false;
+        viewSink = null;
+        statsPublisher = null;
+        closeOwnedRag();
+        self.forceShutdown();
+    }
+
+    final void captureSelf(ActorRef self) {
+        this.self = self;
+        telemetryOrCreate();
+        if (runFinalizer is null)
+            runFinalizer = new RunFinalizer;
+        if (statsPublisher is null)
+            statsPublisher = new AgentStatsPublisher;
+        if (finalizationPort is null)
+            finalizationPort = new ActorFinalizationPort(this);
+        if (shutdownController is null)
+            shutdownController = new AgentShutdownController(self.address,
+                    new ActorShutdownHost(this));
+        if (viewSink is null)
+            viewSink = new ActorViewSink(this);
+    }
+
+    final AgentInitialState initialStateSnapshot() {
+        assert(localResources !is null);
+        return localResources.initialStateSnapshot();
+    }
+
+    /// Handlers may run without a spawn (model probes drive them directly),
+    /// so the collector is created on first use rather than only at spawn.
+    private AgentTelemetry telemetryOrCreate() {
+        if (telemetry is null)
+            telemetry = new AgentTelemetry(bootstrap.agentId);
+        return telemetry;
+    }
+
+    /// Value-only agent counters for a process-level reader; empty until the
+    /// collector exists.
+    AgentTelemetrySnapshot telemetrySnapshot() {
+        return telemetry is null ? AgentTelemetrySnapshot.init : telemetry.snapshot();
+    }
+
+    /// Sends the counters to the shell so the process snapshot and this actor
+    /// describe the same measurements. Diagnostics never fail the caller.
+    void publishTelemetryValue() {
+        if (telemetry is null || supervisor.empty)
+            return;
+        try
+            dynSend(supervisor, "agentTelemetry", telemetry.snapshot());
+        catch (Exception e)
+            logger.errorf("agent %s telemetry publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    /// One value-only summary line at the stop boundary, so a production log
+    /// still exposes degradation when no shell reader consumed the counters.
+    void publishTelemetrySummary() {
+        if (telemetry is null)
+            return;
+        auto t = telemetry.snapshot();
+        logger.infof("agent %s telemetry builds=%s bytes=%s ackTimeouts=%s resends=%s"
+                ~ " exhaustions=%s saves=%s/%s terminals=%s drains=%s stopped=%s" ~ " depthHighWater=%s warnings=%s",
+                t.agentId, t.snapshotBuilds,
+                t.snapshotBytesTotal, t.snapshotAckTimeouts, t.snapshotResends,
+                t.snapshotExhaustions, t.saveFailures, t.saveAttempts, t.terminals, t.drains,
+                t.agentStoppedPublished, t.commandHighWater, t.highWaterWarnings).collectException;
+        publishTelemetryValue();
+    }
+
+    final LlmConfig invocationConfigSnapshot() {
+        auto source = localResources.configurationSnapshot();
+        auto copy = resourceFactory.copyConfigOnAgentThread(source);
+        source = LlmConfig.init;
+        return copy;
+    }
+
+    final bool beginRun(string runId) {
+        if (!canAcceptRun || !acceptRunIdentity(runId))
+            return false;
+        try {
+            localResources.beginRun();
+            scheduleNextContinuation();
+            return true;
+        } catch (Exception e) {
+            failRunSetup(e.msg);
+            return false;
+        }
+    }
+
+    final void drainAfterCurrentAdvance() {
+        if ((state == AgentLifecycleState.running
+                || state == AgentLifecycleState.stopping) && runFinalizer.active)
+            drainAfterAdvance = true;
+    }
+
+    final void beginDraining() {
+        if (runFinalizer.active) {
+            drainAfterAdvance = true;
+            return;
+        }
+        closeCurrentRun(AgentLifecycleState.draining);
+    }
+
+    final AgentActorStatus statusSnapshot() const {
+        return AgentActorStatus(state, activeRunId, expectedContinuationId, continuationOutstanding,
+                resumeAllowed, viewRecoveryRequired, sessions is null ? false : sessions.dirty);
+    }
+
+    void requestStop() {
+        stopAgent();
+    }
+
+    void clearStopRequest() {
+        clearStopAgent();
+    }
+
+    bool stopRequested() {
+        return isStopAgentTriggered();
+    }
+
+    void beforeContinuationSend() {
+    }
+
+    void publishStats(AgentStats stats) {
+    }
+
+    void publishTerminal(TurnTerminal terminal) {
+        if (supervisor.empty)
+            throw new Exception("terminal host is unavailable");
+        dynSend(supervisor, "turnTerminal", terminal);
+    }
+
+    private bool sessionDeletionAllowed() const {
+        return waitingWithResources && sessions.hasValidAssignment && !sessions.sessionBlocked
+            && !pipelineDisplayActive && (attachment is null
+                    || !attachment.requiredLifecyclePending);
+    }
+
+    private bool activeMetadataAllowed() const {
+        return localResources !is null && sessions !is null && sessions.hasValidAssignment
+            && !sessions.sessionBlocked && !pipelineDisplayActive
+            && !shutdownRequested && (state == AgentLifecycleState.waiting
+                    || state == AgentLifecycleState.running || state == AgentLifecycleState
+                        .stopping);
+    }
+
+    private string publishAssignedActivation() {
+        state = AgentLifecycleState.waiting;
+        resumeAllowed = false;
+        viewRecoveryRequired = false;
+        string[] failures;
+        try
+            projection.replaceAssignedState();
+        catch (Exception e)
+            appendFailure(failures, "assigned-session projection", e.msg);
+        try
+            publishAssignedSessionStats();
+        catch (Exception e)
+            appendFailure(failures, "assigned-session stats", e.msg);
+        try
+            synchronizeAgentMetadata(true);
+        catch (Exception e)
+            appendFailure(failures, "assigned-session metadata", e.msg);
+        import std.array : join;
+
+        return failures.join("; ");
+    }
+
+    private bool shutdownRequested() const {
+        return shutdownController !is null && shutdownController.requested;
+    }
+
+    private bool waitingWithResources() const {
+        return state == AgentLifecycleState.waiting && localResources !is null
+            && sessions !is null && runFinalizer !is null
+            && !runFinalizer.active && !pipelineDisplayActive && !shutdownRequested;
+    }
+
+    private bool canAcceptRun() const {
+        return waitingWithResources && sessions.hasValidAssignment && !sessions.sessionBlocked;
+    }
+
+    private bool acceptRunIdentity(string runId) {
+        if (!runFinalizer.begin(runId))
+            return false;
+        clearStopRequest();
+        activeRunId = runId.idup;
+        drainAfterAdvance = false;
+        lastResultAvailable = false;
+        advanceResult = ProcessResult.init;
+        advancePhase = AdvancePhase.beforeResult;
+        resumeAllowed = false;
+        state = AgentLifecycleState.running;
+        return true;
+    }
+
+    private void compressForTurnStart() {
+        bool attempted;
+        string notice;
+        auto compressed = localResources.compressHistory(false, attempted, notice);
+        if (!attempted)
+            return;
+        if (historyRewritten(compressed)) {
+            sessions.markDirty();
+            projection.replaceCompressedHistory();
+            localResources.replaceCompressionProjection();
+        }
+        if (notice.length != 0) {
+            projection.publishNotice(notice);
+            localResources.publishNotice(notice);
+        }
+    }
+
+    private void observeAdvanceResult(ProcessResult result) {
+        advanceResult = result;
+        lastResultAvailable = true;
+        advancePhase = AdvancePhase.observer;
+        projection.observeResult(result);
+        localResources.observeResult(result);
+        if (result.chat.length != 0)
+            sessions.markDirty();
+        commitActiveSession();
+        publishRunStats();
+        advancePhase = AdvancePhase.decision;
+    }
+
+    private void failRunSetup(string error) {
+        TurnTerminal terminal;
+        terminal.runId = activeRunId;
+        terminal.execution.kind = ExecutionKind.failed;
+        terminal.execution.error = "turn setup failed after run acceptance: " ~ error;
+        terminal.resumeAllowed = false;
+        finishRun(terminal);
+    }
+
+    private void failAdvance(string error) {
+        TurnTerminal terminal;
+        terminal.runId = activeRunId;
+        terminal.execution.kind = lastResultAvailable
+            ? ExecutionKind.processResult : ExecutionKind.failed;
+        terminal.execution.result = advanceResult;
+        terminal.execution.error = advanceFailureLabel() ~ error;
+        terminal.resumeAllowed = lastResultAvailable && stableResumeAllowed();
+        if (advancePhase == AdvancePhase.observer) {
+            terminal.presentation.kind = PresentationKind.failure;
+            terminal.presentation.error = "result observer failed: " ~ error;
+        }
+        finishRun(terminal);
+    }
+
+    private string advanceFailureLabel() const {
+        final switch (advancePhase) {
+        case AdvancePhase.beforeResult:
+            return "advance failed before a stable process result: ";
+        case AdvancePhase.observer:
+            return "result observer failed: ";
+        case AdvancePhase.decision:
+            return "post-process decision failed: ";
+        }
+    }
+
+    private void finishStableRun() {
+        const stopped = state == AgentLifecycleState.stopping || stopRequested();
+        bool completed;
+        if (!stopped) {
+            try
+                completed = localResources.taskDone();
+            catch (Exception e) {
+                advancePhase = AdvancePhase.decision;
+                failAdvance(e.msg);
+                return;
+            }
+        }
+        TurnTerminal terminal;
+        terminal.runId = activeRunId;
+        terminal.execution.kind = stopped ? ExecutionKind.stopped : completed
+            ? ExecutionKind.completed : ExecutionKind.processResult;
+        terminal.execution.result = advanceResult;
+        terminal.resumeAllowed = lastResultAvailable && stableResumeAllowed();
+        finishRun(terminal);
+    }
+
+    private void restoreStableResumeCheckpoint() {
+        lastResultAvailable = false;
+        resumeAllowed = false;
+        const checkpoint = bootstrap.stableResume;
+        if (!checkpoint.resumeAllowed || checkpoint.session.documentRevision.length == 0
+                || sessions.dirty
+                || bootstrap.initialSession.sessionId != checkpoint.session.descriptor.sessionId) {
+            return;
+        }
+        const loaded = sessions.snapshot();
+        if (!sameStableResumeSession(checkpoint.session, loaded) || !stableResumeAllowed()) {
+            return;
+        }
+        lastResultAvailable = true;
+        resumeAllowed = true;
+    }
+
+    private static bool sameStableResumeSession(const SessionMetaSnapshot left,
+            const SessionMetaSnapshot right) {
+        return left.descriptor.sessionId == right.descriptor.sessionId
+            && left.descriptor.absolutePath == right.descriptor.absolutePath
+            && left.descriptor.writeBlocked == right.descriptor.writeBlocked && left.documentRevision.length != 0
+            && left.documentRevision == right.documentRevision && left.title == right.title
+            && left.createdAt == right.createdAt && left.updatedAt == right.updatedAt
+            && left.messageCount == right.messageCount && left.userMessageCount == right.userMessageCount
+            && left.preview == right.preview && left.extra == right.extra;
+    }
+
+    private bool stableResumeAllowed() {
+        try
+            return !localResources.taskDone();
+        catch (Exception e) {
+            logger.errorf("agent %s resume-state inspection failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+            return false;
+        }
+    }
+
+    private void finishRun(TurnTerminal terminal) {
+
+        const nextState = drainAfterAdvance ? AgentLifecycleState.draining
+            : AgentLifecycleState.waiting;
+        closeCurrentRun(nextState);
+        auto finalized = runFinalizer.finish(terminal, finalizationPort);
+        telemetryOrCreate().recordTerminal(finalized.terminal);
+        publishTelemetryValue();
+        resumeAllowed = finalized.terminal.resumeAllowed;
+        viewRecoveryRequired = viewRecoveryRequired || (attachment !is null && attachment.presentationRecoveryRequired)
+            || finalized.terminal.presentation.kind == PresentationKind.recoveryRequired;
+        if (finalized.statsError.length != 0)
+            logger.errorf("agent %s finalized with stats errors: %s",
+                    bootstrap.agentId, finalized.statsError).collectException;
+        if (finalized.hostError.length != 0)
+            logger.errorf("agent %s finalized with host errors: %s",
+                    bootstrap.agentId, finalized.hostError).collectException;
+        if (attachment !is null && !attachment.requiredLifecyclePending
+                && finalized.terminal.presentation.kind == PresentationKind.success) {
+            SessionSwitchFinalization settled;
+            settled.runId = finalized.terminal.runId;
+            settled.terminalId = finalized.terminal.terminalId;
+            settled.successful = true;
+            publishSessionSwitchFinalization(settled);
+        }
+        beginShutdownSafePoint();
+    }
+
+    private void beginShutdownSafePoint() {
+        if (!shutdownRequested || advanceInProgress)
+            return;
+        if (runFinalizer !is null && runFinalizer.active) {
+            drainAfterAdvance = true;
+            return;
+        }
+        state = AgentLifecycleState.draining;
+        shutdownController.beginSafePoint();
+    }
+
+    private PersistenceOutcome commitActiveSession() {
+        if (sessions is null) {
+            telemetryOrCreate().recordSaveOutcome(PersistenceKind.error);
+            return PersistenceOutcome(PersistenceKind.error,
+                    "session controller is unavailable", true);
+        }
+        if (!sessions.dirty)
+            return PersistenceOutcome(PersistenceKind.noOp, null, false);
+        PersistenceOutcome outcome;
+        try
+            outcome = sessions.commit(localResources.sessionDocument(),
+                    localResources.nextTurnId());
+        catch (Exception e)
+            outcome = PersistenceOutcome(PersistenceKind.error, e.msg.idup, true);
+        telemetryOrCreate().recordSaveOutcome(outcome.kind);
+        return outcome;
+    }
+
+    private void synchronizeModelChangeState() {
+        try
+            publishRunStats(true);
+        catch (Exception e)
+            logger.errorf("agent %s model stats synchronization failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        try
+            synchronizeAgentMetadata(true);
+        catch (Exception e)
+            logger.errorf("agent %s model metadata synchronization failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private void publishRunStats(bool containProjectionFailures = false) {
+        auto stats = localResources.currentStats();
+        const running = state == AgentLifecycleState.running || state == AgentLifecycleState
+            .stopping;
+        const phase = running ? TuiPhase.thinking : TuiPhase.idle;
+        if (containProjectionFailures) {
+            try
+                projection.updateRuntimeStatus(stats, phase);
+            catch (Exception e)
+                logger.errorf("agent %s model view publication failed: %s",
+                        bootstrap.agentId, e.msg).collectException;
+        } else {
+            projection.updateRuntimeStatus(stats, phase);
+        }
+        try
+            emitStats(stats, false);
+        catch (Exception e)
+            logger.errorf("agent %s stats publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private void publishAssignedSessionStats() {
+        auto stats = localResources.currentStats();
+        projection.updateRuntimeStatus(stats, TuiPhase.idle);
+        emitStats(stats, false);
+    }
+
+    private void publishFinalRunStats(AgentStats stats) {
+        emitStats(stats, true);
+    }
+
+    private void emitStats(AgentStats stats, bool terminal) {
+        publishStats(stats);
+        if (statsPublisher is null)
+            return;
+        if (terminal)
+            statsPublisher.publishTerminal(stats);
+        else
+            statsPublisher.publish(stats);
+    }
+
+    private void synchronizeAgentMetadata(bool publishChanges) {
+        auto nextManifest = localResources.skillManifest(bootstrap.agentId);
+        const manifestChanged = !hasSkillManifest || publishedSkillManifest != nextManifest;
+        publishedSkillManifest = nextManifest;
+        hasSkillManifest = true;
+
+        auto nextSelection = localResources.currentModelSelection(bootstrap.agentId);
+        const selectionChanged = !hasModelSelection || publishedModelSelection != nextSelection;
+        publishedModelSelection = ownedModelSelection(nextSelection);
+        hasModelSelection = true;
+        if (!publishChanges || statsPublisher is null)
+            return;
+        foreach (subscriber; statsPublisher.subscriberSnapshot()) {
+            if (manifestChanged)
+                publishCurrentSkillManifest(subscriber);
+            if (selectionChanged)
+                publishCurrentModelSelection(subscriber);
+        }
+    }
+
+    private void publishCurrentMetadata(WeakAddress subscriber) {
+        if (hasSkillManifest)
+            publishCurrentSkillManifest(subscriber);
+        if (hasModelSelection)
+            publishCurrentModelSelection(subscriber);
+    }
+
+    private void publishCurrentSkillManifest(WeakAddress subscriber) {
+        auto outgoing = publishedSkillManifest;
+        outgoing.agentId = outgoing.agentId.idup;
+        scope (exit)
+            outgoing = SkillManifestSnapshot.init;
+        try
+            dynSend(subscriber, "skillManifest", outgoing);
+        catch (Exception e)
+            logger.errorf("agent %s skill manifest delivery failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private void publishCurrentModelSelection(WeakAddress subscriber) {
+        auto outgoing = ownedModelSelection(publishedModelSelection);
+        scope (exit)
+            outgoing = ModelSelectionSnapshot.init;
+        try
+            dynSend(subscriber, "modelSelection", outgoing);
+        catch (Exception e)
+            logger.errorf("agent %s model selection delivery failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private AgentProjectionHostState projectionHostState() {
+        return AgentProjectionHostState(pipelineDisplayActive
+                ? AgentLifecycleState.running : state, activeRunId.idup);
+    }
+
+    private void pipelineDisplayFinished() {
+        string runId;
+        string terminalId;
+        string restorationError;
+        const displayId = pipelineDisplay.currentDisplayId();
+        if (!viewRecoveryRequired && projection.finalRunBoundary(runId,
+                terminalId) && attachment !is null && displayId.length != 0) {
+            auto lifecycle = attachment.restoreRunLifecycle(runId, terminalId, displayId);
+            if (!lifecycle.synchronousFailure && attachment.requiredLifecyclePending) {
+                pipelineRestorationPending = true;
+                resumeDueContinuation();
+                return;
+            }
+            restorationError = lifecycle.error;
+        }
+        finishPipelineRestoration(restorationError);
+    }
+
+    private void finishPipelineRestoration(string error = null) {
+        pipelineRestorationPending = false;
+        pipelineDisplayActive = false;
+        if (pipelineDisplay !is null)
+            pipelineDisplay.restorationCompleted(error);
+        resumeDueContinuation();
+        if (!hasDeferredPipelineAttachment)
+            return;
+        auto deferred = deferredPipelineAttachment;
+        deferredPipelineAttachment = AttachView.init;
+        hasDeferredPipelineAttachment = false;
+        attachView(deferred);
+    }
+
+    private void attachmentDidAttach(string requestId) {
+        projection.enableLive(attachment.currentAgentId,
+                attachment.currentAttachmentEpoch, attachment.currentDestination);
+        viewRecoveryRequired = false;
+        if (requestId.length != 0)
+            sendCommandResult(CommandResult(requestId.idup, CommandResultKind.succeeded, null));
+    }
+
+    private void publishSessionSwitchFinalization(SessionSwitchFinalization outcome) {
+        try {
+            if (supervisor.empty)
+                throw new Exception("session finalization host is unavailable");
+            dynSend(supervisor, "sessionSwitchFinalized", outcome);
+        } catch (Exception e) {
+            logger.errorf("agent %s session finalization publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        }
+    }
+
+    private void publishAttachmentUnavailable(AttachmentUnavailable outcome) {
+        projection.disableLive();
+        viewRecoveryRequired = true;
+        if (pipelineRestorationPending)
+            finishPipelineRestoration(outcome.error);
+        try {
+            if (supervisor.empty)
+                throw new Exception("attachment host is unavailable");
+            dynSend(supervisor, "attachmentUnavailable", outcome);
+        } catch (Exception e)
+            logger.errorf("agent %s attachment failure publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private void resumeDueContinuation() {
+        try
+            sendOutstandingContinuation();
+        catch (Exception e) {
+            if (activeRunId.length == 0 || runFinalizer is null || !runFinalizer.active) {
+                logger.errorf("agent %s continuation resume failed without an active run: %s",
+                        bootstrap.agentId, e.msg).collectException;
+                return;
+            }
+            if (lastResultAvailable)
+                advancePhase = AdvancePhase.decision;
+            failAdvance("resumed continuation handoff failed: " ~ e.msg);
+        }
+    }
+
+    private void sendOutstandingContinuation() {
+        if (!continuationOutstanding || continuationSent || shutdownRequested)
+            return;
+        if (attachment !is null && attachment.deferContinuation())
+            return;
+        auto message = ContinueRun(activeRunId, expectedContinuationId);
+        beforeContinuationSend();
+        continuationSent = true;
+        try
+            dynSend(self.address, "continueRun", message);
+        catch (Exception e) {
+            continuationSent = false;
+            throw e;
+        }
+    }
+
+    private void scheduleNextContinuation() {
+        assert(!continuationOutstanding);
+        ++continuationSequence;
+        expectedContinuationId = activeRunId ~ "-continuation-" ~ continuationSequence.to!string;
+        continuationOutstanding = true;
+        continuationSent = false;
+        sendOutstandingContinuation();
+    }
+
+    private void closeCurrentRun(AgentLifecycleState nextState) {
+        state = nextState;
+        activeRunId = null;
+        expectedContinuationId = null;
+        continuationOutstanding = false;
+        continuationSent = false;
+        drainAfterAdvance = false;
+    }
+
+    /// Diagnostics only: the sample never changes what the boundary does.
+    private void sampleCommandMailbox() {
+        auto address = self.address;
+        if (address.empty)
+            return;
+        try {
+            auto sample = address.mailboxSample;
+            if (!sample.available)
+                return;
+            telemetryOrCreate().observeMailbox(sample.depth, sample.dropped);
+        } catch (Exception e)
+            logger.errorf("agent %s mailbox pressure sample failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private static SnapshotResendReason snapshotResendReason(SnapshotAck ack,
+            ulong offeredRevision, ulong builderRevision) {
+        if (ack.projectionRevision != offeredRevision)
+            return SnapshotResendReason.revisionMismatch;
+        if (!ack.accepted)
+            return SnapshotResendReason.viewRejected;
+        if (builderRevision != offeredRevision)
+            return SnapshotResendReason.projectionChanged;
+        return SnapshotResendReason.none;
+    }
+
+    private void recordSnapshotExhaustion(bool pendingBefore) {
+        if (!pendingBefore || attachment is null || attachment.state != AttachmentState.detached)
+            return;
+        if (attachment.presentationRecoveryRequired)
+            telemetryOrCreate().recordSnapshotExhausted();
+    }
+
+    private void finishHistoryCommand(string requestId, string[] failures) {
+        if (failures.length == 0) {
+            sendCommandResult(CommandResult(requestId.idup, CommandResultKind.succeeded, null));
+            return;
+        }
+        import std.array : join;
+
+        sendCommandResult(CommandResult(requestId.idup,
+                CommandResultKind.failed, failures.join("; ").idup));
+    }
+
+    private void rejectCommand(string requestId, string error) {
+        sendCommandResult(CommandResult(requestId.idup, CommandResultKind.rejected, error.idup));
+    }
+
+    private void publishActiveSessionChanged(string operationId, string oldActiveId,
+            string newActiveId, SessionMetaSnapshot session, CommandResultKind kind, string error) {
+        ActiveSessionChanged changed;
+        changed.operationId = operationId;
+        changed.oldActiveId = oldActiveId;
+        changed.newActiveId = newActiveId;
+        changed.result = CommandResult(operationId, kind, error);
+        changed.session = ownedSessionSnapshot(session);
+        try {
+            if (supervisor.empty)
+                throw new Exception("session host is unavailable");
+            dynSend(supervisor, "activeSessionChanged", changed);
+        } catch (Exception e) {
+            logger.errorf("agent %s session assignment publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        }
+    }
+
+    private void publishActiveSessionChanged(ActiveSessionChanged changed) {
+        changed = ownedActiveSessionChanged(changed);
+        try {
+            if (supervisor.empty)
+                throw new Exception("session host is unavailable");
+            dynSend(supervisor, "activeSessionChanged", changed);
+        } catch (Exception e) {
+            logger.errorf("agent %s session operation publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        }
+    }
+
+    private void sendPipelineDisplayResult(CommandResult result) {
+        if (pipelineReplies !is null) {
+            try
+                pipelineReplies.pipelineCommandResult(result);
+            catch (Exception e)
+                logger.errorf("agent %s pipeline command result publication failed: %s",
+                        bootstrap.agentId, e.msg).collectException;
+            return;
+        }
+        sendCommandResult(result);
+    }
+
+    private void sendCommandResult(CommandResult result) {
+        try {
+            if (supervisor.empty)
+                throw new Exception("command host is unavailable");
+            dynSend(supervisor, "commandResult", result);
+        } catch (Exception e)
+            logger.errorf("agent %s command result publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    private static void appendFailure(ref string[] failures, string operation, string error) {
+        failures ~= operation ~ ": " ~ error;
+    }
+
+    private static bool historyRewritten(SummaryAgent.CompressResult result) {
+        return result.originalLength != result.newLength || result.purgedCount > 0;
+    }
+
+    private static string shortSessionId(string sessionId) @safe pure {
+        ptrdiff_t separator = -1;
+        foreach (index, character; sessionId) {
+            if (character == '-')
+                separator = cast(ptrdiff_t) index;
+        }
+        return separator >= 0 && separator + 1 < sessionId.length
+            ? sessionId[separator + 1 .. $] : sessionId;
+    }
+
+    private void publishReady() {
+        auto ready = AgentBootstrapReady(bootstrap.agentId, state);
+        ready.session = sessions.snapshot();
+        ready.error = sessions.sessionBlocked ? sessions.blockedError : null;
+        dynSend(supervisor, "agentBootstrapReady", ready);
+    }
+
+    private void failBootstrap(string error) {
+        notifyPipelineAgentDied("agent bootstrap failed during pipeline control: " ~ error);
+        state = AgentLifecycleState.stopped;
+        localResources = null;
+        sessions = null;
+        attachment = null;
+        projection = null;
+        viewSink = null;
+        statsPublisher = null;
+        closeOwnedRag();
+        auto failure = AgentBootstrapFailed(bootstrap.agentId.idup, state, error.idup);
+        dynSend(supervisor, "agentBootstrapFailed", failure);
+        self.forceShutdown();
+    }
+
+    private void notifyPipelineAgentDied(string error) {
+        if (pipelineReplies is null)
+            return;
+        try
+            pipelineReplies.pipelineAgentDied(error);
+        catch (Exception e)
+            logger.errorf("agent %s pipeline death notification failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        pipelineReplies = null;
+    }
+
+    private string closeOwnedRag() {
+        if (ownedRag is null)
+            return null;
+        string error;
+        try
+            ownedRag.close();
+        catch (Exception e) {
+            error = e.msg.idup;
+            logger.errorf("agent %s RAG close failed: %s", bootstrap.agentId,
+                    e.msg).collectException;
+        }
+        ownedRag = null;
+        return error;
+    }
+}
+
+version (unittest) {
+    import std.datetime : dur;
+    import std.json : JSONValue;
+
+    import llm.rag.access : RagAccess;
+    import llm.skill : SkillManager;
+    import my.actor : scopedActor;
+    import my.filter : ReFilter;
+
+    private final class ModelProbeResources : StandardAgentLocalResources {
+        size_t streamResets;
+        size_t promptBuilds;
+        bool lastForceRefresh;
+        bool failSkillManifest;
+
+        this(Agent agent, LlmConfig config, RagAccess ragAccess) {
+            super(agent, config, ragAccess);
+        }
+
+        override void resetModelStream() {
+            ++streamResets;
+        }
+
+        override void rebuildPrompt(bool forceRefresh) {
+            ++promptBuilds;
+            lastForceRefresh = forceRefresh;
+        }
+
+        override SkillManifestSnapshot skillManifest(string agentId) {
+            if (failSkillManifest)
+                throw new Exception("injected skill manifest failure");
+            return super.skillManifest(agentId);
+        }
+
+        void parkPromptRebuild() {
+            agentMdRebuildPending = true;
+        }
+    }
+
+    private ModelProbeResources makeModelProbeResources() {
+        auto config = makeAgentTestConfig("llmfun/config/prompt");
+        config.codeModels[0].display = "model-a";
+        config.codeModels[0].modelName = "model-a";
+        config.codeModels[0].contextSize = 100;
+        auto second = config.codeModels[0];
+        second.display = "model-b";
+        second.modelName = "model-b";
+        second.contextSize = 200;
+        config.codeModels ~= second;
+        config.activeCodeModelIndex = 0;
+        auto agent = new Agent("model-probe", config, new SkillManager, null,
+                RagAccess.init, ReFilter.init);
+        return new ModelProbeResources(agent, config, RagAccess.init);
+    }
+
+    private final class ModelProbeFactory : AgentResourceFactory {
+        override RagAccessFactory ragAccessFactory() {
+            return null;
+        }
+
+        override LlmConfig copyConfigOnAgentThread(LlmConfig source) {
+            throw new Exception("unexpected model-probe config copy");
+        }
+
+        override AgentLocalResources createOnAgentThread(AgentBootstrap bootstrap,
+                RagAccess ragAccess, WeakAddress agentAddress) {
+            throw new Exception("unexpected model-probe resource construction");
+        }
+    }
+
+    private final class ModelProbeSessionPort : AgentSessionPort {
+        override SessionLoadResult load(AgentSessionDescriptor descriptor) {
+            SessionLoadResult result;
+            result.requested = descriptor;
+            result.meta.descriptor = descriptor;
+            result.meta.extra = JSONValue.emptyObject;
+            result.document = JSONValue.emptyObject;
+            return result;
+        }
+
+        override SessionCommitResult save(AgentSessionDescriptor descriptor,
+                SessionMetaSnapshot current, JSONValue document) {
+            return SessionCommitResult.init;
+        }
+
+        override SessionCommitResult renameActive(AgentSessionDescriptor descriptor, string title) {
+            if (title.length == 0)
+                return SessionCommitResult.init;
+            SessionCommitResult result;
+            result.changed = true;
+            result.meta.descriptor = descriptor;
+            result.meta.title = title;
+            result.meta.extra = JSONValue.emptyObject;
+            return result;
+        }
+
+        override SessionLoadResult createFresh() {
+            return SessionLoadResult.init;
+        }
+    }
+
+    private final class ModelProbeViewSink : AgentViewProjectionSink {
+        override void sendViewDelta(WeakAddress destination, AgentViewDelta delta) {
+            assert(false, "a detached model-probe projection cannot send deltas");
+        }
+    }
+
+    private final class ModelProbeAckScheduler : ViewAckScheduler {
+        override void schedule(string operationId, string snapshotId, Duration delay) {
+        }
+
+        override void cancel(string operationId) {
+        }
+    }
+
+    private final class ThrowingModelProbeViewSink : AgentViewProjectionSink {
+        size_t attempts;
+
+        override void sendViewDelta(WeakAddress destination, AgentViewDelta delta) {
+            ++attempts;
+            throw new Exception("injected view delivery failure");
+        }
+    }
+
+    private AgentActor makeModelProbeActor(ModelProbeResources resources, WeakAddress supervisor) {
+        AgentBootstrap bootstrap;
+        bootstrap.agentId = "agent-a";
+        auto sessions = new ModelProbeSessionPort;
+        auto actor = new AgentActor(new ModelProbeFactory, sessions, bootstrap, supervisor);
+        actor.localResources = resources;
+        actor.sessions = new AgentSessionController(sessions);
+        auto descriptor = AgentSessionDescriptor("probe-session", "/tmp/probe-session.json");
+        assert(actor.sessions.stage(descriptor).ok());
+        actor.sessions.activateStaged();
+        actor.runFinalizer = new RunFinalizer;
+        actor.statsPublisher = new AgentStatsPublisher;
+        actor.state = AgentLifecycleState.waiting;
+        actor.projection = new AgentViewProjection(resources,
+                &actor.projectionHostState, new ModelProbeViewSink);
+        return actor;
+    }
+}
+
+@(
+        "model changes reset stream and prompt state on the agent path with exact stats and safe-point rebuilds")
+unittest {
+    auto resources = makeModelProbeResources();
+    auto initial = resources.currentStats();
+    assert(initial.contextMax == 100 && initial.compactAt == 90 && initial.model == "model-a");
+
+    auto changed = resources.changeModel("1", "agent-a");
+    assert(changed.error.length == 0);
+    assert(changed.oldModel == "model-a");
+    assert(changed.selection.activeCodeModelIndex == 1);
+    assert(changed.selection.model == "model-b");
+    assert(resources.streamResets == 1 && resources.promptBuilds == 1);
+    auto stats = resources.currentStats();
+    assert(stats.contextMax == 200 && stats.compactAt == 180 && stats.model == "model-b");
+
+    auto invalidIndex = resources.changeModel("99", "agent-a");
+    assert(invalidIndex.error.length != 0);
+    auto invalidName = resources.changeModel("missing", "agent-a");
+    assert(invalidName.error.length != 0);
+    assert(resources.currentStats() == stats);
+    assert(resources.streamResets == 1 && resources.promptBuilds == 1);
+
+    resources.parkPromptRebuild();
+    resources.afterRun();
+    assert(resources.promptBuilds == 2 && !resources.lastForceRefresh);
+    resources.rebuildPrompt(true);
+    assert(resources.promptBuilds == 3 && resources.lastForceRefresh);
+
+    auto manifest = resources.skillManifest("agent-a");
+    assert(manifest.agentId == "agent-a" && manifest.entries.length == 0);
+}
+
+@("actor-local model selection never writes shell-owned session or pin state")
+unittest {
+    import std.file : mkdirRecurse, readText, write;
+    import std.path : buildPath;
+    import llm.test_util : testArea;
+
+    auto area = testArea("task16_model_state_ownership");
+    scope (exit)
+        area.cleanup;
+    auto resources = makeModelProbeResources();
+    resources.config.dataDir = Path(buildPath(area, "data"));
+    mkdirRecurse(resources.config.dataDir.toString);
+    resources.config.activeChatSessionId = "stale-agent-session";
+    resources.config.pinnedChatSessions = ["stale-agent-pin"];
+    const sentinel = `{"activeCodeModelIndex":0,"activeChatSessionId":"newer-shell-session","pinnedChatSessions":["newer-shell-pin"]}`;
+    auto stateFile = resources.config.dataDir ~ "state.json";
+    write(stateFile.toString, sentinel);
+
+    auto byIndex = resources.changeModel("1", "agent-a");
+    assert(byIndex.error.length == 0 && byIndex.selection.model == "model-b");
+    assert(stateFile.readText == sentinel);
+
+    auto byName = resources.changeModel("MODEL-A", "agent-a");
+    assert(byName.error.length == 0 && byName.selection.model == "model-a");
+    assert(stateFile.readText == sentinel);
+}
+
+@(
+        "ChangeModel and RefreshPrompt reject running and pipeline-display states before touching agent state")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    actor.state = AgentLifecycleState.running;
+    actor.changeModel(ChangeModel("busy-model", "1"));
+    actor.refreshPrompt(RefreshPrompt("busy-prompt"));
+    actor.state = AgentLifecycleState.waiting;
+    actor.pipelineDisplayActive = true;
+    actor.changeModel(ChangeModel("display-model", "1"));
+    actor.refreshPrompt(RefreshPrompt("display-prompt"));
+
+    foreach (expected; [
+        "busy-model", "busy-prompt", "display-model", "display-prompt"
+    ]) {
+        CommandResult result;
+        assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+                result = value;
+            }));
+        assert(result.requestId == expected && result.kind == CommandResultKind.rejected);
+    }
+    assert(resources.streamResets == 0 && resources.promptBuilds == 0);
+    assert(resources.currentStats().contextMax == 100);
+}
+
+@("pipeline display brackets reject main model-turn mutations before changing state")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.pipelineDisplayActive = true;
+    const before = resources.agent.chat.toSaveJson().toString();
+
+    actor.startTurn(StartTurn("display-start", "run-display", "query"));
+    actor.resumeTurn(ResumeTurn("display-resume", "run-resume"));
+    actor.clearChat(ClearChat("display-clear"));
+    actor.forceCompact(ForceCompact("display-compact"));
+
+    foreach (expected; [
+        "display-start", "display-resume", "display-clear", "display-compact"
+    ]) {
+        CommandResult result;
+        assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+                result = value;
+            }));
+        assert(result.requestId == expected && result.kind == CommandResultKind.rejected);
+    }
+    assert(actor.activeRunId.length == 0);
+    assert(resources.agent.chat.toSaveJson().toString() == before);
+}
+
+@("pipeline close restoration replays main final and ready before releasing the display gate")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.viewSink = new ActorViewSink(actor);
+    actor.projection = new AgentViewProjection(resources,
+            &actor.projectionHostState, actor.viewSink);
+    actor.attachment = new AgentAttachment(actor.projection, actor.viewSink,
+            new ModelProbeAckScheduler, &actor.resumeDueContinuation);
+    actor.projection.beginQuery("main query");
+    actor.projection.closeRun(false, "run-main", "terminal-main");
+    actor.attachment.attach(AttachView("attach", host.address(), "agent-a", 9), false);
+
+    AgentViewSnapshot offered;
+    assert(host.receiveTimeout(1.dur!"seconds", (AgentViewSnapshot value) {
+            offered = value;
+        }));
+    actor.snapshotAck(SnapshotAck(offered.agentId, offered.attachmentEpoch,
+            offered.operationId, offered.snapshotId, offered.projectionRevision, true, null));
+
+    auto restored = actor.attachment.restoreRunLifecycle("run-main", "terminal-main", "display-1");
+    assert(!restored.synchronousFailure && actor.attachment.requiredLifecyclePending);
+    actor.pipelineDisplayActive = true;
+    actor.pipelineRestorationPending = true;
+
+    LifecycleControl finalControl;
+    assert(host.receiveTimeout(1.dur!"seconds", (LifecycleControl value) {
+            finalControl = value;
+        }));
+    assert(finalControl.kind == LifecycleControlKind.turnFinal);
+    assert(finalControl.runId == "run-main" && finalControl.terminalId == "terminal-main");
+    actor.readyAck(ReadyAck(finalControl.agentId, finalControl.attachmentEpoch,
+            finalControl.operationId, finalControl.runId,
+            finalControl.terminalId, finalControl.displayId,
+            finalControl.projectionRevision, finalControl.kind, true, null));
+    assert(actor.pipelineRestorationPending && actor.pipelineDisplayActive);
+
+    LifecycleControl readyControl;
+    assert(host.receiveTimeout(1.dur!"seconds", (LifecycleControl value) {
+            readyControl = value;
+        }));
+    assert(readyControl.kind == LifecycleControlKind.ready);
+    assert(readyControl.operationId != finalControl.operationId);
+    actor.readyAck(ReadyAck(readyControl.agentId, readyControl.attachmentEpoch,
+            readyControl.operationId, readyControl.runId,
+            readyControl.terminalId, readyControl.displayId,
+            readyControl.projectionRevision, readyControl.kind, true, null));
+    assert(!actor.pipelineRestorationPending && !actor.pipelineDisplayActive);
+}
+
+@("a waiting ChangeModel publishes current selection, stats and correlated typed results")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.changeModel(ChangeModel("model-ok", "1"));
+
+    ModelChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ModelChanged value) {
+            changed = value;
+        }));
+    assert(changed.requestId == "model-ok" && changed.oldModel == "model-a");
+    assert(changed.selection.activeCodeModelIndex == 1 && changed.selection.model == "model-b");
+    assert(changed.stats.contextMax == 200 && changed.stats.compactAt == 180);
+
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "model-ok" && result.kind == CommandResultKind.succeeded);
+    assert(resources.streamResets == 1 && resources.promptBuilds == 1);
+
+    actor.refreshPrompt(RefreshPrompt("prompt-ok"));
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "prompt-ok" && result.kind == CommandResultKind.succeeded);
+    assert(resources.promptBuilds == 2 && resources.lastForceRefresh);
+}
+
+@("live view delivery failures do not change applied model command outcomes")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.synchronizeAgentMetadata(false);
+    actor.emitStats(resources.currentStats(), false);
+    assert(actor.statsPublisher.subscribe(host.address()));
+
+    AgentStats initialStats;
+    assert(host.receiveTimeout(1.dur!"seconds", (AgentStats value) {
+            initialStats = value;
+        }));
+    assert(initialStats.model == "model-a" && initialStats.contextMax == 100);
+
+    auto sink = new ThrowingModelProbeViewSink;
+    actor.projection = new AgentViewProjection(resources, &actor.projectionHostState, sink);
+    actor.projection.enableLive("agent-a", 1, WeakAddress.init);
+    actor.changeModel(ChangeModel("view-failure", "1"));
+
+    AgentStats changedStats;
+    assert(host.receiveTimeout(1.dur!"seconds", (AgentStats value) {
+            changedStats = value;
+        }));
+    assert(changedStats.model == "model-b" && changedStats.contextMax == 200
+            && changedStats.compactAt == 180);
+    ModelSelectionSnapshot selection;
+    assert(host.receiveTimeout(1.dur!"seconds", (ModelSelectionSnapshot value) {
+            selection = value;
+        }));
+    assert(selection.activeCodeModelIndex == 1 && selection.model == "model-b");
+    ModelChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ModelChanged value) {
+            changed = value;
+        }));
+    assert(changed.requestId == "view-failure" && changed.oldModel == "model-a");
+    assert(changed.selection == selection && changed.stats == changedStats);
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "view-failure" && result.kind == CommandResultKind.succeeded);
+    assert(resources.streamResets == 1 && resources.promptBuilds == 1 && sink.attempts == 1);
+
+    actor.changeModel(ChangeModel("repeat-view-failure", "1"));
+    ModelChanged repeated;
+    assert(host.receiveTimeout(1.dur!"seconds", (ModelChanged value) {
+            repeated = value;
+        }));
+    assert(repeated.requestId == "repeat-view-failure" && repeated.oldModel == "model-b");
+    assert(repeated.selection == selection && repeated.stats == changedStats);
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "repeat-view-failure" && result.kind == CommandResultKind.succeeded);
+    assert(resources.streamResets == 2 && resources.promptBuilds == 2 && sink.attempts == 2);
+    assert(!host.receiveTimeout(25.dur!"msecs", (AgentStats value) {
+            assert(false, "a repeated model selection published duplicate steady-state stats");
+        }));
+    assert(!host.receiveTimeout(25.dur!"msecs", (ModelSelectionSnapshot value) {
+            assert(false, "a repeated model selection published duplicate selection metadata");
+        }));
+}
+
+@("same-session assignment correlates metadata failure without losing the active id")
+@system unittest {
+    import std.algorithm : canFind;
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    auto descriptor = AgentSessionDescriptor("probe-session", "/tmp/probe-session.json");
+    resources.failSkillManifest = true;
+    actor.assignSession(AssignSession("reselect-failure", descriptor));
+
+    ActiveSessionChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.operationId == "reselect-failure");
+    assert(changed.result.kind == CommandResultKind.failed);
+    assert(changed.result.error.canFind("injected skill manifest failure"));
+    assert(changed.newActiveId == descriptor.sessionId);
+    assert(changed.session.descriptor == descriptor);
+
+    resources.failSkillManifest = false;
+    actor.assignSession(AssignSession("reselect-recovery", descriptor));
+    ActiveSessionChanged recovered;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            recovered = value;
+        }));
+    assert(recovered.operationId == "reselect-recovery");
+    assert(recovered.result.kind == CommandResultKind.succeeded);
+    assert(recovered.newActiveId == descriptor.sessionId);
+}
+
+@("active delete recovery republishes the actual assignment and returns fresh publication failures")
+@system unittest {
+    import std.algorithm : canFind;
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    resources.failSkillManifest = true;
+    RecoverActiveDelete request;
+    request.requestId = "recover-publication-failure";
+    request.operationId = "delete-operation";
+    request.expectedActiveId = "deleted-session";
+    request.successorId = actor.sessions.snapshot().descriptor.sessionId;
+    actor.recoverActiveDelete(request);
+
+    ActiveSessionChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.result.requestId == request.requestId);
+    assert(changed.operationId == request.operationId);
+    assert(changed.oldActiveId == request.expectedActiveId);
+    assert(changed.newActiveId == request.successorId);
+    assert(changed.result.kind == CommandResultKind.failed);
+    assert(changed.result.error.canFind("injected skill manifest failure"));
+
+    resources.failSkillManifest = false;
+    auto before = changed;
+    request.requestId = "recover-publication-success";
+    actor.recoverActiveDelete(request);
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(before.result.kind == CommandResultKind.failed);
+    assert(changed.result.kind == CommandResultKind.succeeded);
+    assert(changed.result.requestId == request.requestId);
+    assert(changed.newActiveId == actor.sessions.snapshot().descriptor.sessionId);
+    assert(changed.session.descriptor.sessionId == request.successorId);
+    assert(actor.sessions.snapshot().descriptor.sessionId == request.successorId);
+
+    resources.failSkillManifest = true;
+    request.requestId = "recover-different-current";
+    request.successorId = "staged-session-that-is-no-longer-current";
+    actor.recoverActiveDelete(request);
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.result.kind == CommandResultKind.failed);
+    assert(changed.result.error.canFind("actual active session does not match"));
+    assert(!changed.result.error.canFind("skill manifest failure"));
+    assert(changed.newActiveId == actor.sessions.snapshot().descriptor.sessionId);
+}
+
+@(
+        "active metadata crosses controls at running and stopping boundaries while deletion and display stay gated")
+@system unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    actor.state = AgentLifecycleState.running;
+    actor.renameActive(RenameActive("rename-running", "between-step title"));
+    ActiveSessionChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.operationId == "rename-running");
+    assert(changed.result.kind == CommandResultKind.succeeded);
+    assert(changed.session.title == "between-step title");
+    assert(changed.oldActiveId == changed.newActiveId);
+    assert(actor.sessions.snapshot().title == "between-step title");
+
+    actor.state = AgentLifecycleState.stopping;
+    actor.setActivePin(SetActivePin("pin-stopping", true));
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.operationId == "pin-stopping");
+    assert(changed.result.kind == CommandResultKind.succeeded);
+    assert(changed.session.title == "between-step title");
+
+    actor.state = AgentLifecycleState.waiting;
+    actor.pipelineDisplayActive = true;
+    actor.renameActive(RenameActive("rename-display", "must not apply"));
+    actor.setActivePin(SetActivePin("pin-display", false));
+    foreach (expected; ["rename-display", "pin-display"]) {
+        assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+                changed = value;
+            }));
+        assert(changed.operationId == expected);
+        assert(changed.result.kind == CommandResultKind.rejected);
+        assert(changed.session.title == "between-step title");
+    }
+    assert(actor.sessions.snapshot().title == "between-step title");
+
+    StageSuccessor stage;
+    stage.requestId = "delete-display";
+    stage.operationId = "delete-operation";
+    stage.expectedActiveId = "probe-session";
+    stage.successor = AgentSessionDescriptor("successor", "/tmp/successor.json");
+    actor.stageSuccessor(stage);
+    actor.pipelineDisplayActive = false;
+    actor.state = AgentLifecycleState.stopping;
+    stage.requestId = "delete-stopping";
+    actor.stageSuccessor(stage);
+    foreach (expected; ["delete-display", "delete-stopping"]) {
+        CommandResult rejected;
+        assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+                rejected = value;
+            }));
+        assert(rejected.requestId == expected && rejected.kind == CommandResultKind.rejected);
+    }
+}

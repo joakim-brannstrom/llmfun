@@ -91,10 +91,11 @@ struct SummaryAgent {
         checkpointListeners ~= listener;
     }
 
-    // Sets the owning session id stamped into each CompressionCheckpoint
-    // The call sites that know it (doCompress: activeSession.id) set it
-    // before compressing; pool callbacks set their own or leave "" (the
-    // dialogue indexer refuses to index events with an empty sessionId).
+    // Sets the owning session id stamped into each CompressionCheckpoint.
+    // The call sites that know it (the agent's compress paths stamp the
+    // session it is assigned to) set it before compressing; pool callbacks set
+    // their own or leave "" (the dialogue indexer refuses to index events with
+    // an empty sessionId).
     void setCheckpointSessionId(string sessionId) {
         checkpointSessionId = sessionId;
     }
@@ -256,14 +257,11 @@ struct SummaryAgent {
     // and summarizes remaining messages.
     // Returns result with details about the compression.
     //
-    // Pre-existing same-chat cross-thread access (documented, not fixed):
-    // app_agent.doCompress can run compress(chat) on the UI thread while
-    // runToCompletion mutates the same chat on the worker thread. Turn
-    // stamping adds one more unsynchronized field (currentTurnId_) to this
-    // already-shared history. Serializing chat mutation is explicitly
-    // out of scope. The same accepted class applies on the tools array: the
-    // compression event rebuildTools hook reassigns agent.tools on the UI
-    // thread while a worker may read the old slice, dominated by the chat race.
+    // Cross-thread chat access is an accepted, documented class here: turn
+    // stamping touches currentTurnId_ without synchronization, and the
+    // compression event's rebuildTools hook reassigns agent.tools while a
+    // worker may read the old slice. The agent runs every compress call on its
+    // own execution strand, so the class is limited to the tools slice.
     CompressResult compress(ref Chat chat, ProgressCallback callback = null,
             string[] excludedTools_ = null) {
         size_t purgedCount = 0;

@@ -1,13 +1,13 @@
 /// Dialogue indexing worker: a my.actor actor (on the app's System) that owns its own embedder and indexes evicted raw dialogue into per-session RAG databases.
 ///
-/// The worker runs on an actor mailbox (spawned by DialogueIndex) and never shares its embedder or its batch-size state with the agent thread. It creates its OWN embedder from the EmbedConfig at spawn, opens a per-session write connection (WAL), and indexes each episode through the shared addToDatabase seam (which does the per-thread nBatchCache adaptation). All communication is via value messages (DiJob / DiDrain / DiDrained / DiDegraded / RiJob / RiRecord / RiDone); there is no shared state and no lock. A RiJob additionally spawns a DETACHED SummarizerActor that makes the LLM call OFF the mailbox (dedicated timeout); DiDrain bounds those in-flight summarizers up to a drain deadline before finalizing. The worker runs for the lifetime of the process (in-flight episodes are lost at exit -- a known hole) and keeps serving after a drain (later drains re-checkpoint and re-close).
+/// The worker runs on an actor mailbox (spawned by DialogueIndex) and never shares its embedder or batch-size state with the agent thread. It creates its OWN embedder from the EmbedConfig at spawn, opens per-session WAL connections, and indexes through the shared addToDatabase seam. Communication uses value messages; a RiJob spawns a DETACHED SummarizerActor for the LLM call, and DiDrain bounds in-flight summarizers before finalizing the current databases. A drain is not a final stop: the worker accepts later jobs and later drains. The separate onExit path closes every database and the embedder, reports unresolved in-flight work as unconfirmed, and physically terminates the actor.
 module llm.rag.dialogue_worker;
 
 import core.sync.mutex : Mutex;
 import core.time : Duration, dur;
 import logger = std.logger;
 import std.algorithm : filter;
-import std.array : empty;
+import std.array : empty, join;
 import std.conv : text;
 import std.datetime : SysTime, Clock;
 import std.exception : collectException;
@@ -26,6 +26,7 @@ import llm.common.config : EmbedConfig, RemoteEmbedConfig, ServerConfig;
 import llm.common.embedder : Embedder, EmbedderFactory, createEmbedder, EmbedResult, EmbedError;
 import llm.config : RagConfig, SummaryModelConfig, toRequestConfig;
 import llm.query : LlmRequester, toJson, LlamaRequestError;
+import llm.rag.access : ExternalResourceOwner;
 import llm.rag.database : Database, openDatabase, Source, SourceChecksum, SourceId;
 import llm.rag.dialogue_index : Kind, EpisodeMeta, encodeTopicName, decodeTopicName;
 import llm.rag.rag : Document, Origin, Topic, addToDatabase;
@@ -294,12 +295,14 @@ final class DialogueWorkerActor : DialogueWorkerAPI {
         SummaryModelConfig summaryCfg_;
         string reasoningPrompt_;
         SummarizerFn summarizerFn_;
+        ExternalResourceOwner externalOwner_;
     }
 
     // Worker state: only this mailbox reads or writes it; the detached
     // summarizers share no state with it.
     private {
         WeakAddress self_;
+        ActorRef actorSelf_;
         CompletionGate gate_;
         bool exited_;
         size_t nBatchCache_; // owned here (per-thread), passed by reference into the addToDatabase seam
@@ -316,8 +319,8 @@ final class DialogueWorkerActor : DialogueWorkerAPI {
 
     this(System* sys, WeakAddress owner, AbsolutePath dialogueDir, EmbedConfig embedConfig,
             RagConfig dialogueRagCfg, EmbedderFactory embedderFactory,
-            SummaryModelConfig summaryCfg = SummaryModelConfig.init,
-            string reasoningPrompt = "", SummarizerFn summarizerFn = null) @safe nothrow {
+            SummaryModelConfig summaryCfg = SummaryModelConfig.init, string reasoningPrompt = "",
+            SummarizerFn summarizerFn = null, ExternalResourceOwner externalOwner = null) @safe nothrow {
         sys_ = sys;
         owner_ = owner;
         dialogueDir_ = dialogueDir;
@@ -327,10 +330,14 @@ final class DialogueWorkerActor : DialogueWorkerAPI {
         summaryCfg_ = summaryCfg;
         reasoningPrompt_ = reasoningPrompt;
         summarizerFn_ = summarizerFn;
+        externalOwner_ = externalOwner;
     }
 
     void onSpawn(ActorRef self) {
         self_ = self.address();
+        actorSelf_ = self;
+        if (externalOwner_ !is null && !owner_.empty)
+            monitor(owner_, self.address);
         gate_ = new CompletionGate;
         try {
             // Create our OWN embedder on this thread. There is NO shared
@@ -344,19 +351,69 @@ final class DialogueWorkerActor : DialogueWorkerAPI {
                 embedder_ = null;
                 logger.warningf("dialogue worker: embedder factory threw: %s", e.msg);
             }
+            if (externalOwner_ !is null && embedder_ !is null) {
+                try
+                    externalOwner_.markOpen();
+                catch (Exception e) {
+                    settleExternalOwner("dialogue worker owner registration failed: " ~ e.msg);
+                    actorSelf_.forceShutdown();
+                    return;
+                }
+            }
             degraded_ = embedder_ is null;
             if (degraded_) {
                 logger.warning(
                         "dialogue worker: no embedder available; indexing disabled for process lifetime");
                 if (!owner_.empty)
                     dynSend(owner_, "diDegraded", "no embedder available");
+                if (externalOwner_ !is null) {
+                    settleExternalOwner("dialogue worker embedder initialization failed");
+                    actorSelf_.forceShutdown();
+                }
             }
         } catch (Throwable t) {
             killOnError("onSpawn", t);
         }
     }
 
+    private void closeResources() {
+        string[] failures;
+        string[] closedIds;
+        foreach (db; dbs_.byKeyValue) {
+            try {
+                db.value.destroy;
+                closedIds ~= db.key.idup;
+            } catch (Exception e)
+                failures ~= db.key.idup ~ ": " ~ e.msg.idup;
+        }
+        foreach (id; closedIds)
+            dbs_.remove(id);
+        if (embedder_ !is null) {
+            try {
+                embedder_.destroy();
+                embedder_ = null;
+            } catch (Exception e)
+                failures ~= "embedder: " ~ e.msg.idup;
+        }
+        if (failures.length)
+            throw new Exception(failures.join("; "));
+    }
+
+    private void settleExternalOwner(string operationError = null) {
+        try {
+            const error = externalOwner_.close(&closeResources,
+                    operationError, outstandingThreads_ == 0);
+            if (error.length)
+                logger.errorf("dialogue worker cleanup failed: %s", error).collectException;
+        } catch (Exception e)
+            logger.errorf("dialogue worker cleanup accounting failed: %s", e.msg).collectException;
+    }
+
     void onExit(ExitMsg _) {
+        scope (exit) {
+            if (!actorSelf_.address.empty)
+                actorSelf_.forceShutdown();
+        }
         exited_ = true;
         // First action: close the worker-side gate under the same mutex as the
         // summarizer's delivery path, so a late completion either delivers or
@@ -368,10 +425,16 @@ final class DialogueWorkerActor : DialogueWorkerAPI {
         // read-write open. Every handler early-returns on exited_ from here on
         // -- no ensureDb reopen, no embedder call, no finalize during
         // shutdown.
-        foreach (db; dbs_.byKeyValue) {
-            db.value.destroy;
+        const operationError = outstandingThreads_ == 0 ? null : text("dialogue worker exited with ",
+                outstandingThreads_, " in-flight reasoning operations");
+        if (externalOwner_ !is null) {
+            settleExternalOwner(operationError);
+            return;
         }
-        dbs_ = null;
+        try
+            closeResources();
+        catch (Exception e)
+            logger.errorf("dialogue worker cleanup failed: %s", e.msg).collectException;
     }
 
     void onException(Exception e) {
@@ -3018,4 +3081,87 @@ unittest {
         }
     }
     assert(indexed, "post-drain riRecord not indexed");
+}
+
+version (unittest) {
+    import core.atomic : atomicLoad, atomicOp, atomicStore;
+
+    import llm.rag.access : DependentRecord, DependentState, DependentStopPort,
+        RagAccessFactory, ServiceLifetimeRegistry;
+
+    private shared size_t leaseEmbedderDestroyCalls;
+
+    private final class LeaseTrackingEmbedder : WkEmbedder {
+        override void destroy() {
+            atomicOp!"+="(leaseEmbedderDestroyCalls, 1);
+        }
+    }
+
+    private Embedder leaseTrackingEmbedderFactory(EmbedConfig _) {
+        return new LeaseTrackingEmbedder;
+    }
+
+    private final class DialogueLeaseTerminationObserver {
+        private WeakAddress output_;
+
+        this(WeakAddress output) {
+            output_ = output;
+        }
+
+        void onDownMessage(DownMsg outcome) {
+            dynSend(output_, "dialogueLeaseTerminated", outcome);
+        }
+    }
+
+    private final class DialogueLeaseStopPort : DependentStopPort {
+        override void requestStop(string shutdownId) {
+        }
+    }
+
+    @("DialogueWorkerActor userShutdown closes its lease and embedder before physical termination")
+    @system unittest {
+        auto area = testArea("dialogue_worker_lease_shutdown");
+        scope (exit)
+            area.cleanup();
+        auto sys = makeSystem;
+        scope (exit)
+            sys.shutdown();
+        auto sup = scopedActor;
+        auto factory = new RagAccessFactory(() => null);
+        auto registry = new ServiceLifetimeRegistry(factory, null);
+        registry.register("dialogue-worker", new DialogueLeaseStopPort);
+        registry.observeTerminal((DependentRecord outcome) {
+            dynSend(sup.address(), "dialogueLeaseStopped", outcome);
+        });
+        auto observer = sys.spawn!DialogueLeaseTerminationObserver(sup.address());
+        auto lease = factory.acquireExternal("dialogue-worker");
+        atomicStore(leaseEmbedderDestroyCalls, 0);
+        auto cfg = EmbedConfig(RemoteEmbedConfig(modelName: "lease", dimensions: 8));
+        auto worker = sys.spawn!DialogueWorkerActor(&sys, observer.weakRef, area.workArea, cfg, RagConfig.init,
+                &leaseTrackingEmbedderFactory, SummaryModelConfig.init,
+                "fake prompt", null, lease);
+        auto drainGate = new CompletionGate;
+        Channel!DialogueWorkerAPI(worker, null).diDrain(DiDrain(sup.address(),
+                drainGate, Duration.zero));
+        assert(sup.receiveTimeout(10.dur!"seconds", (DiDrained _) {}),
+                "worker did not become ready for its final stop");
+        drainGate.close();
+        sendExit(worker, ExitReason.userShutdown);
+
+        DependentRecord terminal;
+        DownMsg down;
+        foreach (_; 0 .. 2) {
+            const received = sup.receiveTimeout(10.dur!"seconds", (DependentRecord outcome) {
+                terminal = outcome;
+            }, (DownMsg outcome) { down = outcome; });
+            assert(received, text("worker close/Down missing; registry=", registry.snapshot(), " outstanding=",
+                    factory.outstandingOwners, " embedder destroys=",
+                    atomicLoad(leaseEmbedderDestroyCalls)));
+        }
+        assert(terminal.userId == "dialogue-worker");
+        assert(terminal.state == DependentState.stopped, terminal.error);
+        assert(down.source == worker.weakRef);
+        assert(factory.outstandingOwners == 0);
+        assert(atomicLoad(leaseEmbedderDestroyCalls) == 1);
+    }
 }

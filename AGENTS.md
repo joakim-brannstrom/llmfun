@@ -17,8 +17,8 @@ llmfun/
 |   |-- app.d                  # Thin command dispatcher
 |   |-- utility_app.d          # Manual test utility entry (dub config llmfun_util)
 |   `-- llm/
-|       |-- agent/             # Agent (package.d) + AgentContext (context.d)
-|       |-- app_agent/         # agent subcommand: AgentApp, TUI glue, slash commands
+|       |-- agent/             # Agent library + run driver, AgentActor, projection/attachment/session seams
+|       |-- app_agent/         # agent subcommand: shell host, entries, command client, pipeline invocation, slash
 |       |-- app_rag.d          # rag subcommand
 |       |-- app_mcp.d          # mcp subcommand
 |       |-- app_tool_metrics.d # tool_metrics subcommand
@@ -35,7 +35,8 @@ llmfun/
 |       |-- tool_call/         # Tool registry, broker, tools (io/ = file tools)
 |       |-- mcp_server/        # MCP server (JSON-RPC 2.0 over stdio)
 |       |-- metric/            # Metrics aggregation and monitoring
-|       `-- tui/               # TUI D bindings
+|       |-- tui/               # TUI D bindings
+|       `-- ui/                # Neutral UI DTOs shared by agent projections and view receivers
 |-- common/                    # Shared embedder interface and config types
 |-- local_model/               # Local inference via llama.cpp
 |-- cpp_tui/                   # C++ TUI library with C API for D interop
@@ -84,6 +85,9 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 - Prefer interpolated strings: `i"Found $(count) results".text`, not `format!"Found %s"`.
 - Prefer backtick strings when embedding `"` or `\`.
 - **Never initialize a `string` with `= ""`** - D auto-initializes.
+- A `string` has immutable character data. Do not repeat `.idup` when passing, retaining, or copying a valid immutable string between owners or actors; a value copy shares the immutable data.
+- Use `.idup` to create immutable data from mutable storage such as `char[]`, or from a `const(char)[]` view when immutable ownership is required. An unchecked cast does not establish this ownership; later mutation through a mutable alias is not a valid ownership test.
+- Preserve independent mutable array shells, JSON values and nested objects where ownership requires. A separate fresh-buffer requirement must be explicit; it is not implied by ordinary immutable value ownership.
 - Prefer an immediately invoked local function over a declared variable plus branches.
 - Zero-initialize floating point explicitly; D's default is NaN.
 
@@ -114,6 +118,7 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 - **@system** only for raw pointers, assembly, and C interop.
 - **pure** when the function reads or writes no global mutable state.
 - **nothrow** when the function cannot throw; prefer error-return types in such APIs.
+- **Never use `protected` in a class.** Use `private` for implementation details, `package` for internal seams, or `public` for supported API; do not create subclass-only visibility contracts.
 
 ### General
 
@@ -126,18 +131,45 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 
 `app.d` is an ultra-thin dispatcher: it parses CLI args via `argparse` and routes to `appMain` overloads in `app_agent/package.d`, `app_rag.d`, `app_mcp.d`, `app_tool_metrics.d`.
 
+The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.d` for a normal invocation and `app_agent/actor_one_shot.d` for `-p`. The interactive entry builds its own actor system and worker pool, spawns the shell-only `AppAgentActor` host and waits for the root's typed `AgentDone`; the one-shot entry is synchronous to its caller, publishes one correlated `TurnTerminal` and attaches no view. Neither entry reads a runtime selector or an environment mode. Both take their pool capacity from `runtimePoolSize` (4) in `app_agent/runtime_config.d`.
+
+`-p` keeps two deliberate limits of the actor path: (1) console output is rendered from the closed run's own `ProcessResult`, so a multi-step run prints the final step's console lines and never replays session history; (2) the one-shot builds no dialogue/reasoning index worker, so it does not feed the memory tiers. It does keep the assigned session in the global state file.
+
 ### Agent
 
 - `Agent` (`agent/package.d`, module `llm.agent`): vision, streaming, feedback, stuck-loop detection.
 - `AgentContext` (`agent/context.d`) is the tool-execution context: decoupled from `Agent` and constructible standalone with injected RAG/metrics dependencies.
 - `AgentPool` (`agent_pool.d`) runs agents concurrently on a thread pool; agents communicate through a `Chat` history with role-based messages.
+- The generic library stays independent of the application shell: `Agent.process` and `Agent.runToCompletion` are supported synchronous API (pipeline nodes and the resumable `AgentRunDriver` use the same semantics).
+
+### Main-agent execution
+
+- `AgentActor` (`agent/actor.d`) is the execution owner. It builds the main `Agent`, chat, tools, monitor, prompt, skills and stats on its own execution path, owns the assigned session and runs one logical step per command.
+- `AgentRunDriver` (`agent/run_driver.d`) holds the resumable run state. One `advance` is one loop iteration: `process(interrupt)`, result observation, decisions, compression and resets stay in order. `Agent.process`/`Agent.runToCompletion` remain the synchronous facade with the same semantics, so pipeline nodes and `AgentPool` need no actor.
+- `AgentSessionController` (`agent/session_controller.d`) stages load, save, rename and activation through the typed `AgentSessionPort` (`agent/session_port.d`); `app_agent/session_port_adapter.d` is the application side. The agent is the only writer of the assigned session, and the shell handles non-active sessions and the global state file from acknowledgments.
+- Every accepted run closes through `AgentRunFinalizer` (`agent/run_finalizer.d`) with one correlated `TurnTerminal` that carries independent execution, persistence and presentation outcomes. A rejected command gets a `CommandResult` and no run id.
+
+### View projection and attachment
+
+- Neutral value DTOs and codecs live in `ui/types.d` and `ui/typed.d`, and the wire protocol is `agent/protocol.d`; none of them imports the application shell.
+- `AgentViewProjection` (`agent/projection.d`) builds complete snapshots from agent-owned state. `AgentAttachment` (`agent/attachment.d`) negotiates view selection and snapshot acceptance, and it pauses one due continuation while a required exchange is outstanding.
+- `app_agent/host_view.d` (shell) and `tui/view_receiver.d` (TUI actor) hold presentation-only state: one selected agent and epoch, revisioned live deltas, and a final/ready gate. Ordinary revisions may have gaps and are repaired by the next complete snapshot; no UI event decides a control result.
+
+### Service ownership and teardown
+
+- `CompositionServices` (`composition_services.d`) is the root. It owns the `RagAccessFactory`, prepares the persistent schema, registers dependents in `ServiceLifetimeRegistry` and finalizes process backends after the barriers; it never shares one raw primary RAG.
+- The main agent and each pipeline invocation open their own complete `OwnedRagAccess` from the factory. Services that use such resources (memory tier, auto-optimize, dialogue/reasoning worker, drop sync, schema preparation) take an `ExternalResourceOwner` lease and confirm it after their last operation. Clients see value-only `RagAccess`; no database, embedder or mutable array escapes it.
+- Shutdown order is commit, bounded index drain, owner-local RAG/resource close, `AgentStopped`, remaining dependent last-operation and owner-close barriers, root backend/final-state cleanup, then system/pool teardown. `app_agent/shutdown_supervisor.d` reports clean, degraded or unconfirmed outcomes, and a `Down` without `AgentStopped` stays unconfirmed.
+- One unexpected death may be replaced once by `app_agent/recovery_supervisor.d` with fresh owner-local resources from the live root factory, the last acknowledged session and the persistent corpus. No work is replayed, and a second death exits non-zero.
 
 ### Chat sessions
 
 - One JSON file per session under `<dataDir>/chat/<id>.json`. `SessionStore` (`session/`) speaks JSON only; `app_agent` bridges it to the agent's `Chat`.
 - Session id == filename, immutable, `<YYYYMMDD-HHMMSS>-<4hex>`, regex-validated at every store entry point (path traversal). Title lives in the header; rename edits the header only.
-- Single writer (the agent thread), every write atomic (tmp file + rename).
-- System-prompt entries are stripped before save and re-set at startup. One-shot mode (`-p`) appends to the last active session.
+- Single active writer: only the `AgentActor` session controller writes the assigned session, and the shell never does. Every write is atomic (tmp file + rename).
+- A staged change loads and activates the target before it replaces the current assignment, so a failed load or save keeps the current file. A corrupt session keeps its own path and bytes; the agent uses a distinct fresh session or reports the session as blocked.
+- An active delete needs an idle agent with no pipeline display, activates a distinct successor before the checked deletion, and is ignored while running, stopping or displaying. An unknown outcome forbids deletion and a restart never resumes it.
+- System-prompt entries are stripped before save and re-set at startup. One-shot mode (`-p`) assigns the last active session as well.
 - Full documentation: `doc/sessions.md`.
 
 ### Turn ids and compression
@@ -145,13 +177,13 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 - Every history entry carries a `turnId`; 0 = no turn. A turn is one user query plus everything produced while answering it.
 - Only `Chat.add` decides boundaries: a user-query message opens a turn, every other insertion continues it; vision chats open one explicitly.
 - The counter is per-Chat, never static/shared; the high-water mark persists in the session header.
-- Invariants (sorted history, active-turn stamps > 0, no id reuse) are pinned by unittests; legacy files are reconstructed on load.
+- Invariants (sorted history, active-turn stamps > 0, no id reuse) are pinned by unittests; older-format session files are reconstructed on load.
 - Projections: `getDialogueHistory()` (facts) and `getReasoningTrace()` (trace). Harness control traffic appears in neither.
 - Compression multicasts a checkpoint once per compression that evicts verbatim content. Listeners must not block and must not throw.
 
 ### Searchable dialogue and reasoning history
 
-- `DialogueIndex` (`rag/dialogue_index.d`) is owned by the agent thread and drives a worker actor on its own thread (`rag/dialogue_worker.d`); the worker owns its own embedder and exchanges value messages only.
+- `DialogueIndex` (`rag/dialogue_index.d`) is constructed by the shell host in `AppAgentActor.startSetup`, holds an `ExternalResourceOwner` lease and drives a worker actor on its own thread (`rag/dialogue_worker.d`); the worker owns its own embedder and exchanges value messages only. `ReasoningIndex` shares that worker. The shell owns these indexes but never writes the assigned session.
 - Episodes go into per-session SQLite WAL databases (default `llmfun/data/dialogue`), one db per session, as Topic sources. Dedup identity is topic + content; a turn split across two checkpoints merges. FTS is rebuilt synchronously after every job that committed chunks.
 - Turn metadata is always derived by decoding topic names, never from worker memory.
 - Indexing is asynchronous (~2-3 s lag, stated in the tool description). When the agent should query is prompted from `llmfun/config/prompt/AGENT.md`, not from a code constant.
@@ -162,6 +194,7 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 
 - Delegate registry (`app_agent/slash.d`): `SlashCommand` structs with name, aliases, help lines, `SlashArgMode`, help `order`, and an `AgentStatus delegate(ref AgentApp, string)` handler.
 - Built-ins are registered by group modules: `slash_core.d`, `slash_session.d`, `slash_model.d`, `slash_pipeline.d`, `slash_skills.d`.
+- Dispatch stays on the shell. A handler that needs agent state submits a correlated request (`ActorCommandClient` for model/prompt/run controls, `ActorSessionHost` for session switch/rename/delete/metadata) and renders the correlated `CommandResult`; no handler reads main-agent fields, and one-shot never builds the registry.
 - Help text is generated from the registry (order asc, then registration index); a golden unittest locks it.
 - Plugin API: `addStartupSlashCommand`, `AgentApp.registerSlashCommand`, `slashCommands()`, `sendChatMessage`, plus `SlashCommand`/`SlashArgMode`/`AgentStatus`. Docs: `doc/slash_commands.md`.
 
@@ -181,6 +214,7 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 ### Pipeline, RAG, skills
 
 - DAG pipeline engine in `pipeline/package.d` (topological sort in `pipeline/graph.d`); nodes propagate outputs to downstream nodes.
+- `/plan` and `/code` stay synchronous: `PipelineInvocation` (`app_agent/pipeline_invocation.d`) runs the unchanged graph on the invoking shell with an invocation-local RAG (`app_agent/pipeline_resources.d`) and monitor. The `AgentActor` owns the display bracket: an acknowledged start precedes the bounded lanes, a reliable FIFO fence precedes close, and the parked main view is restored after it closes.
 - RAG: SQLite + FTS5 + sqlite3-vec; embedder factory with HTTP (OpenAI-compatible) and local (llama.cpp) backends.
 - Skills follow the Agent Skills standard: a directory with `SKILL.md` plus optional `references/`, `scripts/`, `assets/`. Built-ins live in `llmfun/skills/`; loading copies the skill into the sandbox workarea. Docs: `doc/skills.md`.
 
