@@ -35,6 +35,7 @@ import llm.chat : Chat, Message, ToolMessage, ToolResponse, Role, turnIdOf, dial
 import llm.common.config : EmbedConfig, RemoteEmbedConfig;
 import llm.common.embedder : Embedder, EmbedError, EmbedderFactory;
 import llm.config : RagConfig, ToolLimits, SummaryModelConfig;
+import llm.rag.access : ExternalResourceOwner;
 import llm.rag.database : Database, openDatabase, SourceMatch, Search;
 import llm.rag.dialogue_worker : DiJob, DiEpisode, DiDrained, DiDrain, DiDegraded, SummarizerFn,
     ReasoningDrainBudget, CompletionGate, DialogueWorkerActor, DialogueWorkerAPI;
@@ -240,8 +241,9 @@ class DialogueIndex {
     /// owner skips the notice).
     this(AbsolutePath dialogueDir, EmbedConfig embedConfig, RagConfig dialogueRagCfg,
             System* sys, EmbedderFactory embedderFactory = null,
-            SummaryModelConfig summaryCfg = SummaryModelConfig.init, string reasoningPrompt = "",
-            SummarizerFn summarizerFn = null, WeakAddress owner = WeakAddress.init) {
+            SummaryModelConfig summaryCfg = SummaryModelConfig.init,
+            string reasoningPrompt = "", SummarizerFn summarizerFn = null,
+            WeakAddress owner = WeakAddress.init, ExternalResourceOwner externalOwner = null) {
         import std.file : exists;
 
         if (!dialogueDir.toString.exists) {
@@ -254,8 +256,8 @@ class DialogueIndex {
         this.dialogueDir = dialogueDir;
         this.embedConfig = embedConfig;
         this.dialogueRagCfg = dialogueRagCfg;
-        this.worker = sys.spawn!DialogueWorkerActor(sys, owner, dialogueDir, embedConfig,
-                dialogueRagCfg, embedderFactory, summaryCfg, reasoningPrompt, summarizerFn);
+        this.worker = sys.spawn!DialogueWorkerActor(sys, owner, dialogueDir, embedConfig, dialogueRagCfg,
+                embedderFactory, summaryCfg, reasoningPrompt, summarizerFn, externalOwner);
         this.actorChannel_ = Channel!DialogueWorkerAPI(worker, null);
         logger.tracef("DialogueIndex: spawned worker for dir '%s'", dialogueDir);
     }

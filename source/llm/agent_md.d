@@ -23,7 +23,8 @@ public import my.path : Path, AbsolutePath;
 import llm.utility : computeContentHash;
 import llm.config : AgentsMdCompression, AgentsMdConfig, CompressionMode,
     CodeModelConfig, LlmConfig, RagConfig, agentsMdSourceSummary, effectiveAgentsMd;
-import llm.rag.rag : RAG, Document, Origin, Topic, Offset, add, Url;
+import llm.rag.access : RagAccess;
+import llm.rag.rag : Document, Origin, Topic, Offset, Url;
 import llm.summary_agent : SummaryChunkT;
 
 /// State representation for an AGENTS.md file.
@@ -144,26 +145,30 @@ private string makeAgentMdTopicName(long checksum) @safe pure {
 
 // Remove all agent_md_* topics from RAG.
 // Used during noCwdConfig cleanup and when replacing old AGENTS.md content.
-private void removeAgentMdTopics(RAG rag) {
+private void removeAgentMdTopics(RagAccess rag) {
     if (rag is null)
         return;
-    foreach (src; rag.db.getSources()) {
-        src.origin.match!((Topic t) {
-            if (t.name.startsWith("agent_md_")) {
-                logger.tracef("Removing AGENTS.md topic '%s' from RAG", t.name);
-                rag.removeSource(Origin(t));
-            }
-        }, (Url _) { /* URLs are not AGENTS.md topics */ }, (Path _) { /* Paths are not AGENTS.md topics */ });
+    foreach (database; rag.getSources()) {
+        if (!database.isPrimary)
+            continue;
+        foreach (src; database.sources) {
+            src.origin.match!((Topic t) {
+                if (t.name.startsWith("agent_md_")) {
+                    logger.tracef("Removing AGENTS.md topic '%s' from RAG", t.name);
+                    rag.removeSourceCounted(Origin(t));
+                }
+            }, (Url _) { /* URLs are not AGENTS.md topics */ }, (Path _) { /* Paths are not AGENTS.md topics */ });
+        }
     }
 }
 
 // Remove a specific AGENTS.md topic by checksum.
-private void removeAgentMdTopic(RAG rag, long checksum) {
+private void removeAgentMdTopic(RagAccess rag, long checksum) {
     if (rag is null)
         return;
     auto topicName = makeAgentMdTopicName(checksum);
     try {
-        rag.removeSource(Origin(Topic(topicName)));
+        rag.removeSourceCounted(Origin(Topic(topicName)));
         logger.tracef("Removed AGENTS.md topic '%s' from RAG", topicName);
     } catch (Exception e) {
         logger.warningf("Failed to remove AGENTS.md topic '%s': %s", topicName, e.msg);
@@ -172,13 +177,12 @@ private void removeAgentMdTopic(RAG rag, long checksum) {
 
 // Reload AGENTS.md content into in-memory RAG.
 // Used when forceReload is true to ensure the topic exists in the ephemeral RAG.
-private void reloadAgentMdToRag(RAG rag, string content, long checksum, RagConfig ragConfig) {
+private void reloadAgentMdToRag(RagAccess rag, string content, long checksum, RagConfig ragConfig) {
     if (rag is null)
         return;
     auto topicName = makeAgentMdTopicName(checksum);
     try {
-        auto result = add(rag, Document(Origin(Topic(topicName)), content,
-                Offset.init), ragConfig);
+        auto result = rag.add(Document(Origin(Topic(topicName)), content, Offset.init), ragConfig);
         logger.tracef("Loaded AGENTS.md into in-memory RAG as '%s' (%s chunks)",
                 topicName, result.chunks);
     } catch (Exception e) {
@@ -320,7 +324,7 @@ private string agentMdRagTopic(const AgentsMdConfig agentsMd, bool summaryTreatm
 //        CWD's AGENTS.md; tests inject a fixture file so they never depend on
 //        the repo's real AGENTS.md.
 // Returns: The current AgentMdState, or a default-constructed state if no AGENTS.md is present.
-AgentMdState processAgentMd(LlmConfig config, bool noCwdConfig, RAG rag, bool forceRefresh = false,
+AgentMdState processAgentMd(LlmConfig config, bool noCwdConfig, RagAccess rag, bool forceRefresh = false,
         AgentsMdConfig agentsMd = AgentsMdConfig.init,
         const CodeModelConfig model = CodeModelConfig.init, Path agentsMdFile = Path.init) {
     import llm.summary_agent : SummaryAgent;
@@ -916,6 +920,8 @@ version (unittest) {
 
     import llm.config : RagConfig, RagDatabaseConfig;
     import llm.rag : RAG;
+    import llm.rag.access : OwnedRagAccess;
+    import llm.rag.database : Source;
     import llm.test_util : TestArea, TestEmbedder, testArea;
 
     /// Stand-in for the repo's real AGENTS.md: the cache-matrix tests process
@@ -929,12 +935,27 @@ version (unittest) {
         size_t checksum;
     }
 
-    RAG makeInMemoryAgentMdRag(ref TestArea td) {
-        auto rag = new RAG(new TestEmbedder(),
+    OwnedRagAccess makeInMemoryAgentMdRag(ref TestArea td) {
+        auto raw = new RAG(new TestEmbedder(),
                 RagDatabaseConfig(Path("/nonexistent_dir/agent_md_test.db"), "agent_md test rag"),
                 null);
-        td.addRag(rag);
-        return rag;
+        td.addRag(raw);
+        return new OwnedRagAccess(raw);
+    }
+
+    OwnedRagAccess makePersistentAgentMdRag(ref TestArea td) {
+        auto raw = new RAG(new TestEmbedder(),
+                RagDatabaseConfig(td.workArea ~ "agent_md_shared.db", "agent_md test rag"), null);
+        td.addRag(raw);
+        return new OwnedRagAccess(raw);
+    }
+
+    Source[] primarySources(RagAccess rag) {
+        foreach (database; rag.getSources()) {
+            if (database.isPrimary)
+                return database.sources;
+        }
+        return null;
     }
 
     struct CacheFixture {
@@ -973,7 +994,7 @@ unittest {
 
     // First index: exactly one source under the checksum-derived topic.
     reloadAgentMdToRag(rag, content, checksum, ragConf);
-    auto sources = rag.db.getSources;
+    auto sources = primarySources(rag);
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     bool sawTopic;
     foreach (immutable source; sources)
@@ -987,11 +1008,11 @@ unittest {
     // does this on every run): the same topic name, the dedup no-ops, still
     // one source.
     reloadAgentMdToRag(rag, content, checksum, ragConf);
-    assert(rag.db.getSources.length == 1,
-            "re-indexing the same content must not duplicate the topic, got "
-            ~ rag.db.getSources.length.to!string ~ " sources");
+    assert(primarySources(rag).length == 1,
+            "re-indexing the same content must not duplicate the topic, got " ~ primarySources(rag)
+                .length.to!string ~ " sources");
     sawTopic = false;
-    foreach (immutable source; rag.db.getSources)
+    foreach (immutable source; primarySources(rag))
         source.origin.match!((Topic t) {
             if (t.name == makeAgentMdTopicName(checksum))
                 sawTopic = true;
@@ -1004,11 +1025,11 @@ unittest {
     immutable newContent = "# Other rules\n\n- Be concise\n- Verify before asserting\n";
     immutable newChecksum = computeContentHash(newContent);
     reloadAgentMdToRag(rag, newContent, newChecksum, ragConf);
-    assert(rag.db.getSources.length == 2,
-            "changed content must land under a fresh topic, got "
-            ~ rag.db.getSources.length.to!string ~ " sources");
+    assert(primarySources(rag).length == 2,
+            "changed content must land under a fresh topic, got " ~ primarySources(rag)
+                .length.to!string ~ " sources");
     bool sawNew;
-    foreach (immutable source; rag.db.getSources)
+    foreach (immutable source; primarySources(rag))
         source.origin.match!((Topic t) {
             if (t.name == makeAgentMdTopicName(newChecksum))
                 sawNew = true;
@@ -1028,19 +1049,91 @@ unittest {
     immutable content = "# Stale topic rules\n\n- rule one\n- rule two\n";
     immutable checksum = computeContentHash(content);
     reloadAgentMdToRag(rag, content, checksum, ragConf);
-    assert(rag.db.getSources.length == 1,
-            "the seed must index the topic first, got "
-            ~ rag.db.getSources.length.to!string ~ " sources");
+    assert(primarySources(rag).length == 1,
+            "the seed must index the topic first, got " ~ primarySources(rag)
+                .length.to!string ~ " sources");
 
     // The removal the gated cache-miss branch performs: the checksum's topic
     // is gone, the source count drops to zero.
     removeAgentMdTopic(rag, checksum);
-    assert(rag.db.getSources.length == 0, "the topic must be removed");
+    assert(primarySources(rag).length == 0, "the topic must be removed");
 
     // Removing an absent topic (a second sweep, or the ragIndex=false cache
     // miss skipping the first one) is a no-op, not an error.
     removeAgentMdTopic(rag, checksum);
-    assert(rag.db.getSources.length == 0, "removing an absent topic must stay a no-op");
+    assert(primarySources(rag).length == 0, "removing an absent topic must stay a no-op");
+}
+
+@("AGENTS.md topic removals count successful writes and ignore missing topics")
+unittest {
+    import llm.rag.optimize_counter : readOptimizeCounter;
+
+    auto td = testArea("agent_md_remove_counter");
+    auto raw = new RAG(new TestEmbedder(),
+            RagDatabaseConfig(td.workArea ~ "counter.db", "agent_md counter test"), null);
+    td.addRag(raw);
+    auto rag = new OwnedRagAccess(raw);
+    scope (exit) {
+        rag.close();
+        td.cleanup();
+    }
+
+    immutable content = "# Counted topic rules\n\n- preserve write counts\n";
+    immutable checksum = computeContentHash(content);
+    reloadAgentMdToRag(rag, content, checksum, RagConfig.init);
+
+    const before = readOptimizeCounter(raw.db.db);
+    removeAgentMdTopic(rag, checksum);
+    assert(primarySources(rag).length == 0);
+    assert(readOptimizeCounter(raw.db.db) == before + 1,
+            "a present topic must increment the optimize counter exactly once");
+
+    const afterRemoval = readOptimizeCounter(raw.db.db);
+    removeAgentMdTopic(rag, checksum);
+    assert(readOptimizeCounter(raw.db.db) == afterRemoval,
+            "a missing topic must not increment the optimize counter");
+
+    reloadAgentMdToRag(rag, content, checksum, RagConfig.init);
+    const beforeSweep = readOptimizeCounter(raw.db.db);
+    removeAgentMdTopics(rag);
+    assert(readOptimizeCounter(raw.db.db) == beforeSweep + 1,
+            "the topic sweep must use the same counted, non-rebuilding removal");
+    removeAgentMdTopics(rag);
+    assert(readOptimizeCounter(raw.db.db) == beforeSweep + 1);
+}
+
+@(
+        "file-backed AGENTS.md owners see indexed topics and cleanup without changing full prompt results")
+unittest {
+    import std.file : write;
+
+    auto td = testArea("agent_md_persistent_owners");
+    scope (exit)
+        td.cleanup();
+
+    immutable content = "# Owner-local AGENTS.md\n\n- Keep every prompt intact.\n";
+    immutable checksum = computeContentHash(content);
+    immutable fullCfg = AgentsMdConfig(true, AgentsMdCompression(CompressionMode.full, 20), true);
+    LlmConfig conf;
+    conf.dataDir = td.workArea;
+    auto mdPath = td.workArea ~ "AGENTS.md";
+    write(mdPath.toString, content);
+    auto first = makePersistentAgentMdRag(td);
+
+    auto state = processAgentMd(conf, false, first, false, fullCfg, agentsMdFile: mdPath);
+    assert(state.summary == content);
+    assert(primarySources(first).length == 1);
+    first.close();
+
+    auto second = makePersistentAgentMdRag(td);
+    assert(primarySources(second).length == 1);
+    removeAgentMdTopic(second, checksum);
+    assert(primarySources(second).length == 0);
+    second.close();
+
+    auto third = makePersistentAgentMdRag(td);
+    assert(primarySources(third).length == 0);
+    third.close();
 }
 
 // These tests prove the cache rules end-to-end against a real

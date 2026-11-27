@@ -11,7 +11,7 @@ import llm.agent : Agent;
 import llm.config : LlmConfig;
 import llm.metric.monitor : MetricMonitor;
 import llm.pipeline : Pipeline, PipelineResult, pipelineBuilder, pipelineOutputAlwaysOnHook;
-import llm.rag.rag : RAG;
+import llm.rag.access : RagAccess;
 import llm.skill : makeSkillManager;
 import llm.types : IStreamCallback;
 
@@ -31,8 +31,9 @@ import llm.types : IStreamCallback;
 ///   3. Coder finalizes (pipeline stops)
 ///
 /// Both agents are transient and only exist for the duration of the pipeline.
-PipelineResult runCoderPipeline(string query, LlmConfig llmConf, RAG rag, MetricMonitor monitor,
-        bool delegate() interrupt, ReFilter toolFilter, IStreamCallback callback) {
+PipelineResult runCoderPipeline(string query, LlmConfig llmConf, RagAccess rag,
+        MetricMonitor monitor, bool delegate() interrupt, ReFilter toolFilter,
+        IStreamCallback callback) {
 
     // dfmt off
     // Agent 1: Coder
@@ -79,7 +80,7 @@ PipelineResult runCoderPipeline(string query, LlmConfig llmConf, RAG rag, Metric
         return null;
     }();
 
-    auto coder = new Agent("coder", llmConf, monitor, rag, toolFilter);
+    auto coder = new Agent("coder", llmConf, makeSkillManager(llmConf), monitor, rag, toolFilter);
     // Keep pipelineOutput visible under an enabled broker (design section
     // 4.7); resetModel fires the hook for the construction-time model
     // (design section 4.6).
@@ -91,7 +92,8 @@ PipelineResult runCoderPipeline(string query, LlmConfig llmConf, RAG rag, Metric
     coder.addUserQuery(codeQuery);
     coder.addUserQuery(query);
 
-    auto reviewer = new Agent("code_reviewer", llmConf, monitor, rag, toolFilter);
+    auto reviewer = new Agent("code_reviewer", llmConf,
+            makeSkillManager(llmConf), monitor, rag, toolFilter);
     reviewer.setBrokerAdjustHook(pipelineOutputAlwaysOnHook());
     reviewer.resetModel(llmConf.activeCodeModel);
     reviewer.setSystemPrompt(llmConf.getPrompt(tmpManager));

@@ -12,12 +12,11 @@ import std.string : join, splitLines, strip, toLower;
 import std.sumtype : match;
 
 import my.path : Path, AbsolutePath;
-import miniorm : spinSql;
 
 import llm.config : ToolLimits, RagConfig, PathCategory;
+import llm.rag.access : RagAccess;
 import llm.rag.database : cleanFts5;
-import llm.rag.rag : RAG, Document, Topic, Origin, Offset, Url, add;
-import llm.test_util : retrySql;
+import llm.rag.rag : RAG, Document, Topic, Origin, Offset, Url;
 import llm.tool_call : RegisterLlmFunctions, Context, ParamDescription,
     ParamOptional, ExecuteFuncResult, Function, baseContextToSpecific;
 import llm.tool_call.utility : checkAlphaNumUnderscore, pathToWorkarea;
@@ -25,7 +24,7 @@ import llm.tool_call.utility : checkAlphaNumUnderscore, pathToWorkarea;
 mixin RegisterLlmFunctions!();
 
 interface RAGContext : Context {
-    RAG getRAG();
+    RagAccess getRagAccess();
     bool isPathInsideWorkArea(AbsolutePath path);
     AbsolutePath workArea();
     ToolLimits getToolLimits() @safe;
@@ -79,7 +78,7 @@ private string toResult(Document[] docs) @safe {
  * - Only vectorQuery present - querySemantic
  */
 private ExecuteFuncResult queryFunc(P)(RAGContext ctx, P params) {
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
     if (params.topK < 1 || params.topK > ctx.getToolLimits().maxTopK) {
@@ -104,12 +103,12 @@ private ExecuteFuncResult queryFunc(P)(RAGContext ctx, P params) {
     try {
         Document[] docs;
         static if (__traits(hasMember, P, "textQuery") && __traits(hasMember, P, "vectorQuery")) {
-            docs = ctx.getRAG().queryBestMatch(textQuery, vectorQuery,
+            docs = ctx.getRagAccess().queryBestMatch(textQuery, vectorQuery,
                     params.topK, params.database);
         } else static if (__traits(hasMember, P, "textQuery")) {
-            docs = ctx.getRAG().queryTextSearch(textQuery, params.topK, params.database);
+            docs = ctx.getRagAccess().queryTextSearch(textQuery, params.topK, params.database);
         } else {
-            docs = ctx.getRAG().querySemantic(vectorQuery, params.topK, params.database);
+            docs = ctx.getRagAccess().querySemantic(vectorQuery, params.topK, params.database);
         }
 
         if (docs.length == 0) {
@@ -202,12 +201,12 @@ struct ListRAGDatabasesParams {
 @Function("List all available RAG databases with their names and file paths. Use this to discover database names for filtering queries") ExecuteFuncResult listRAGDatabases(
         Context baseCtx, ListRAGDatabasesParams params) {
     mixin(baseContextToSpecific!RAGContext);
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
 
     try {
-        auto infos = ctx.getRAG().getDatabaseInfo();
+        auto infos = ctx.getRagAccess().getDatabaseInfo();
         if (infos.empty) {
             return ExecuteFuncResult("No RAG databases loaded", success: true);
         }
@@ -240,7 +239,7 @@ struct LoadFileToRAGParams {
 
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
     auto path_ = pathToWorkarea(ctx, params.path, PathCategory.read, checkExist: true);
@@ -252,9 +251,8 @@ struct LoadFileToRAGParams {
         auto data = readFileUtf8(path_);
         auto relPath = relativePath(path_.toString, ctx.workArea.toString);
         auto normalizedPath = buildNormalizedPath(relPath);
-        auto result = ctx.getRAG().add(Document(Origin(Path(normalizedPath)),
+        auto result = ctx.getRagAccess().addAndRebuild(Document(Origin(Path(normalizedPath)),
                 data, Offset.init), ctx.getRagConfig());
-        retrySql!(() => ctx.getRAG.fts5Rebuild);
         return ExecuteFuncResult(i"File '$(params.path)' ($(result.length) length) added as $(
                 result.chunks) chunks to the RAG".text, success: true);
     } catch (Exception e) {
@@ -275,7 +273,7 @@ struct LoadContentToRAGParams {
         Context baseCtx, LoadContentToRAGParams params) {
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
 
@@ -295,9 +293,8 @@ struct LoadContentToRAGParams {
     }
 
     try {
-        auto result = ctx.getRAG().add(Document(Origin(Topic(params.topic)),
+        auto result = ctx.getRagAccess().addAndRebuild(Document(Origin(Topic(params.topic)),
                 params.content, Offset.init), ctx.getRagConfig());
-        retrySql!(() => ctx.getRAG.fts5Rebuild);
         return ExecuteFuncResult(i"Content ($(result.length) length) added to '$(params.topic)' as $(
                 result.chunks) chunks to the RAG".text, success: true);
     } catch (Exception e) {
@@ -316,7 +313,7 @@ struct RemoveTopicFromRAGParams {
         Context baseCtx, RemoveTopicFromRAGParams params) {
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
 
@@ -328,8 +325,7 @@ struct RemoveTopicFromRAGParams {
     }
 
     try {
-        const chunks = retrySql!(() => ctx.getRAG().removeSource(Origin(Topic(params.topic))));
-        retrySql!(() => ctx.getRAG.fts5Rebuild);
+        const chunks = ctx.getRagAccess().removeSourceAndRebuild(Origin(Topic(params.topic)));
         return ExecuteFuncResult(i"removed topic '$(params.topic)' with $(chunks) chunks from RAG".text,
                 success: true);
     } catch (Exception e) {
@@ -377,7 +373,7 @@ struct QueryReadFileParams {
         Context baseCtx, QueryReadFileParams params) {
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
     if (params.filePath.empty) {
@@ -387,17 +383,18 @@ struct QueryReadFileParams {
         return ExecuteFuncResult(i"error: lineNumber must be >= 1, got: $(params.lineNumber)".text,
                 success: false);
     }
-    if (!params.database.empty && !ctx.getRAG().databaseExists(params.database)) {
+    if (!params.database.empty && !ctx.getRagAccess().databaseExists(params.database)) {
         return ExecuteFuncResult(i"error: database '$(params.database)' not found".text,
                 success: false);
     }
 
     try {
         auto fileAsPath = Path(params.filePath);
-        auto matches = ctx.getRAG().queryReadFile(fileAsPath, params.lineNumber, params.database);
+        auto matches = ctx.getRagAccess().queryReadFile(fileAsPath,
+                params.lineNumber, params.database);
 
         if (matches.length == 0) {
-            if (!ctx.getRAG().hasFile(fileAsPath, params.database)) {
+            if (!ctx.getRagAccess().hasFile(fileAsPath, params.database)) {
                 return ExecuteFuncResult(i"error: file '$(params.filePath)' not found in RAG index".text,
                         success: false);
             }
@@ -440,20 +437,20 @@ struct ListRAGSourcesParams {
         Context baseCtx, ListRAGSourcesParams params) {
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
     if (params.limit < 1) {
         return ExecuteFuncResult(i"error: limit must be >= 1, got: $(params.limit)".text,
                 success: false);
     }
-    if (!params.database.empty && !ctx.getRAG().databaseExists(params.database)) {
+    if (!params.database.empty && !ctx.getRagAccess().databaseExists(params.database)) {
         return ExecuteFuncResult(i"error: database '$(params.database)' not found".text,
                 success: false);
     }
 
     try {
-        auto all = ctx.getRAG().listSources(params.database);
+        auto all = ctx.getRagAccess().listSources(params.database);
         const filterLower = params.filter.toLower;
         auto matched = all.filter!(a => filterLower.empty
                 || a.origin.toLower.canFind(filterLower)).array;
@@ -493,7 +490,7 @@ struct ReadRAGSourceParams {
         Context baseCtx, ReadRAGSourceParams params) {
     mixin(baseContextToSpecific!RAGContext);
 
-    if (ctx.getRAG() is null) {
+    if (ctx.getRagAccess() is null) {
         return ExecuteFuncResult("error: RAG not available", success: false);
     }
     if (params.filePath.empty) {
@@ -504,7 +501,7 @@ struct ReadRAGSourceParams {
     }
 
     try {
-        auto matches = ctx.getRAG().readSource(Path(params.filePath), params.database);
+        auto matches = ctx.getRagAccess().readSource(Path(params.filePath), params.database);
         if (matches.length == 0) {
             return ExecuteFuncResult(i"error: no document ending with '$(params.filePath)' found in the RAG index"
                     .text, success: false);
@@ -547,4 +544,227 @@ string fts5Help(long mode, string query) {
     auto help = mode == 0 ? fts5Help : fts5SimpleHelp;
     return i"\nFiltered textQuery: $(cleanFts5(query))\n\ntextQuery must be according to the FTS5 syntax.\n$(
             help)".text;
+}
+
+version (unittest) {
+    import std.file : mkdirRecurse, write;
+
+    import llm.config : LlmConfig, RagDatabaseConfig;
+    import llm.rag.access : OwnedRagAccess, RagAccess;
+    import llm.test_util : TestArea, TestEmbedder, testArea;
+
+    enum toolFixturePath = "docs/guide.md";
+    enum toolFixtureText = "alpha beta\ngamma delta";
+
+    final class RagToolContext : RAGContext {
+        private LlmConfig conf;
+        private RagAccess rag;
+
+        this(LlmConfig conf, RagAccess rag) {
+            this.conf = conf;
+            this.rag = rag;
+        }
+
+        override RagAccess getRagAccess() {
+            return rag;
+        }
+
+        override bool isPathInsideWorkArea(AbsolutePath path) {
+            import llm.utility : isPathInsideWorkarea;
+
+            return isPathInsideWorkarea(path, conf.workArea.AbsolutePath);
+        }
+
+        override AbsolutePath workArea() {
+            return conf.workArea.AbsolutePath;
+        }
+
+        override ToolLimits getToolLimits() @safe {
+            return conf.toolLimits;
+        }
+
+        override RagConfig getRagConfig() {
+            return conf.ragConfig;
+        }
+    }
+
+    struct RagToolFixture {
+        LlmConfig conf;
+        Path workArea;
+        OwnedRagAccess owner;
+        RagAccess access;
+        RagToolContext ctx;
+
+        this(ref TestArea area) {
+            workArea = area ~ "work";
+            mkdirRecurse(workArea.toString);
+            conf = LlmConfig();
+            conf.workArea = workArea;
+            conf.ragConfig.busyTimeoutMs = 2000;
+            auto raw = new RAG(new TestEmbedder, RagDatabaseConfig(area ~ "corpus.sqlite3",
+                    "persistent corpus"), null, conf.ragConfig);
+            owner = new OwnedRagAccess(raw);
+            access = owner;
+            ctx = new RagToolContext(conf, access);
+            auto added = access.addAndRebuild(Document(Origin(Path(toolFixturePath)),
+                    toolFixtureText, Offset.init), conf.ragConfig);
+            assert(added.chunks == 1, "the persistent golden fixture must contain one chunk");
+        }
+
+        void writeWorkFile(string name, string content) {
+            write((workArea ~ name).toString, content);
+        }
+
+        void close() {
+            if (owner !is null) {
+                owner.close();
+                owner = null;
+            }
+        }
+    }
+
+    alias GoldenOperation = ExecuteFuncResult delegate();
+
+    struct GoldenCase {
+        string name;
+        GoldenOperation operation;
+        bool success;
+        string message;
+    }
+
+    void runGoldenCases(GoldenCase[] cases) {
+        foreach (ref test; cases) {
+            auto actual = test.operation();
+            assert(actual.success == test.success,
+                    test.name ~ ": unexpected success flag: " ~ actual.msg);
+            assert(actual.msg == test.message,
+                    test.name ~ ":\nexpected:\n" ~ test.message ~ "\nactual:\n" ~ actual.msg);
+        }
+    }
+}
+
+@("persistent main RAG tools retain golden query, listing and source-read results")
+unittest {
+    auto area = testArea("rag_tool_persistent_queries");
+    scope (exit)
+        area.cleanup();
+    auto fx = RagToolFixture(area);
+    scope (exit)
+        fx.close();
+
+    enum documentResult = "--- Result 1 ('docs/guide.md' in database 'corpus' line 1-2 chars 0-22 ---\n"
+        ~ "alpha beta\ngamma delta";
+    GoldenCase[] cases = [
+        GoldenCase("semantic query", () => querySemantic(fx.ctx, QuerySemanticParams("alpha",
+                5, "*")), true, documentResult),
+        GoldenCase("text query", () => queryTextSearch(fx.ctx, QueryTextSearchParams("gamma",
+                5, "*")), true, documentResult),
+        GoldenCase("best-match query", () => queryBestMatch(fx.ctx,
+                QueryBestMatchParams("alpha", "alpha", 5, "*")), true, documentResult),
+        GoldenCase("line read", () => queryReadFile(fx.ctx, QueryReadFileParams(toolFixturePath,
+                2, "*", false)), true, documentResult),
+        GoldenCase("database listing", () => listRAGDatabases(fx.ctx, ListRAGDatabasesParams()), true,
+                "Available RAG databases:\ncorpus - [primary] -  'persistent corpus'"),
+        GoldenCase("source listing", () => listRAGSources(fx.ctx, ListRAGSourcesParams()), true,
+                "Sources in RAG (1 matched, showing 1):\n  [corpus] docs/guide.md (1 chunks)"),
+        GoldenCase("whole source read", () => readRAGSource(fx.ctx,
+                ReadRAGSourceParams("guide.md", "*", 65536)), true,
+                "--- Document 1 'docs/guide.md' in database 'corpus' (1 chunks, 22 bytes) ---\n"
+                ~ toolFixtureText)
+    ];
+    runGoldenCases(cases);
+}
+
+@("main RAG tools retain exact validation and missing-resource errors")
+unittest {
+    auto area = testArea("rag_tool_validation_errors");
+    scope (exit)
+        area.cleanup();
+    auto fx = RagToolFixture(area);
+    scope (exit)
+        fx.close();
+
+    enum protectedError = "error: topic 'agent_md_secret' is protected. AGENTS.md topics (agent_md_*) are managed exclusively by the system and cannot be modified via tool calls.";
+    auto helpMode = fx.conf.toolLimits.queryFtl5Mode;
+    auto aboveMax = fx.conf.toolLimits.maxTopK + 1;
+    GoldenCase[] cases = [
+        GoldenCase("zero topK", () => querySemantic(fx.ctx,
+                QuerySemanticParams("alpha", 0, "*")), false, i"error: params.topK parameter must be in range [1, $(
+                fx.conf.toolLimits.maxTopK)]".text),
+        GoldenCase("topK above maximum", () => querySemantic(fx.ctx,
+                QuerySemanticParams("alpha", aboveMax, "*")), false,
+                i"error: params.topK parameter must be in range [1, $(fx.conf.toolLimits.maxTopK)]"
+                    .text),
+        GoldenCase("empty semantic query", () => querySemantic(fx.ctx, QuerySemanticParams(" ", 5, "*")), false,
+                "error: vectorQuery must not be empty"),
+        GoldenCase("empty text query", () => queryTextSearch(fx.ctx, QueryTextSearchParams("", 5,
+                "*")), false, "error: textQuery must not be empty" ~ fts5Help(helpMode, "")),
+        GoldenCase("empty best-match vector", () => queryBestMatch(fx.ctx, QueryBestMatchParams("alpha",
+                " ", 5, "*")), false,
+                "error: vectorQuery must not be empty" ~ fts5Help(helpMode, "alpha")),
+        GoldenCase("empty read path", () => queryReadFile(fx.ctx, QueryReadFileParams("", 1,
+                "*", false)), false, "error: filePath must not be empty"),
+        GoldenCase("invalid read line", () => queryReadFile(fx.ctx, QueryReadFileParams(toolFixturePath, 0, "*",
+                false)), false, "error: lineNumber must be >= 1, got: 0"),
+        GoldenCase("missing read database", () => queryReadFile(fx.ctx, QueryReadFileParams(toolFixturePath, 1,
+                "missing", false)), false, "error: database 'missing' not found"),
+        GoldenCase("missing read file", () => queryReadFile(fx.ctx, QueryReadFileParams("missing.md", 1, "*", false)),
+                false, "error: file 'missing.md' not found in RAG index"),
+        GoldenCase("line outside file", () => queryReadFile(fx.ctx,
+                QueryReadFileParams(toolFixturePath, 99, "*", false)),
+                false, "error: file 'docs/guide.md' exists in RAG but no chunk contains line 99"),
+        GoldenCase("invalid source limit", () => listRAGSources(fx.ctx, ListRAGSourcesParams("", "*", 0)), false,
+                "error: limit must be >= 1, got: 0"),
+        GoldenCase("missing listing database", () => listRAGSources(fx.ctx,
+                ListRAGSourcesParams("", "missing", 50)), false,
+                "error: database 'missing' not found"),
+        GoldenCase("invalid source byte cap", () => readRAGSource(fx.ctx,
+                ReadRAGSourceParams(toolFixturePath, "*", 1023)),
+                false, "error: maxBytes must be >= 1024"),
+        GoldenCase("missing whole source", () => readRAGSource(fx.ctx,
+                ReadRAGSourceParams("missing.md", "*", 65536)), false,
+                "error: no document ending with 'missing.md' found in the RAG index"),
+        GoldenCase("empty load topic", () => loadContentToRAG(fx.ctx, LoadContentToRAGParams("", "content")), false,
+                "error: topic must not be empty"),
+        GoldenCase("empty load content", () => loadContentToRAG(fx.ctx,
+                LoadContentToRAGParams("valid_topic", "")), false,
+                "error: content must not be empty"),
+        GoldenCase("protected load topic", () => loadContentToRAG(fx.ctx, LoadContentToRAGParams("agent_md_secret",
+                "content")), false, protectedError),
+        GoldenCase("protected removal topic", () => removeTopicFromRAG(fx.ctx,
+                RemoveTopicFromRAGParams("agent_md_secret")), false, protectedError)
+    ];
+    runGoldenCases(cases);
+}
+
+@("file and content tools retain exact success text and synchronous FTS removal visibility")
+unittest {
+    auto area = testArea("rag_tool_load_remove_golden");
+    scope (exit)
+        area.cleanup();
+    auto fx = RagToolFixture(area);
+    scope (exit)
+        fx.close();
+
+    fx.writeWorkFile("incoming.md", "incoming unique text");
+    GoldenCase[] writes = [
+        GoldenCase("file load", () => loadFileToRAG(fx.ctx, LoadFileToRAGParams("incoming.md")), true,
+                "File 'incoming.md' (20 length) added as 1 chunks to the RAG"),
+        GoldenCase("file FTS visibility", () => queryTextSearch(fx.ctx,
+                QueryTextSearchParams("incoming", 5, "*")), true,
+                "--- Result 1 ('incoming.md' in database 'corpus' line 1-1 chars 0-20 ---\n" ~ "incoming unique text"),
+        GoldenCase("content load", () => loadContentToRAG(fx.ctx,
+                LoadContentToRAGParams("notes", "extra topic text")), true,
+                "Content (16 length) added to 'notes' as 1 chunks to the RAG"),
+        GoldenCase("content FTS visibility", () => queryTextSearch(fx.ctx,
+                QueryTextSearchParams("extra", 5, "*")), true,
+                "--- Result 1 ('topic: notes' in database 'corpus' line 1-1 chars 0-16 ---\n" ~ "extra topic text"),
+        GoldenCase("topic removal", () => removeTopicFromRAG(fx.ctx, RemoveTopicFromRAGParams("notes")), true,
+                "removed topic 'notes' with 1 chunks from RAG"),
+        GoldenCase("removed content is absent from FTS",
+                () => queryTextSearch(fx.ctx, QueryTextSearchParams("extra", 5,
+                    "*")), false, "error: search completed but no results found for textQuery: extra" ~ fts5Help(
+                    fx.conf.toolLimits.queryFtl5Mode, "extra"))
+    ];
+    runGoldenCases(writes);
 }

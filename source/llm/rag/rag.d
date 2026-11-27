@@ -179,11 +179,11 @@ class RAG {
         this.embedder = embedder;
 
         openDatabase(primary.path.AbsolutePath, embedder.modelName, embedder.dimensions, readOnly: false,
-                busyTimeout: ragConfig.busyTimeout, mmrLambda: ragConfig.mmrLambda).match!(
-                (Database db) {
+                inMemory: primary.inMemory, busyTimeout: ragConfig.busyTimeout,
+                mmrLambda: ragConfig.mmrLambda).match!((Database db) {
             this.dbs.insertBack(db);
-            this.databases ~= DatabaseInfo(primary.path,
-                primary.path.baseName.stripExtension, primary.description);
+            this.databases ~= DatabaseInfo(primary.inMemory ? ":memory:".Path
+                : primary.path, primary.path.baseName.stripExtension, primary.description);
         }, (None _) {
             openDatabase(primary.path.AbsolutePath, embedder.modelName, embedder.dimensions, readOnly: false,
                 inMemory: true, busyTimeout: ragConfig.busyTimeout,
@@ -1202,6 +1202,19 @@ unittest {
     assert(stale == null || stale.length == 0, "stale chunks of changed source must be purged");
     auto fresh = db.queryTextSearch("quokka", 10);
     assert(fresh != null && fresh.length > 0, "new chunks must be queryable");
+}
+
+@("an explicit in-memory primary opens without a database file")
+unittest {
+    import std.file : exists;
+
+    auto rag = new RAG(new TestEmbedder(50),
+            RagDatabaseConfig("ignored-memory-path".Path, "memory", inMemory: true), null);
+    scope (exit)
+        rag.destroy;
+
+    assert(rag.isPrimaryInMemory, "the explicit in-memory primary is not marked in memory");
+    assert(!exists(":memory:"), "in-memory configuration must not create a filesystem artifact");
 }
 
 @("add(rag, ...) and addToDatabase(rag.db, rag.embedder, ...) produce identical database contents")

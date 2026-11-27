@@ -82,14 +82,12 @@ struct QueryDialogueHistoryParams {
     if (di is null)
         return ExecuteFuncResult("error: dialogue index not available", false);
 
-    // The agent's RAG embedder supplies the model/dimensions for the read-only
-    // DB open and embeds the vector query; the worker's embedder is never
-    // touched (no shared state between the agent and the indexing worker).
+    // The indexing worker's embedder is never used for this synchronous query.
     auto ragCtx = cast(RAGContext) baseCtx;
-    if (ragCtx is null || ragCtx.getRAG() is null)
+    if (ragCtx is null || ragCtx.getRagAccess() is null)
         return ExecuteFuncResult("error: RAG not available", false);
 
-    auto result = di.query(ragCtx.getRAG().embedder, SessionId(sid),
+    auto result = ragCtx.getRagAccess().queryDialogue(di, SessionId(sid),
             params.textQuery.cleanFts5, params.vectorQuery, params.topK, params.maxTurnAge);
 
     if (!result.hasHistory) {

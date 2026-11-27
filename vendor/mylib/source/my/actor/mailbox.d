@@ -438,11 +438,21 @@ struct Address {
     }
 
     package void setOpen() @safe pure nothrow @nogc {
-        open_ = true;
+        try {
+            synchronized (mtx)
+                open_ = true;
+        } catch (Exception e) {
+            assert(0, "mailbox mutex should not fail while opening");
+        }
     }
 
     package void setClosed() @safe pure nothrow @nogc {
-        open_ = false;
+        try {
+            synchronized (mtx)
+                open_ = false;
+        } catch (Exception e) {
+            assert(0, "mailbox mutex should not fail while closing");
+        }
     }
 
     /** Install the bounded-incoming-mailbox bound (see README,

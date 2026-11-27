@@ -1,46 +1,64 @@
-/// Handles the 'agent' subcommand: interactive chat loop with TUI integration.
+/// Handles the 'agent' subcommand: the interactive shell host. The shell owns
+/// non-active session metadata, global state, the bounded TUI lane, pipeline
+/// display bracketing and the typed shutdown handshake; the AgentActor owns the
+/// main agent, its chat, model, prompt, skills and owner-local RAG resources.
 module llm.app_agent;
 
 import logger = std.logger;
+import core.time : msecs;
 import std.algorithm;
 import std.array : empty, array, appender;
 import std.conv : to, text;
 import std.datetime : Clock, SysTime, DateTime, UTC, Duration, dur;
 import std.exception : collectException;
 import std.format : format;
-import std.json : JSONType, JSONValue;
 import std.path : buildPath;
 import std.string : strip, startsWith, join;
-import std.sumtype : match;
 
-import llm.agent;
-import llm.agent_md;
+import llm.agent.actor : AgentActor, AgentBootstrap, AgentBootstrapFailed,
+    AgentBootstrapReady, AgentResourceFactory;
+import llm.agent.production_resources : StandardAgentResourceFactory;
+import llm.agent.protocol;
+import llm.agent.session_port : AgentSessionDescriptor, SessionMetaSnapshot;
+import llm.agent.session_controller : ownedSessionSnapshot;
+import llm.agent.stats : ModelChanged, ModelSelectionSnapshot,
+    SkillManifestEntry, SkillManifestSnapshot;
+import llm.agent.telemetry : AgentRuntimeMode, AgentTelemetrySnapshot;
+import llm.app_agent.actor_command_client;
+import llm.app_agent.pipeline_invocation : ActorPipelineControlPort,
+    PipelineInvocationFactory, StandardPipelineInvocationFactory;
+import llm.app_agent.actor_session_host;
+import llm.app_agent.host_view : HostView;
+import llm.app_agent.operational_metrics : OperationalMetrics, OperationalSnapshot;
+import llm.app_agent.recovery_supervisor;
+import llm.app_agent.session_port_adapter : SessionPortAdapter;
+import llm.app_agent.shutdown_supervisor : ShutdownCleanupKind, ShutdownResult,
+    ShutdownSupervisor, ShutdownSupervisorHost;
 import llm.app_agent.slash;
 import llm.app_agent.ui;
-import llm.app_config : UserConfig, userToLlmConfig, createRag;
-import llm.chat;
-import llm.common.config : LocalEmbedConfig, RemoteEmbedConfig;
+import llm.app_config : UserConfig, userToLlmConfig, openRagOwner;
+import llm.composition_services : BackendAdapters, CompositionServices, autoOptimizeDependentId,
+    dialogueReasoningWorkerDependentId, dropRagSyncDependentId,
+    mainAgentDependentId, memoryTierDependentId;
 import llm.common.embedder : Embedder, createEmbedder;
 import llm.config : RagConfig;
 import llm.config;
 import llm.dragdrop : DropOwner, DropReport, DropWorker, makeDropWorkerConfig;
-import llm.metric.monitor : MetricMonitor;
 import llm.query;
 import llm.rag.auto_optimize : AutoOptimizeActor;
 import llm.rag.dialogue_index : DialogueIndex;
-import llm.rag.dialogue_worker : CompletionGate, DiDrained, ReasoningDrainBudget;
 import llm.rag.drop_rag : DropRagActor;
+import llm.rag.database : timeout;
 import llm.rag.reasoning_index : ReasoningIndex, loadReasoningPrompt;
-import llm.rag.rag : RAG;
-import llm.session : SessionId, SessionMeta, SessionFile, SessionStore, isValidId;
-import llm.skill;
+import llm.rag.access : DependentRecord, DependentStopPort, RagAccessFactory,
+    ServiceLifetimeRegistry;
+import llm.session : SessionId, SessionMeta, SessionStore, isValidId;
 import llm.telemetry : sendSyslog;
 import llm.tui;
-import llm.types : ServerStat, IStreamCallback;
 import llm.utility;
 import llmfun_tui;
 
-import my.actor : WeakAddress, scopedActor;
+import my.actor : ExitReason, WeakAddress, sendExit, monitor;
 import my.optional : Optional, hasValue, orElse;
 import my.path : Path, AbsolutePath;
 
@@ -51,210 +69,51 @@ private immutable(string[]) MonthAbbr = [
     "Dec"
 ];
 
-/// Milliseconds of a message's processing time (0 when none was recorded).
-private long durationMsOf(MessageTime t) {
-    long ms;
-    t.match!((Duration d) { ms = d.total!"msecs"; }, (NoProcessingTime _) {});
-    return ms;
-}
-
-/// One replay walk's output: the turns and their already-merged blocks.
-private struct TypedTurns {
-    UiTurnData[] turns;
-    UiBlockData[] blocks;
-}
-
-// Walk a persisted history once and build the typed turns/blocks. A turn opens at a
-// user query; blocks go to their message's turn; turn order is the history's
-// sequence (turnId's job); batch ids are recomputed
-// deterministically ("<turnId>#<response index>"). Tool calls and their stored
-// responses merge by call id in one pre-pass, so replay never depends on
-// adjacency. An interrupted turn replays its in-flight calls as Cancelled
-// (never a fabricated Ok).
-private TypedTurns buildTypedTurns(Chat.MessageT[] history, ToolFlags flags) {
-    // Pass 1: pair every stored response with its call id (last write wins -
-    // the store's upsert-merge semantics for a duplicate call id).
-    ToolResponse[string] responseByCallId;
-    foreach (ref msg; history) {
-        msg.match!((ToolResponse a) { responseByCallId[a.toolCallId] = a; }, (_) {
-        });
-    }
-
-    // Pass 2: per-turn informational message counts (assistant response +1;
-    // each generated tool call +1; each tool result +1). The C-side stepCount
-    // computed over the blocks (with displayability) is the rendered number.
-    int[long] messageCount;
-    foreach (ref msg; history) {
-        msg.match!((Message a) {
-            if (a.turnId != 0 && a.role != Role.user)
-                messageCount[a.turnId]++;
-        }, (ToolMessage a) {
-            if (a.turnId != 0)
-                messageCount[a.turnId] += a.toolCalls.type == JSONType.array
-                    ? cast(int) a.toolCalls.array.length : 0;
-        }, (ToolResponse a) {
-            if (a.turnId != 0)
-                messageCount[a.turnId]++;
-        }, (VisionMessage a) {});
-    }
-
-    TypedTurns out_;
-    int[long] batchIndex; // per turn
-    int visionSeq; // vision block ids: unique across the rebuilt snapshot
-
-    foreach (ref msg; history) {
-        msg.match!((Message a) {
-            if (a.turnId == 0)
-                return; // the system prompt belongs to no turn
-            if (a.role == Role.user) {
-                if (!a.isUserQuery())
-                    return; // hidden nudge/system-style entries emit nothing
-                out_.turns ~= UiTurnData(a.turnId, TuiTurnState_Done,
-                    messageCount.get(a.turnId, 0));
-                out_.blocks ~= makeBlockData(a.turnId, "query", queryBatchId(a.turnId),
-                    TuiBlockKind_Prose, TuiBlockStatus_None, 0, null, "user", a.content, 0);
-                return;
-            }
-            if (a.role == Role.system)
-                return; // hidden today
-            // A model response: the batch's reasoning + content blocks.
-            const bi = batchIndex[a.turnId]++;
-            const bid = responseBatchId(a.turnId, bi);
-            const durMs = durationMsOf(a.processTime());
-            if (!a.thinking.empty)
-                out_.blocks ~= makeBlockData(a.turnId, reasoningBlockId(bi), bid, TuiBlockKind_Reasoning,
-                    TuiBlockStatus_None, TuiBlockFlag_Collapsible, null, null, a.thinking, durMs);
-            out_.blocks ~= makeBlockData(a.turnId, contentBlockId(bi), bid,
-                TuiBlockKind_Prose, TuiBlockStatus_None, 0, null,
-                a.role.to!string, a.content, durMs);
-        }, (ToolMessage a) {
-            if (a.turnId == 0)
-                return;
-            const bi = batchIndex[a.turnId]++;
-            const bid = responseBatchId(a.turnId, bi);
-            const calls = summarizeToolCallBodies(a.toolCalls, 1000);
-            const durMs = durationMsOf(a.processTime());
-            if (!a.thinking.empty)
-                out_.blocks ~= makeBlockData(a.turnId, reasoningBlockId(bi), bid, TuiBlockKind_Reasoning,
-                    TuiBlockStatus_None, TuiBlockFlag_Collapsible, null, null, a.thinking, durMs);
-            // A tooling response's streamed prose is not persisted in the
-            // ToolMessage, so the block is body-less, and the projection drops
-            // a body-less content child after reading the batch's duration
-            // from it.
-            out_.blocks ~= makeBlockData(a.turnId, contentBlockId(bi), bid,
-                TuiBlockKind_Prose, TuiBlockStatus_None, 0, null, a.role.to!string, null, durMs);
-            const arr = a.toolCalls.type == JSONType.array ? a.toolCalls.array : [
-            ];
-            size_t idx;
-            foreach (call; arr) {
-                const callId = jsonStringAt(call, "id");
-                auto fn = "function" in call;
-                const name = fn !is null ? jsonStringAt(*fn, "name") : null;
-                idx++;
-                if (callId.empty || name.empty)
-                    continue; // same skip rule as the call emitter's entries
-                string meta;
-                int status = TuiBlockStatus_Cancelled;
-                long callDur;
-                ToolResultPairs pairs;
-                if (auto resp = callId in responseByCallId) {
-                    meta = summarizeToolResponse(*resp, 1000);
-                    status = resp.success() ? TuiBlockStatus_Ok : TuiBlockStatus_Failed;
-                    callDur = durationMsOf(resp.processTime());
-                    pairs = unpackToolResultPairs(*resp);
-                }
-                // idx is 1-based over arr, and the body entries align with arr.
-                const body_ = idx <= calls.length ? calls[idx - 1] : null;
-                out_.blocks ~= withResultPairs(makeBlockData(a.turnId, callId, bid,
-                    TuiBlockKind_Tool, status, flags.of(name), name, meta, body_, callDur), pairs);
-            }
-            if (a.isFinalAnswer())
-                out_.blocks ~= makeBlockData(a.turnId, "answer", bid, TuiBlockKind_Answer,
-                    TuiBlockStatus_None, 0, null, null, a.getFinalAnswer(), durMs);
-        }, (ToolResponse a) {
-            // Every response in this history was merged into its call's block
-            // by the pre-pass; a response without a call in the same history
-            // cannot exist here, so nothing is emitted from this arm.
-        }, (VisionMessage a) {
-            if (a.turnId == 0)
-                return;
-            out_.blocks ~= makeBlockData(a.turnId, "vision#" ~ to!string(++visionSeq),
-                queryBatchId(a.turnId), TuiBlockKind_Prose, TuiBlockStatus_None,
-                0, null, "user", a.content ~ " (with image)", 0);
-        });
-    }
-    return out_;
-}
-
-private UiBlockData withResultPairs(UiBlockData block, ToolResultPairs pairs) @safe {
-    block.resultKeys = pairs.keys;
-    block.resultValues = pairs.values;
-    block.resultRaw = pairs.raw;
-    block.resultCount = cast(uint) pairs.keys.length;
-    block.resultMore = pairs.more;
-    return block;
-}
-
 struct AgentApp {
     package {
         LlmConfig llmConf;
-        RAG rag;
         DialogueIndex dialogueIndex;
         ReasoningIndex reasoningIndex;
-        MetricMonitor monitor;
-        Agent agent_;
         SessionStore sessionStore;
         SessionMeta activeSession;
         SessionId pendingDeleteId; // session id awaiting /delete confirmation
 
-        // True while the in-memory chat differs from the last persisted state.
-        // commitActiveSession() only writes (and bumps updatedAt) when this is
-        // set, so mere navigation - switching or re-clicking a row - never
-        // rewrites a file and never changes the sidebar sort order. Sorting is
-        // by the latest message in a session. Invariant: every code path that
-        // appends persisted content to the chat must set `chatDirty`; the
-        // commit is otherwise no-op-gated to protect sidebar `updatedAt`
-        // ordering.
-        bool chatDirty;
-
-        // The startup system prompt, cached exactly where startup computes it
-        string systemPrompt_;
-
-        ServerStat lastServerStat;
+        AgentStats acknowledgedStats_;
+        bool hasAcknowledgedStats_;
+        // Last model index the main agent acknowledged. -1 means none, so no row is marked active.
+        long acknowledgedModelIndex_ = -1;
+        SkillManifestSnapshot acknowledgedSkillManifest_;
+        bool hasSkillManifest_;
+        ActorCommandClient actorCommands_;
+        ActorSessionHost actorSessions_;
+        AgentSessionDescriptor actorInitialSession_;
+        bool actorPipelineDisplayActive_;
+        bool pipelineInvocationActive_;
+        PipelineInvocationFactory pipelineInvocations_;
+        void delegate() pipelineInvocationCloseBarrier_;
         bool debugMode;
         UserConfig.AgentChatConfig conf_;
         UiMessenger uiMsg;
-        SkillManager skillManager_;
         SlashCommandRegistry slashCommands_;
 
-        // The agent loop is commanded to continue.
-        // Cleared after it has successfully started working.
-        bool forceRunAgentLoop;
-
-        // From LlmConfig so model switch and /refresh-agent-md honor the config
+        // From LlmConfig so the recovery bootstrap hands the agent the same
+        // no-CWD input the shell started with.
         bool noCwdConfig_;
-        // Injectable AGENTS.md location for rebuildSystemPrompt: empty
-        // resolves to the process CWD's AGENTS.md (production); tests point it
-        // at a fixture file so they never depend on the repo's real AGENTS.md.
-        Path agentsMdFile_;
-        // latches a rebuild requested while a run was in flight, applied at
-        // the next safe point after the run completes.
-        bool agentMdRebuildPending_;
 
-        // The app-side half of "a run is in flight", true for the whole bracket of a
-        // turn entry point
+        // The app-side half of "a run is in flight", true for the whole bracket
+        // of a pipeline invocation.
         bool runInFlight;
 
-        // nesting depth of open run brackets: the turn-start compression and
-        // the /plan / /code pipelines bracket runs that can sit inside a query
-        // bracket, so the ready edge only crosses at the outermost close.
+        // Nesting depth of open display brackets: a pipeline invocation can be
+        // nested inside another bracket, so the ready edge only crosses at the
+        // outermost close.
         int runBracketDepth_;
 
-        // The busy edge, bracketing one turn entry point's run. The ready flag
-        // clears on the first (outermost) open and sets on the last close; the
-        // crossing carries the messenger's busy/ready message so the composer
-        // follows the real run span. Unwinding closes the bracket (scope-exit),
-        // keeping the flag and the composer consistent on thrown runs.
+        // The busy edge, bracketing one display run. The ready flag clears on
+        // the first (outermost) open and sets on the last close; the crossing
+        // carries the messenger's busy/ready message so the composer follows
+        // the real run span. Unwinding closes the bracket (scope-exit), keeping
+        // the flag and the composer consistent on thrown runs.
         void agentBusy() {
             if (runBracketDepth_++ == 0) {
                 runInFlight = true;
@@ -269,17 +128,8 @@ struct AgentApp {
             }
         }
 
-        TypedEmitContext typedCtx_;
-        // The live turn context a pipeline turn displaces: /c can hold an
-        // interrupted agent turn across a /plan or /code run, so
-        // openPipelineTurnTyped parks it here and closePipelineTurnTyped
-        // restores it.
-        TypedEmitContext savedTypedCtx_;
-        long[] typedEmittedTurnIds_;
         long noticeSeq_;
     }
-
-    private bool oneShotQuery;
 
     @disable this(this);
 
@@ -307,76 +157,16 @@ struct AgentApp {
         return slashCommands_;
     }
 
-    /// First half of the two-phase exit: enqueue the dialogue
-    /// worker's drain and return true. Returns false when there is no
-    /// dialogue index - nothing was enqueued and the caller must NOT wait
-    /// for a DiDrained that will never come.
-    package bool beginDispose(WeakAddress replyTo, CompletionGate gate) {
-        if (dialogueIndex is null)
-            return false;
-        dialogueIndex.beginDispose(replyTo, gate);
-        return true;
-    }
-
-    /// Second half of the two-phase exit: the dispose body minus the drain.
-    /// The drain is already done by the time this runs (the caller went
-    /// beginDispose -> DiDrained / drainTimeout), so the CRITICAL ORDER of
-    /// the dispose holds: no embedding runs against weights being
-    /// destroyed. The shared worker also drained queued RiJobs and bounded
-    /// the in-flight summarization jobs at drain; ReasoningIndex
-    /// itself has nothing to dispose.
+    /// Final-state write of the exiting shell: the non-active session metadata
+    /// host shuts down and the selected global state is persisted. The main
+    /// agent owns the active session and its own resources; nothing here
+    /// touches them.
     package void finishDispose() {
-        dialogueIndex = null;
-        if (rag) {
-            rag.destroy;
-            rag = null;
-        }
-        if (agent_) {
-            if (activeSession.id.length > 0) {
-                // processResult already commits after every query; this is a
-                // safety net for error/early-exit paths. Dirty-gated: a chat
-                // that was already persisted is not rewritten and its
-                // updatedAt stays untouched.
-                commitActiveSession();
-            }
-            // Empty-session cleanup on clean exit, after the final commit.
-            // The store guard is REQUIRED: dispose runs on the actor
-            // failure paths (start() catch / hooks) and a failed
-            // setupSession leaves the store null while agent_ is already
-            // set. The active session is exempted even when empty.
-            // Single-writer: the sweep runs on the agent thread only; it
-            // never touches state.json (saved below, in the same order).
-            if (sessionStore) {
-                try {
-                    auto swept = sessionStore.sweepEmptySessions(activeSession.id);
-                    if (swept.length > 0) {
-                        logger.tracef("Swept %s empty session(s) on exit: %s",
-                                swept.length, swept.map!(s => s.get).join(", "));
-                    }
-                } catch (Exception e) {
-                    logger.trace(e.msg).collectException;
-                }
-            }
-            llmConf.saveState();
-            agent_ = null;
-        }
-    }
-
-    /// Compatibility dispose for tests: both phases inline. A scoped
-    /// supervisor actor pumps the drain reply (the pattern
-    /// DialogueIndex.dispose itself uses); the wait is
-    /// skipped entirely when there is nothing to drain.
-    package void dispose() {
-        auto sup = scopedActor;
-        auto gate = new CompletionGate;
-        if (beginDispose(sup.address(), gate))
-            sup.receiveTimeout(ReasoningDrainBudget + 10.dur!"seconds", (DiDrained _) {
-            });
-        // Close the gate before the scoped address is torn down at scope
-        // exit: a late reply is skipped under the gate, never sent to a
-        // torn-down address.
-        gate.close();
-        finishDispose();
+        if (actorSessions_ !is null)
+            actorSessions_.shutdown();
+        const error = llmConf.trySaveState();
+        if (error.length)
+            throw new Exception("final global-state save failed: " ~ error);
     }
 
     package string printHelp() {
@@ -390,171 +180,146 @@ struct AgentApp {
         emitNoticeTyped(msg);
     }
 
-    private void progressCallback(size_t currentChunk, size_t totalChunks, string status) {
-        emitNoticeTyped(i"assistant: Compressing... $(currentChunk)/$(totalChunks) : $(status)"
-                .text);
-    }
-
     private void sendRuntimeStatus(bool readyState) {
-        uiMsg.runtimeStatus(UiRuntimeStatus(phase: readyState ? TuiPhase.idle : TuiPhase.thinking, contextUsed: lastServerStat
-                .context, contextMax: agent_.modelContextSize, compactAt: (agent_.modelContextSize * 9) / 10, tokensPerSecond: lastServerStat
-                .predictedPerSecond, model: llmConf.activeModelDisplayName()));
-    }
-
-    package void doCompress(bool force) {
-        if (!agent_.needCompression && !force)
+        if (!hasAcknowledgedStats_)
             return;
-        // Stamp the owning session into any checkpoint event this compression
-        // fires. Pool callbacks set their own or leave "" - the dialogue
-        // indexer refuses to index events with an empty sessionId.
-        agent_.setCompressionCheckpointSessionId(activeSession.id.get);
-        logger.tracef("compression checkpoint session id: %s", activeSession.id.get);
-        const ctxUsed = agent_.stat.context;
-        agentBusy();
-        scope (exit)
-            agentReady();
-        auto res = agent_.compress(force: force, callback: &this.progressCallback);
-        // A compression that actually rewrote history (summarized or purged
-        // entries change the message list) makes the chat dirty; a no-op
-        // compression leaves the persisted state untouched.
-        if (res.originalLength != res.newLength || res.purgedCount > 0) {
-            chatDirty = true;
-            emitCompressionTyped();
-        }
-        emitNoticeTyped(compressionResultToString(res.compressed, res.originalLength,
-                res.newLength, res.keptXCount, res.keptXTokens, ctxUsed, res.newContextSize));
+        const stats = acknowledgedStats_;
+        uiMsg.runtimeStatus(UiRuntimeStatus(phase: readyState ? TuiPhase.idle : TuiPhase.thinking,
+                contextUsed: stats.contextUsed, contextMax: stats.contextMax, compactAt: stats.compactAt,
+                tokensPerSecond: stats.tokensPerSecond, model: stats.model));
     }
 
-    package void processResult(ProcessResult result) {
-        logger.trace(result.status != ProcessResult.Status.ok, result);
-        lastServerStat = result.stat;
-        this.emitStepTyped(result);
-        // Set the flag HERE, not in the emitter - the emitter only draws; the
-        // persisted state changed above it in the run loop.
-        if (result.chat.length > 0)
-            chatDirty = true;
-        commitActiveSession();
+    package void acknowledgeAgentStats(AgentStats stats) {
+        stats.model = stats.model.idup;
+        acknowledgedStats_ = stats;
+        hasAcknowledgedStats_ = true;
     }
 
-    // Save the current agent chat to the active session file. Strips system
-    // messages before persisting.
-    //
-    // Gated on `chatDirty`: a clean chat (nothing changed since the last save)
-    // skips the write entirely, so switching sessions, re-clicking the active
-    // row, or a clean shutdown can never bump `updatedAt` and reorder the
-    // sidebar. The flag is set by real content changes (a user query,
-    // `/clear`, a compression that rewrote history, or an agent turn appending
-    // persisted content; the per-turn setter is in `processResult`) and
-    // cleared here on success; a failed save keeps it so the next commit
-    // retries.
-    package void commitActiveSession() @trusted nothrow {
-        if (!chatDirty)
-            return;
-        try {
-            auto doc = agent_.chat.toSaveJson();
+    package void acknowledgeModelSelection(ModelSelectionSnapshot selection) {
+        acknowledgedModelIndex_ = selection.activeCodeModelIndex;
+    }
 
-            auto msgs = doc["messages"].array.filter!(entry => entry.type != JSONType.object
-                    || !("role" in entry.object) || entry["role"].str != "system").array;
-            doc["messages"] = msgs;
+    package void acknowledgeSkillManifest(SkillManifestSnapshot snapshot) {
+        snapshot.agentId = snapshot.agentId.idup;
+        acknowledgedSkillManifest_ = snapshot;
+        hasSkillManifest_ = true;
+    }
 
-            // Persist the TurnID counter high-water mark as a session-header
-            // key; the session store preserves unknown header keys via
-            // meta.extra and rebuilds the header on save.
-            if (activeSession.extra.type == JSONType.null_) {
-                activeSession.extra = JSONValue.emptyObject;
+    /// The manifest published by the main agent, or null before the first
+    /// acknowledgement. Never reads a SkillManager: the agent owns it.
+    package immutable(SkillManifestEntry)[] currentSkillManifest() {
+        return hasSkillManifest_ ? acknowledgedSkillManifest_.entries : null;
+    }
+
+    package void delegate() actorWorkSubmitted;
+    package void delegate() actorCommandsInstalled;
+
+    package void installActorCommandClient(ActorCommandClient client)
+    in (client !is null) {
+        actorCommands_ = client;
+        client.callbacks.notice = (string notice) => sendChatMessage("%s", notice);
+        client.callbacks.stats = (AgentStats stats) => acknowledgeAgentStats(stats);
+        client.callbacks.modelSelection = (
+                ModelSelectionSnapshot selection) => acknowledgeModelSelection(selection);
+        client.callbacks.skillManifest = (
+                SkillManifestSnapshot snapshot) => acknowledgeSkillManifest(snapshot);
+        client.callbacks.modelChanged = (ModelChanged changed) {
+            acknowledgeAgentStats(changed.stats);
+            acknowledgeModelSelection(changed.selection);
+        };
+        client.callbacks.terminal = (TurnTerminal terminal) {
+            if (actorSessions_ !is null)
+                actorSessions_.turnTerminal(terminal);
+        };
+        if (actorCommandsInstalled !is null)
+            actorCommandsInstalled();
+    }
+
+    package void delegate(ActorSessionAckTimeout, Duration) sessionAckScheduler;
+
+    package void setSessionAckScheduler(void delegate(ActorSessionAckTimeout, Duration) scheduler) {
+        sessionAckScheduler = scheduler;
+        if (actorSessions_ !is null)
+            actorSessions_.callbacks.scheduleAck = scheduler;
+    }
+
+    package void installActorSessionHost(ActorSessionHost host)
+    in (host !is null) {
+        actorSessions_ = host;
+        host.callbacks.notice = (string message) => sendChatMessage("%s", message);
+        host.callbacks.persistSelected = (string id) {
+            const previous = llmConf.activeChatSessionId;
+            llmConf.activeChatSessionId = id;
+            auto error = llmConf.trySaveState();
+            if (error.length != 0)
+                llmConf.activeChatSessionId = previous;
+            return error;
+        };
+        host.callbacks.metadata = (SessionMetaSnapshot snapshot) {
+            activeSession.id = SessionId(snapshot.descriptor.sessionId);
+            activeSession.title = snapshot.title;
+            activeSession.createdAt = snapshot.createdAt;
+            activeSession.updatedAt = snapshot.updatedAt;
+            activeSession.messageCount = snapshot.messageCount;
+            activeSession.userMessageCount = snapshot.userMessageCount;
+            activeSession.preview = snapshot.preview;
+            activeSession.extra = ownedSessionSnapshot(snapshot).extra;
+        };
+        host.callbacks.refreshSidebar = () => sendSessionList();
+        host.callbacks.executionActive = () => pipelineInvocationActive_
+            || (actorCommands_ !is null && actorCommands_.hasOutstandingRun);
+        host.callbacks.displayActive = () => actorPipelineDisplayActive_
+            || pipelineInvocationActive_;
+        host.callbacks.scheduleAck = sessionAckScheduler;
+        host.callbacks.persistPin = (SessionId id, bool pinned) {
+            auto previous = llmConf.pinnedChatSessions;
+            auto updated = previous.filter!(entry => entry != id.get).array;
+            if (pinned)
+                updated ~= id.get;
+            llmConf.pinnedChatSessions = updated;
+            auto error = llmConf.trySaveState();
+            if (error.length != 0)
+                llmConf.pinnedChatSessions = previous;
+            return error;
+        };
+        host.callbacks.deleteResult = (ActiveDeleteResult result) {
+            if (!result.oldDeleted)
+                return;
+            if (llmConf.pinnedChatSessions.canFind(result.oldActiveId)) {
+                llmConf.pinnedChatSessions = llmConf.pinnedChatSessions.filter!(
+                        pinned => pinned != result.oldActiveId).array;
+                savePinsEagerly();
             }
-            activeSession.extra["next_turn_id"] = agent_.chat.nextTurnId();
-
-            activeSession = sessionStore.save(activeSession.id, activeSession, doc);
-            chatDirty = false;
-        } catch (Exception e) {
-            logger.trace(e.msg).collectException;
-        }
+            sendSessionList();
+        };
+        host.callbacks.metadataResult = (ActiveMetadataResult result) {
+            if (result.result.kind == CommandResultKind.succeeded) {
+                if (!result.pinChange)
+                    sendChatMessage("Session renamed to '%s'.", result.session.title);
+            } else {
+                sendChatMessage("error: Active metadata update failed: %s", result.result.error);
+            }
+            sendSessionList();
+        };
     }
 
-    /** Activate a session by id: load into memory, clear UI, replay history.
-     *
-     * Loads the session FIRST - on failure: send error and abort, keeping the
-     * current in-memory chat and active id. On success: clear history,
-     * re-apply the cached startup system prompt, load doc, reset response
-     * index, sync context, clear UI, replay messages, resend UiInitHistory,
-     * update status and state.
-     */
-    private void activateSession(SessionId id) {
-        // Commit current session was already done by caller (switchToSession)
-        // or this is a fresh activation (startup/delete-active fallback).
-
-        auto sfOpt = sessionStore.load(id);
-        if (!hasValue(sfOpt)) {
-            this.sendChatMessage("error: Cannot load session '%s' (not found or corrupt). Staying in current session.",
-                    id);
-            return; // keep the current session unchanged
-            // Note: no sendSessionList() here - the list refresh happens
-            // only on the success path to keep exactly one send per
-            // sidebar action. Adding a send here would double-send in
-            // doDeleteSession's defensive branch (failed first activation,
-            // then a successful create() activation).
+    package ActorCommandClient actorCommandsOrNotify() {
+        if (actorCommands_ is null) {
+            sendChatMessage("error: agent command transport is unavailable");
+            return null;
         }
-
-        auto sf = orElse(sfOpt, SessionFile());
-
-        // Clear chat history, keeping system prompt at history[0]. Use
-        // chat.clear directly instead of clearHistory() to avoid redundant
-        // syncContextFromChat.
-        agent_.chat.clear;
-        // Re-apply the cached startup system prompt: Chat.clear keeps history[0] and the loaded doc has no system entries, so the previous chat's prompt would otherwise survive the switch. setSystemPrompt replaces history[0], so the order versus load above is insensitive; before the startup call the empty cache makes this a harmless no-op.
-        if (systemPrompt_.length > 0)
-            agent_.setSystemPrompt(systemPrompt_);
-        agent_.chat.load(sf.doc);
-        // The loaded chat matches the persisted file: nothing to save yet.
-        chatDirty = false;
-        agent_.chat.resetResponseIndex();
-        agent_.syncContextFromChat();
-        agent_.seedBrokerFromChat();
-        // Status bar must reflect the target session, not the previous one
-        lastServerStat = ServerStat(startContext: agent_.chat.approxContextSize);
-
-        uiMsg.threadClear();
-        uiMsg.pipelineClear();
-
-        // The switch discards the old session's live turn context entirely
-        typedCtx_ = null;
-        this.emitReplayTyped();
-
-        if (uiMsg.isActive()) {
-            uiMsg.initHistory(agent_.getUserQueries.map!(a => a.content).array);
-        }
-
-        activeSession = sf.meta;
-        sendRuntimeStatus(true);
-
-        llmConf.activeChatSessionId = id.get;
-        llmConf.saveState();
-
-        // The switch path terminates here - send the refreshed snapshot
-        // (covers switch, delete-active fallback, and any startup-triggered
-        // switches). Guarded for one-shot mode inside.
-        sendSessionList();
+        return actorCommands_;
     }
 
-    /** Switch to a different session: commit current + activate target.
+    /** Switch to a different session: submit the correlated selection.
      *
-     * Single commit of the current session, then activate the target.
-     * A no-op switch to the already-active session still commits, so pending
-     * changes are persisted. The commit is dirty-gated: when the chat is
-     * already persisted it is a no-op and `updatedAt` stays untouched, so
-     * navigation never changes the sidebar sort order.
+     * The agent commits the outgoing session, stages and activates the target,
+     * and publishes the resulting snapshot; the shell only routes the request.
      */
     package void switchToSession(SessionId id) {
-        if (id == activeSession.id) {
-            commitActiveSession(); // persist pending changes on a no-op switch
-            // activateSession is not called on the no-op path, so refresh
-            // here - the commit may have changed counts/preview.
-            sendSessionList();
-        } else {
-            commitActiveSession();
-            activateSession(id); // sends the refreshed list itself
-        }
+        if (actorSessions_ is null || !actorSessions_.select(id))
+            sendChatMessage(
+                    "error: Agent session transport is unavailable or rejected the selection.");
     }
 
     /** Format a unix timestamp as a human-readable relative or absolute date. */
@@ -617,14 +382,17 @@ struct AgentApp {
 
     /** Create a new session and switch to it.
      *
-     * Exactly one save of the current session. The new session is its own
-     * confirmation: it becomes the active rail row and the thread is empty. No
-     * chat message is posted - a synthetic assistant turn here renders as an
-     * "agent - 1 step" work group and buries the real transcript.
+     * The agent saves the outgoing session, creates the target and publishes
+     * the snapshot. The new session is its own confirmation: it becomes the
+     * active rail row and the thread is empty. No chat message is posted - a
+     * synthetic assistant turn here renders as an "agent - 1 step" work group
+     * and buries the real transcript.
      */
     package void doCreateSession() {
-        auto newMeta = sessionStore.create();
-        switchToSession(newMeta.id);
+        if (actorSessions_ is null)
+            sendChatMessage("error: Agent session transport is unavailable.");
+        else
+            actorSessions_.create();
     }
 
     /** Rename the active session.
@@ -640,82 +408,39 @@ struct AgentApp {
             return;
         }
 
-        auto result = sessionStore.rename(activeSession.id, stripped);
-        if (hasValue(result)) {
-            activeSession = orElse(result, SessionMeta());
-            this.sendChatMessage("Session renamed to '%s'.", activeSession.title);
-        } else {
-            this.sendChatMessage("error: Failed to rename session '%s'.",
-                    shortSessionId(activeSession.id));
-        }
-        // Mutating callee - the active session's title changed, so the
-        // sidebar snapshot is refreshed here (slash /rename is exempt from
-        // the single-send rule: the receive-loop refresh may repeat it).
-        sendSessionList();
-    }
-    /** Pick the fallback session after deleting the active one (pure).
-     *
-     * Params:
-     *   remaining = sessions that still exist (after the delete)
-     *
-     * Returns: id of the most recently updated remaining session, or
-     *          `SessionId.init` when the list is empty (the caller then
-     *          creates a fresh one).
-     */
-    package static SessionId pickFallbackAfterDelete(const SessionMeta[] remaining) @safe pure nothrow {
-        if (remaining.length == 0)
-            return SessionId.init;
-        size_t best = 0;
-        foreach (i, s; remaining) {
-            if (s.updatedAt > remaining[best].updatedAt)
-                best = i;
-        }
-        return remaining[best].id;
+        if (actorSessions_ is null)
+            sendChatMessage("error: Agent session transport is unavailable.");
+        else
+            actorSessions_.renameActive(stripped);
     }
 
     /** Delete a session by id.
      *
-     * If the deleted session is the active one, activates a fallback WITHOUT
-     * committing first - the deleted file must not be recreated by the
-     * fallback switch. Fallback = most recently updated remaining session,
-     * else a fresh session.
+     * The active session is agent-owned: the request stages a distinct
+     * successor before the checked deletion, and the shell only relays it. A
+     * non-active session is shell metadata and is removed from the store here.
+     * A pending assignment target is rejected because its staged successor
+     * activation has to run first.
      */
     package void doDeleteSession(SessionId id) {
-        auto wasActive = (id == activeSession.id);
+        if (actorSessions_ !is null && actorSessions_.resumeActiveDeletion(id))
+            return;
+        if (id == activeSession.id) {
+            if (actorSessions_ is null)
+                sendChatMessage("error: Agent session transport is unavailable.");
+            else
+                actorSessions_.deleteActive(id);
+            return;
+        }
+        if (actorSessions_ !is null && actorSessions_.assignmentTargets(id.get)) {
+            sendChatMessage("error: Pending session deletion requires staged successor activation.");
+            return;
+        }
         sessionStore.remove(id);
-
-        bool createdFresh = false;
-        if (wasActive) {
-            auto remaining = sessionStore.list();
-            auto fallbackId = pickFallbackAfterDelete(remaining);
-            if (fallbackId.length == 0) {
-                fallbackId = sessionStore.create().id;
-                createdFresh = true;
-            }
-            activateSession(fallbackId); // never commits
-            // Defensive: if the fallback failed to load, do not keep pointing
-            // at the deleted id - a later commit would resurrect the file.
-            // Single-send note: a FAILED activation returns before
-            // sendSessionList() (see activateSession's load-failure path), so
-            // this defensive second activation is the only successful one on
-            // this path and sends the list exactly once. The branch never
-            // double-sends; it relies on the failure path sending nothing.
-            if (activeSession.id == id) {
-                activateSession(sessionStore.create().id);
-                createdFresh = true;
-            }
-        }
-
-        if (wasActive) {
-            this.sendChatMessage("Session deleted: %s. Switched to '%s'%s.",
-                    shortSessionId(id), activeSession.title, createdFresh ? " (new session)" : "");
-        } else {
-            this.sendChatMessage("Session deleted: %s", shortSessionId(id));
-            // No activateSession on this path, so the removed session must
-            // leave the sidebar here (the active-delete path refreshes inside
-            // activateSession).
-            sendSessionList();
-        }
+        this.sendChatMessage("Session deleted: %s", shortSessionId(id));
+        // No activation runs on this path, so the removed session must leave
+        // the sidebar here.
+        sendSessionList();
     }
 
     /** Map a session list to the sidebar snapshot items (pure).
@@ -754,33 +479,33 @@ struct AgentApp {
     /** Send the current session snapshot to the UI thread.
      *
      * Maps `sessionStore.list()` (already sorted by updatedAt descending,
-     * i.e. by the latest message in each session) to UiSessionItem[] with
-     * the active marker. The sidebar shows this order verbatim - clicking a
-     * row never reorders the list; only a new message in a session moves
-     * that session to the top. Guarded by `uiMsg.isActive()` so one-shot
-     * mode (-p) never sends.
+     * i.e. by the latest message in each session) merged with the actor's
+     * pending rows to UiSessionItem[] with the active marker. The sidebar
+     * shows this order verbatim - clicking a row never reorders the list;
+     * only a new message in a session moves that session to the top. Guarded
+     * by `uiMsg.isActive()` so a one-shot invocation never sends.
      *
      * The `running` flag is read from `runInFlight`, not from a parameter: the
-     * actor owns that state for exactly as long as `runAgent` runs, and a
-     * parameter would let any of the eight call sites report "no run" in the
+     * shell owns that state for exactly as long as its display bracket is
+     * open, and a parameter would let a call site report "no run" in the
      * middle of one (a rename served from a slash command during a run would
-     * silently stop the rail's spinner). The store has no per-session run state,
-     * so every row except the active one keeps flag 0 - task 24's documented
-     * hole, which the multi-session run model (task 38) closes.
+     * silently stop the rail's spinner). The store has no per-session run
+     * state, so every row except the active one keeps flag 0.
      */
     package void sendSessionList() {
         if (!uiMsg.isActive())
             return;
-        auto items = mapSessionItems(sessionStore.list(), activeSession.id,
-                runInFlight, llmConf.pinnedChatSessions);
-        uiMsg.sessionList(items);
+        auto sessions = actorSessions_ is null ? sessionStore.list() : actorSessions_.mergeSidebar(
+                sessionStore.list());
+        uiMsg.sessionList(mapSessionItems(sessions, activeSession.id,
+                runInFlight, llmConf.pinnedChatSessions));
     }
 
     /** Relay one drop-chip report to the UI thread.
      *
      * The DropWorker sends these from its own actor thread; the relay goes
-     * through the same UiMessenger channel as every other agent -> UI
-     * message. Guarded by `uiMsg.isActive()` so one-shot mode (-p) never
+     * through the same UiMessenger channel as every other shell -> UI
+     * message. Guarded by `uiMsg.isActive()` so a one-shot invocation never
      * sends (no worker exists there either way).
      */
     package void onDropReport(DropReport r) {
@@ -839,11 +564,16 @@ struct AgentApp {
                 this.sendChatMessage("error: Rename rejected — empty title.");
                 return;
             }
+            if (id == activeSession.id) {
+                if (actorSessions_ is null)
+                    sendChatMessage("error: Agent session transport is unavailable.");
+                else
+                    actorSessions_.renameActive(stripped);
+                return;
+            }
             auto result = sessionStore.rename(id, stripped);
             if (hasValue(result)) {
                 auto newMeta = orElse(result, SessionMeta());
-                if (id == activeSession.id)
-                    activeSession = newMeta; // keep the active meta fresh
                 this.sendChatMessage("Session renamed to '%s'.", newMeta.title);
             } else {
                 // Unknown/corrupt id
@@ -870,7 +600,7 @@ struct AgentApp {
                 return;
             }
             doDeleteSession(id); // sends the refreshed list
-            if (llmConf.pinnedChatSessions.canFind(id.get)) {
+            if (id != activeSession.id && llmConf.pinnedChatSessions.canFind(id.get)) {
                 llmConf.pinnedChatSessions = llmConf.pinnedChatSessions.filter!(
                         pinned => pinned != id.get).array;
                 savePinsEagerly();
@@ -883,7 +613,14 @@ struct AgentApp {
     package void doSidebarPinToggle(SessionId id) {
         pendingDeleteId = SessionId.init;
         try {
-            if (!isValidId(id) || !sessionStore.has(id))
+            if (!isValidId(id))
+                return;
+            if (id == activeSession.id) {
+                if (actorSessions_ !is null)
+                    actorSessions_.setActivePin(!llmConf.pinnedChatSessions.canFind(id.get));
+                return;
+            }
+            if (!sessionStore.has(id))
                 return;
             if (llmConf.pinnedChatSessions.canFind(id.get)) {
                 llmConf.pinnedChatSessions = llmConf.pinnedChatSessions.filter!(
@@ -905,17 +642,10 @@ struct AgentApp {
                 this.sendChatMessage("error: Invalid session id '%s'. Clone rejected.", id);
                 return;
             }
-            auto result = sessionStore.clone(id);
-            if (hasValue(result)) {
-                auto cloneMeta = orElse(result, SessionMeta());
-                switchToSession(cloneMeta.id); // sends the refreshed list
-                this.sendChatMessage("Session cloned to '%s'.", shortSessionId(cloneMeta.id));
-            } else {
-                // Unknown/corrupt id - error message, active session
-                // unchanged, list still refreshed below.
-                this.sendChatMessage("error: Failed to clone session '%s'.", shortSessionId(id));
-                sendSessionList();
-            }
+            if (actorSessions_ is null)
+                sendChatMessage("error: Agent session transport is unavailable.");
+            else if (actorSessions_.clone(id))
+                sendChatMessage("Session clone queued for '%s'.", shortSessionId(id));
         } catch (Exception e) {
             this.sendChatMessage("error: Failed to clone session: %s.", e.msg);
         }
@@ -926,17 +656,32 @@ struct AgentApp {
             logger.warningf("pin persistence: state.json save failed: %s", err);
     }
 
+    package void completePipelineInvocation() {
+        if (pipelineInvocationCloseBarrier_ !is null) {
+            pipelineInvocationCloseBarrier_();
+            return;
+        }
+        releasePipelineInvocationInput();
+    }
+
+    package void releasePipelineInvocationInput() {
+        pipelineInvocationActive_ = false;
+        actorPipelineDisplayActive_ = false;
+    }
+
     // TODO: make the method nothrow to ensure it never accidentally exited
     package AgentStatus runAgent(string query) {
+        if (pipelineInvocationActive_ && query != "/quit" && query != "/q" && query != "/exit") {
+            sendChatMessage(
+                    "error: input submitted during a pipeline invocation was not run; resubmit it after close");
+            return AgentStatus.active;
+        }
+
         // Any input other than /delete clears the pending delete confirmation.
         // It applies to bare queries and unknown commands too, so it lives here,
         // not in the registry.
         if (!query.startsWith("/delete"))
             pendingDeleteId = SessionId.init;
-
-        bool runAgentLoop;
-        bool resuming;
-        AgentStatus rval;
 
         if (slashCommands_.isSlashCommand(query)) {
             // /delete-prefixed non-commands like `/deletefoo` skip the top
@@ -946,413 +691,88 @@ struct AgentApp {
             // re-prompting.
             if (query.startsWith("/delete") && !slashCommands_.isRegistered(query))
                 pendingDeleteId = SessionId.init;
-            rval = slashCommands_.execute(this, query);
-            query = null; // consume the query so it isn't added to the chat
-            resuming = forceRunAgentLoop;
-            runAgentLoop = forceRunAgentLoop;
-            logger.trace(forceRunAgentLoop, "agent loop forced to start");
-            forceRunAgentLoop = false;
+            return slashCommands_.execute(this, query);
         }
 
         if (!query.empty) {
-            agent_.addUserQuery(query);
-            // The chat now carries a message that is not persisted yet.
-            chatDirty = true;
-
-            runAgentLoop = true;
-        }
-
-        if (runAgentLoop) {
-            // `/c`: the interrupted turn re-opens before its next batch streams.
-            if (resuming && typedCtx_ !is null)
-                uiMsg.turnUpsert(UiTurnData(typedCtx_.turnId,
-                        TuiTurnState_Running, typedCtx_.messageCount));
-            this.doCompress(false);
-            // User-query echo, sent AFTER the turn-start doCompress: the
-            // query (if any) is the last entry in the possibly-compressed
-            // history, so it is the newest turn in the typed store.
-            // isActive() keeps one-shot CLI output byte-stable: the
-            // startSetup one-shot branch runs with the default TuiBlockedSink
-            // and has no chat line for the prompt today.
-            if (!query.empty && uiMsg.isActive())
-                this.emitTurnStartTyped(query);
-            bool stopped;
-            auto result = agent_.runToCompletion(&this.processResult,
-                    compressCallback: &this.progressCallback, interrupt: () {
-                stopped = isStopAgentTriggered;
-                return stopped;
-            });
-            this.emitRunEndedTyped(stopped);
-            if (result.status == ProcessResult.Status.agentStuckInLoop) {
-                this.sendChatMessage("harness: Agent forcefully terminated because it got stuck in a loop.\nYou can restart it with /c.\nIf it gets stuck again then the model is stuck in an internal prediction loop. Clear the context (/clear) and run your query again.");
+            if (auto commands = actorCommandsOrNotify()) {
+                if (actorWorkSubmitted !is null)
+                    actorWorkSubmitted();
+                commands.startTurn(query);
             }
         }
-
-        // A rebuild requested anywhere inside the userQuery/one-shot bracket
-        // is applied here, at the post-run safe point: the run bracket spans
-        // slash dispatch (userQuery opens it before runAgent), so a /model or
-        // /skills rebuild genuinely defers. The deferral is consumed later in
-        // this same runAgent call - before any next model call could start -
-        // so a command that only rebuilds is safe; a future command that both
-        // rebuilds at dispatch and forces the loop would run the loop on the
-        // stale prompt, which is the hazard to keep an eye on. Tests take the
-        // guard by setting the flags directly.
-        if (agentMdRebuildPending_) {
-            agentMdRebuildPending_ = false;
-            rebuildSystemPrompt();
-        }
-
-        return rval;
+        return AgentStatus.active;
     }
 
-    package IStreamCallback makePipelineStreamCallback() {
-        return new PipelineStreamMessageUpdater(uiMsg, agent_.modelContextSize,
-                llmConf.activeModelDisplayName);
-    }
-
-    /// Walk the in-memory history once and send ONE setTurns
-    /// snapshot with already-merged blocks. A live turn still in flight is
-    /// not persisted yet: the switch replay drops its context, so neither its
-    /// turn nor its blocks enter the snapshot.
-    /// The config's displayability, folded into every tool block the typed
-    /// emissions write (ToolFlags.of): hidden tools ride the wire as
-    /// TuiBlockFlag_Hidden so the receiver hides them from the flag alone.
-    private ToolFlags currentToolFlags() {
-        return ToolFlags((in string name) => this.llmConf.isHiddenTool(name));
-    }
-
-    package void emitReplayTyped() {
-        auto built = buildTypedTurns(agent_.chat.getMessages(), currentToolFlags());
-        if (typedCtx_ !is null) {
-            built.turns = built.turns.filter!(t => t.id != typedCtx_.turnId).array;
-            built.blocks = built.blocks.filter!(b => b.turnId != typedCtx_.turnId).array;
-        }
-        uiMsg.setTurns(built.turns, built.blocks);
-        typedEmittedTurnIds_ = built.turns.map!(t => t.id).array;
-        noticeSeq_ = 0;
-        typedCtx_ = null;
-    }
-
-    /// Live turn start: turn upsert (Running) + the query prose block.
-    package void emitTurnStartTyped(string query) {
-        const turnId = agent_.chat.currentTurnId();
-        typedCtx_ = new TypedEmitContext;
-        typedCtx_.turnId = turnId;
-        typedCtx_.toolFlags = currentToolFlags();
-        typedCtx_.messageCount = 0;
-        typedEmittedTurnIds_ ~= turnId;
-        uiMsg.turnUpsert(UiTurnData(turnId, TuiTurnState_Running, 0));
-        uiMsg.blockUpsert(makeBlockData(turnId, "query", queryBatchId(turnId),
-                TuiBlockKind_Prose, TuiBlockStatus_None, 0, null, "user", query, 0));
-    }
-
-    /// Live step completion: the step-completion walk emits the batch's final
-    /// blocks - merged tool blocks (Ok/Failed + result meta + duration), the
-    /// next batch's reasoning/content blocks, and the Answer block when the
-    /// final task_done result arrives, followed by the turn's Done upsert.
-    /// Interrupted turns go through emitStopTyped instead.
-    package void emitStepTyped(ProcessResult result) {
-        if (typedCtx_ is null) {
-            typedCtx_ = new TypedEmitContext;
-            typedCtx_.turnId = agent_.chat.currentTurnId();
-            typedCtx_.toolFlags = currentToolFlags();
-        }
-        auto ctx = typedCtx_;
-
-        // Pair this step's responses with their calls first. Only
-        // responses whose call is also in this step pair up: a response whose
-        // call streamed in an earlier step is an orphan and emits standalone.
-        bool[string] stepCallIds;
-        foreach (ref msg; result.chat) {
-            msg.match!((ToolMessage a) {
-                foreach (call; a.toolCalls.type == JSONType.array ? a.toolCalls.array : [
-                    ])
-                    stepCallIds[jsonStringAt(call, "id")] = true;
-            }, (_) {});
-        }
-        ToolResponse[string] respById;
-        foreach (ref msg; result.chat) {
-            msg.match!((ToolResponse a) {
-                if (a.toolCallId in stepCallIds)
-                    respById[a.toolCallId] = a;
-            }, (_) {});
-        }
-
-        // The final answer's block and the turn's Done close are deferred to
-        // after the walk: later messages (an orphan result) still emit their
-        // blocks first, and the Done upsert carries the walk's complete
-        // messageCount.
-        bool finalAnswerSeen;
-        string finalAnswerBatchId;
-        string finalAnswerBody;
-        long finalAnswerDurMs;
-
-        foreach (ref msg; result.chat) {
-            msg.match!((Message a) {
-                if (a.role != Role.assistant)
-                    return; // the query echo + hidden nudges emit nothing
-                const bi = ctx.batchIndex++;
-                const bid = responseBatchId(ctx.turnId, bi);
-                const durMs = durationMsOf(a.processTime());
-                if (!a.thinking.empty)
-                    uiMsg.blockUpsert(makeBlockData(ctx.turnId, reasoningBlockId(bi),
-                        bid, TuiBlockKind_Reasoning, TuiBlockStatus_None,
-                        TuiBlockFlag_Collapsible, null, null, a.thinking, durMs));
-                uiMsg.blockUpsert(makeBlockData(ctx.turnId, contentBlockId(bi), bid,
-                    TuiBlockKind_Prose, TuiBlockStatus_None, 0, null,
-                    a.role.to!string, a.content, durMs));
-                ctx.messageCount++;
-            }, (ToolMessage a) {
-                const bi = ctx.batchIndex++;
-                const bid = responseBatchId(ctx.turnId, bi);
-                const durMs = durationMsOf(a.processTime());
-                if (!a.thinking.empty)
-                    uiMsg.blockUpsert(makeBlockData(ctx.turnId, reasoningBlockId(bi),
-                        bid, TuiBlockKind_Reasoning, TuiBlockStatus_None,
-                        TuiBlockFlag_Collapsible, null, null, a.thinking, durMs));
-                const calls = summarizeToolCallBodies(a.toolCalls, 1000);
-                const arr = a.toolCalls.type == JSONType.array ? a.toolCalls.array : [
-                ];
-                size_t idx;
-                foreach (call; arr) {
-                    const callId = jsonStringAt(call, "id");
-                    auto fn = "function" in call;
-                    const name = fn !is null ? jsonStringAt(*fn, "name") : null;
-                    idx++;
-                    if (callId.empty || name.empty)
-                        continue;
-                    string meta;
-                    int status = TuiBlockStatus_Cancelled;
-                    long callDur;
-                    ToolResultPairs pairs;
-                    if (auto resp = callId in respById) {
-                        meta = summarizeToolResponse(*resp, 1000);
-                        status = resp.success() ? TuiBlockStatus_Ok : TuiBlockStatus_Failed;
-                        callDur = durationMsOf(resp.processTime());
-                        pairs = unpackToolResultPairs(*resp);
-                    }
-                    // idx is 1-based over arr, and the body entries align with arr.
-                    const body_ = idx <= calls.length ? calls[idx - 1] : null;
-                    uiMsg.blockUpsert(withResultPairs(makeBlockData(a.turnId != 0 ? a.turnId
-                        : ctx.turnId, callId, bid, TuiBlockKind_Tool, status,
-                        ctx.toolFlags.of(name), name, meta, body_, callDur), pairs));
-                    ctx.clearLiveCall(callId); // merged: the stream-done flip list shrinks
-                }
-                ctx.messageCount += cast(int) arr.length;
-                if (a.isFinalAnswer()) {
-                    finalAnswerSeen = true;
-                    finalAnswerBatchId = bid;
-                    finalAnswerBody = a.getFinalAnswer();
-                    finalAnswerDurMs = durationMsOf(a.processTime());
-                }
-            }, (ToolResponse a) {
-                // Already merged into this walk's tool blocks: nothing to emit. A
-                // response whose call streamed in an earlier step (a true orphan)
-                // stays a result-only block below.
-                ctx.messageCount++;
-                if (a.toolCallId in respById)
-                    return;
-                // A true orphan (its call streamed in an earlier step): its own
-                // response-only batch, so the next response batch stays separate.
-                const bi = ctx.batchIndex++;
-                uiMsg.blockUpsert(withResultPairs(makeBlockData(a.turnId != 0
-                    ? a.turnId : ctx.turnId, a.toolCallId, responseBatchId(ctx.turnId, bi),
-                    TuiBlockKind_Tool, a.success() ? TuiBlockStatus_Ok : TuiBlockStatus_Failed,
-                    ctx.toolFlags.of(a.toolName), a.toolName, summarizeToolResponse(a,
-                    1000), null, durationMsOf(a.processTime())), unpackToolResultPairs(a)));
-                ctx.clearLiveCall(a.toolCallId); // a landed live call never stays live
-            }, (VisionMessage a) {
-                uiMsg.blockUpsert(makeBlockData(ctx.turnId, "vision#" ~ to!string(++ctx.visionSeq),
-                    queryBatchId(ctx.turnId), TuiBlockKind_Prose, TuiBlockStatus_None,
-                    0, null, "user", a.content ~ " (with image)", 0));
-            });
-        }
-
-        if (finalAnswerSeen) {
-            uiMsg.blockUpsert(makeBlockData(ctx.turnId, "answer", finalAnswerBatchId, TuiBlockKind_Answer,
-                    TuiBlockStatus_None, 0, null, null, finalAnswerBody, finalAnswerDurMs));
-            ctx.closedByAnswer = true;
-            uiMsg.turnUpsert(UiTurnData(ctx.turnId, TuiTurnState_Done, ctx.messageCount));
-        }
-    }
-
-    /// Stop (interrupt): the interrupted turn's state goes Interrupted and the
-    /// in-flight calls flip to Cancelled (never a fabricated Ok). A partial
-    /// answer stays - its Answer block is already upserted.
-    package void emitStopTyped() {
-        auto ctx = typedCtx_;
-        if (ctx is null)
-            return;
-        foreach (call; ctx.liveCalls)
-            uiMsg.blockUpsert(makeBlockData(call.turnId, call.id, call.batchId,
-                    TuiBlockKind_Tool, TuiBlockStatus_Cancelled,
-                    ctx.toolFlags.of(call.title), call.title, null, call.body, 0));
-        ctx.liveCalls = null;
-        uiMsg.turnUpsert(UiTurnData(ctx.turnId, TuiTurnState_Interrupted, ctx.messageCount));
-    }
-
-    /// One close for every run exit. A stop keeps its honest `Cancelled` flips;
-    /// any other exit leaves the calls' last real status and closes the turn
-    /// `Interrupted` - unless the step walk already closed it `Done` with the
-    /// Answer. The context stays alive: `/c` resumes this turn.
-    package void emitRunEndedTyped(bool stopped) {
-        auto ctx = typedCtx_;
-        if (ctx is null)
-            return;
-        if (stopped) {
-            emitStopTyped();
-            return;
-        }
-        if (ctx.closedByAnswer) {
-            // The turn closed: the context is spent. A later replay rebuilds
-            // the finished turn from the history, so it must not be filtered
-            // out as the live turn.
-            typedCtx_ = null;
-            return;
-        }
-        ctx.liveCalls = null;
-        uiMsg.turnUpsert(UiTurnData(ctx.turnId, TuiTurnState_Interrupted, ctx.messageCount));
-    }
-
-    /// /plan and /code: open a display-only turn in the main store.
-    package void openPipelineTurnTyped(string query) {
-        if (agent_ is null)
-            return; // one-shot CLI has no chat to allocate the turn from
-        savedTypedCtx_ = typedCtx_;
-        typedCtx_ = null;
-        agent_.chat.beginNewTurn();
-        this.emitTurnStartTyped(query);
-    }
-
-    /// /plan and /code: close the display-only turn explicitly. Done for a
-    /// completed run, Interrupted for a stopped one - NOT emitRunEndedTyped,
-    /// which would close a successful pipeline turn Interrupted (no Answer
-    /// block is ever emitted into a pipeline turn, so closedByAnswer is
-    /// always false there). The displaced live context (/c's interrupted
-    /// agent turn) comes back: the pipeline turn is spent either way.
-    package void closePipelineTurnTyped(bool stopped) {
-        auto ctx = typedCtx_;
-        typedCtx_ = savedTypedCtx_;
-        savedTypedCtx_ = null;
-        if (ctx is null)
-            return;
-        ctx.liveCalls = null;
-        uiMsg.turnUpsert(UiTurnData(ctx.turnId, stopped
-                ? TuiTurnState_Interrupted : TuiTurnState_Done, ctx.messageCount));
-    }
-
-    /// A compression progress notice as a Notice block. The body is the exact
-    /// text today's chatMessage line carries (the formatter prints it
-    /// verbatim), so console parity holds.
+    /// A shell notice as a Notice block. Notices are ordinary lane traffic:
+    /// best effort, one bounded message each.
     package void emitNoticeTyped(string notice) {
-        const turnId = agent_ !is null ? agent_.chat.currentTurnId() : 0;
         noticeSeq_++;
-        uiMsg.blockUpsert(makeBlockData(turnId, "notice#" ~ text(noticeSeq_), queryBatchId(turnId),
+        uiMsg.blockUpsert(makeBlockData(0, "notice#" ~ text(noticeSeq_), queryBatchId(0),
                 TuiBlockKind_Notice, TuiBlockStatus_None, 0, null, null, notice, 0));
     }
-    /// Compression re-emission: the typed store is rebuilt from the rewritten
-    /// history with ONE setTurns snapshot - removed turns cascade, no stale
-    /// group survives. Safe at the turn-start compression: the live turn's
-    /// upsert has not happened yet (the query echo is sent after doCompress),
-    /// so a snapshot cannot kill live state.
-    package void emitCompressionTyped() {
-        auto built = buildTypedTurns(agent_.chat.getMessages(), currentToolFlags());
-        uiMsg.setTurns(built.turns, built.blocks);
-        typedEmittedTurnIds_ = built.turns.map!(t => t.id).array;
-        noticeSeq_ = 0;
-        typedCtx_ = null;
-    }
 
-    /// The typed stream updater for the live turn (typed sibling of
-    /// makeStreamCallback). The updater resolves the live context per event:
-    /// one callback serves the whole process (installed at startup, replaced
-    /// only on a model switch), while every turn start installs a new context.
-    package IStreamCallback makeTypedStreamCallback() {
-        TypedEmitContext liveCtx() {
-            if (typedCtx_ is null) {
-                typedCtx_ = new TypedEmitContext;
-                typedCtx_.turnId = agent_.chat.currentTurnId();
-                typedCtx_.toolFlags = currentToolFlags();
-            }
-            return typedCtx_;
-        }
-
-        return new TypedStreamMessageUpdater(uiMsg, agent_.modelContextSize,
-                llmConf.activeModelDisplayName, &liveCtx);
-    }
-
-    /// Load the active session into the chat. The system prompt is NOT built
-    /// here: startup builds it through the shared rebuildSystemPrompt() before
-    /// this runs (setSystemPrompt before chat.load is order-insensitive;
-    /// loaded docs carry no system entries, so exactly one system message
-    /// results).
+    /// Select the startup session and hand its descriptor to the bootstrap.
+    /// The agent owns loading the history; the shell records only the identity,
+    /// path and metadata the actor needs to open the session.
     private void setupSession() {
         sessionStore = new SessionStore(llmConf.chatDir);
+        SessionMeta selected;
+        auto configuredId = SessionId(llmConf.activeChatSessionId);
         auto sessions = sessionStore.list();
-
-        if (llmConf.activeChatSessionId.length > 0) {
-            auto found = sessions.filter!(s => s.id.get == llmConf.activeChatSessionId).array;
-            if (found.length > 0) {
-                activeSession = found[0];
-            }
+        if (isValidId(configuredId)) {
+            selected.id = configuredId;
+            auto found = sessions.filter!(s => s.id == configuredId).array;
+            if (found.length != 0)
+                selected = found[0];
         }
-        if (activeSession.id.length == 0 && sessions.length > 0) {
-            activeSession = sessions[0]; // most recent (sorted by updatedAt desc)
-        }
-        if (activeSession.id.length == 0) {
-            activeSession = sessionStore.create(); // guarantee at least one session
-        }
-
-        auto sfOpt = sessionStore.load(activeSession.id);
-        if (hasValue(sfOpt)) {
-            auto sf = orElse(sfOpt, SessionFile());
-            agent_.chat.load(sf.doc);
-            // Startup loads persisted state: nothing to save yet.
-            chatDirty = false;
-        } else {
-            logger.warningf("Failed to load active session '%s'. Starting with empty chat.",
-                    activeSession.id);
-        }
-        agent_.chat.resetResponseIndex; // prevent replay of old history
-        agent_.syncContextFromChat(); // set prevStat.context from the loaded chat
-        agent_.seedBrokerFromChat(); // re-activate tools the loaded history proves were used
-
-        // Persist active session id (covers "fresh session created" path)
-        llmConf.activeChatSessionId = activeSession.id.get;
-        llmConf.saveState();
-
-        lastServerStat = ServerStat(startContext: agent_.chat.approxContextSize);
+        if (selected.id.length == 0 && sessions.length != 0)
+            selected = sessions[0];
+        if (selected.id.length == 0)
+            selected = sessionStore.create();
+        activeSession = selected;
+        actorInitialSession_.sessionId = selected.id.get;
+        actorInitialSession_.absolutePath = sessionStore.filePathFor(selected.id).toString;
+        actorInitialSession_.writeBlocked = false;
     }
 
-    /// Rebuild the system prompt for the active model: resolve its effective
-    /// AgentsMd config, reprocess AGENTS.md, recompose, re-apply. Safe while an
-    /// agent run is in flight: the rebuild is DEFERRED (pending flag), applied
-    /// at the next safe point after the run completes.
-    ///
-    /// Reachability note: the guard below really fires for a rebuild requested
-    /// inside the run bracket - userQuery opens the bracket before runAgent and
-    /// slash dispatch happens inside it, so /model and /skills rebuilds defer to
-    /// runAgent's post-run safe point (consumed in the same runAgent call,
-    /// before any next model call). A rebuild requested outside any bracket
-    /// applies immediately. Tests exercise the guard by setting runInFlight
-    /// directly.
-    package void rebuildSystemPrompt(bool forceRefresh = false) {
-        if (runInFlight) {
-            agentMdRebuildPending_ = true;
-            return;
-        }
-        auto agentsMd = effectiveAgentsMd(llmConf, llmConf.codeModels[llmConf.activeCodeModelIndex]);
-        auto state = processAgentMd(llmConf, noCwdConfig_, rag, forceRefresh,
-                agentsMd, llmConf.codeModels[llmConf.activeCodeModelIndex], agentsMdFile_);
-        agent_.setSystemPrompt(systemPrompt_ = llmConf.getPrompt(skillManager: skillManager_, promptName: llmConf
-                .agentPrompt, addSkills: true, agentsMd: AgentsMdPrompt(state.summary,
-                state.ragTopic)));
-        if (agentMdRebuildPending_)
-            agentMdRebuildPending_ = false;
+    /// `/model`, `/skills` and `/refresh-agent-md` submit the correlated
+    /// RefreshPrompt. The agent owns the prompt and enforces the waiting-only
+    /// boundary.
+    package void rebuildSystemPrompt() {
+        if (auto commands = actorCommandsOrNotify())
+            commands.refreshPrompt();
     }
 
-    package void continueAgent() {
-        forceRunAgentLoop = true;
+    package void changeModel(string arg) {
+        if (auto commands = actorCommandsOrNotify())
+            commands.changeModel(arg);
+    }
+
+    /// `/continue`: submit the correlated ResumeTurn for the interrupted run.
+    /// The stable resume point is invalidated before the send, so no stale checkpoint survives the request.
+    package void resumeActorTurn() {
+        if (auto commands = actorCommandsOrNotify()) {
+            if (actorWorkSubmitted !is null)
+                actorWorkSubmitted();
+            commands.resumeTurn();
+        }
+    }
+
+    /// `/compact`: submit the correlated ForceCompact for the active session.
+    package void forceCompactActor() {
+        if (auto commands = actorCommandsOrNotify())
+            commands.forceCompact();
+    }
+
+    package void stopActorTurn() {
+        if (auto commands = actorCommandsOrNotify())
+            commands.stopTurn();
+    }
+
+    package void clearActorChat() {
+        if (auto commands = actorCommandsOrNotify())
+            commands.clearChat();
     }
 }
 
@@ -1394,31 +814,104 @@ TuiBackendMode resolveTuiBackendMode(ref const UserConfig.AgentChatConfig conf,
     return parseTuiBackendMode(v);
 }
 
-struct AgentDone {
-    int code;
+private final class ActorExitStopPort : DependentStopPort {
+    private WeakAddress destination_;
+
+    void attach(WeakAddress destination)
+    in (!destination.empty) {
+        destination_ = destination;
+    }
+
+    void requestStop(string shutdownId) {
+        if (destination_.empty)
+            throw new Exception("dependent actor address was not installed");
+        sendExit(destination_, ExitReason.userShutdown);
+    }
 }
 
-class AppAgentActor : DropOwner {
+/// AgentStopped acknowledges the main actor's owner-local RAG close.
+private final class MainAgentStopPort : DependentStopPort {
+    void requestStop(string shutdownId) {
+        stopAgent();
+    }
+}
+
+struct AgentDone {
+    int code;
+    ShutdownResult shutdown;
+}
+
+private final class RecoveryViewAckScheduler : ViewAckScheduler {
+    import my.actor : dynDelayedSend;
+
+    WeakAddress destination;
+    HostView view;
+
+    void schedule(string operationId, string snapshotId, Duration delay) {
+        if (view is null || destination.empty)
+            return;
+        auto timeout = view.timeoutFor(operationId, snapshotId);
+        if (timeout.operationId.length == 0)
+            return;
+        timeout.agentId = timeout.agentId.idup;
+        timeout.operationId = timeout.operationId.idup;
+        timeout.snapshotId = timeout.snapshotId.idup;
+        dynDelayedSend(destination, Clock.currTime + delay, "viewAckTimeout", timeout);
+    }
+
+    void cancel(string operationId) {
+        // Identity and attempt checks in HostView invalidate already queued timeouts.
+    }
+}
+
+class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
     import my.actor;
     import llm.tui;
 
     package AgentApp app;
+    package TypedAddress!DropWorker dropWorker_;
 
     private {
         ActorRef self_;
+        CompositionServices composition_;
+        // The host finalized the process backend itself because it never
+        // composed a root that could own that finalization.
+        bool rootBackendFinalized_;
+        RagAccessFactory ragFactory_;
+        ServiceLifetimeRegistry dependents_;
+        RecoverySupervisor recoverySupervisor_;
+        RecoveryReplacementFactory recoveryFactory_;
+        ActorPipelineControlPort actorPipelineControl_;
+        AgentSessionDescriptor acknowledgedRecoverySession_;
+        string acknowledgedRecoveryAgentId_;
+        StableResumeCheckpoint stableResume_;
+        string stableResumeAgentId_;
+        string stableResumeTerminalId_;
+        bool hasStableResume_;
+        RecoveryReady pendingRecoveryView_;
+        HostView recoveryView_;
+        void delegate(RecoveryReady) recoveryViewPrepare_;
+        bool hasAcknowledgedRecoverySession_;
+        bool recoveryInputBlocked_;
+        string[] recoveryUnconfirmedErrors_;
         UserConfig uconf;
         System* sys;
         WeakAddress supervisor;
+        HostView initialView_;
+        bool initialInputBlocked_;
+        HostView delegate(WeakAddress agent) initialViewPrepare_;
         TypedAddress!TextUserInterfaceActor tui_;
         TypedAddress!DropRagActor dropRag_;
+        WeakAddress mainAgentSource_;
+        WeakAddress deferredMainAgentDown_;
+        string mainAgentUnavailableError_;
+        OperationalMetrics operationalMetrics_;
+        version (unittest) bool skipStartSetupForTest;
 
-        // two-phase exit state (startExit -> diDrained/drainTimeout ->
-        // finishExit); exiting_ latches forever: one exit per actor.
+        // The typed exit state. exiting_ latches forever, so an actor exits once.
         bool exiting_;
-        bool drainDone_;
-        int exitCode_;
         ExitReason exitReason_;
-        CompletionGate drainGate_;
+        ShutdownSupervisor shutdownSupervisor_;
     }
 
     // runs on the MAIN thread inside sys.spawn (ctor-on-calling-thread).
@@ -1431,10 +924,196 @@ class AppAgentActor : DropOwner {
         this.app = AgentApp(conf); // slash registration happens here
     }
 
-    void onSpawn(ActorRef self) {
-        self_ = self;
+    package ActorPipelineControlPort prepareActorPipelineRuntime() {
+        if (tui_.empty || ragFactory_ is null || dependents_ is null)
+            throw new Exception("pipeline runtime requires the composed RAG owner and live TUI");
+        if (app.pipelineInvocationActive_)
+            throw new Exception("cannot replace pipeline transport during an active invocation");
+        actorPipelineControl_ = new ActorPipelineControlPort(tui_.weakRef, () => stopAgent());
+        app.pipelineInvocations_ = new StandardPipelineInvocationFactory(actorPipelineControl_,
+                ragFactory_, dependents_);
+        return actorPipelineControl_;
     }
 
+    void onSpawn(ActorRef self) {
+        self_ = self;
+        app.pipelineInvocationCloseBarrier_ = () {
+            dynSend(self_.address, "releasePipelineInvocationInputBarrier");
+        };
+        app.actorCommandsInstalled = &watchMainAgentTransport;
+        app.actorWorkSubmitted = &invalidateStableResumeCheckpoint;
+        watchMainAgentTransport();
+    }
+
+    /// Probes and recovery fixtures drive handlers without a spawn, so the
+    /// process collector is created on first use rather than only in onSpawn.
+    private OperationalMetrics operationalMetricsOrCreate() {
+        if (operationalMetrics_ is null)
+            operationalMetrics_ = new OperationalMetrics;
+        return operationalMetrics_;
+    }
+
+    /// Process report for tests and fixtures. Creates the collector on first
+    /// use. Read it on the owning strand (the shell actor or a fixture driving
+    /// it). Across strands use a channel request, as the shell test does.
+    public OperationalSnapshot operationalSnapshot() {
+        return operationalMetricsOrCreate().snapshot();
+    }
+
+    /// Real mailbox gauges at a shell boundary; a closed, released or
+    /// unreadable address keeps its last real reading instead of inventing an
+    /// empty one.
+    private void sampleMailboxes() {
+        if (mainAgentSource_.empty && tui_.empty)
+            return;
+        operationalMetricsOrCreate().sample(mainAgentSource_, tui_.empty
+                ? WeakAddress.init : tui_.weakRef);
+    }
+
+    /// Adopts the agent's own counters so both reports describe the same run.
+    void agentTelemetry(AgentTelemetrySnapshot snapshot) {
+        operationalMetricsOrCreate().recordAgentSnapshot(snapshot);
+        sampleMailboxes();
+    }
+
+    private void watchMainAgentTransport() {
+        if (app.actorCommands_ is null || self_.address.empty)
+            return;
+        auto source = app.actorCommands_.requestAddress();
+        if (source.empty || source == mainAgentSource_)
+            return;
+        mainAgentSource_ = source;
+        // A new incarnation must not inherit the dead one's counters.
+        operationalMetricsOrCreate().clearAgentSnapshot();
+        operationalMetricsOrCreate().recordRuntimeMode(AgentRuntimeMode.actor);
+        sampleMailboxes();
+        monitor(self_.address, source);
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.watchAgent(source);
+        if (recoverySupervisor_ !is null && !recoverySupervisor_.watches(source))
+            recoverySupervisor_.watchPrimary(acknowledgedRecoveryAgentId_.length
+                    ? acknowledgedRecoveryAgentId_ : "main", source);
+    }
+
+    RecoveryReplacementFactory createRecoveryReplacementFactory() {
+        import llm.app_agent.production_recovery : ProductionRecoveryReplacementFactory;
+
+        if (sys is null || ragFactory_ is null || self_.address.empty)
+            return null;
+        return new ProductionRecoveryReplacementFactory(sys, self_.address, ragFactory_,
+                &prepareActorPipelineRuntime, () => app.dialogueIndex, () => app.reasoningIndex);
+    }
+
+    private void prepareRecoverySupervisor() {
+        if (recoverySupervisor_ !is null || composition_ is null)
+            return;
+        if (recoveryFactory_ is null)
+            recoveryFactory_ = createRecoveryReplacementFactory();
+        recoverySupervisor_ = new RecoverySupervisor(composition_,
+                recoveryFactory_, this, self_.address);
+        if (!mainAgentSource_.empty)
+            recoverySupervisor_.watchPrimary(acknowledgedRecoveryAgentId_.length
+                    ? acknowledgedRecoveryAgentId_ : "main", mainAgentSource_);
+        if (!tui_.empty)
+            recoverySupervisor_.watchTui(tui_.weakRef);
+    }
+
+    private void prepareShutdownSupervisor() {
+        if (shutdownSupervisor_ !is null)
+            return;
+        shutdownSupervisor_ = new ShutdownSupervisor(composition_, this);
+        if (!mainAgentSource_.empty)
+            shutdownSupervisor_.watchAgent(mainAgentSource_);
+        if (dependents_ !is null) {
+            dependents_.observeTerminal((DependentRecord outcome) {
+                dynSend(self_.address, "dependentRegistryStopped", outcome);
+            });
+        }
+    }
+
+    package void setRecoveryViewPreparation(void delegate(RecoveryReady) prepare) {
+        recoveryViewPrepare_ = prepare;
+    }
+
+    version (unittest) {
+        package ShutdownSupervisor prepareTestShutdownSupervisor(CompositionServices services) {
+            composition_ = services;
+            dependents_ = services.dependents;
+            prepareShutdownSupervisor();
+            return shutdownSupervisor_;
+        }
+
+        package RecoverySupervisor prepareTestRecoverySupervisor(CompositionServices services,
+                RecoveryReplacementFactory factory) {
+            composition_ = services;
+            dependents_ = services.dependents;
+            recoveryFactory_ = factory;
+            prepareShutdownSupervisor();
+            prepareRecoverySupervisor();
+            return recoverySupervisor_;
+        }
+
+        /// Probe handler: starts a shutdown on this shell's strand so a real
+        /// actor-to-actor `agentStopped` can be adopted and observed.
+        public string beginTestShutdown(CompositionServices services, string reason) {
+            prepareTestShutdownSupervisor(services);
+            return shutdownSupervisor_.begin(reason, 0);
+        }
+
+        /// Probe handler: reports whether the execution owner's stopped
+        /// acknowledgment was adopted by the shutdown supervisor.
+        public bool testAgentStoppedAdopted() {
+            return shutdownSupervisor_ !is null && shutdownSupervisor_.snapshot.agentStopped;
+        }
+
+        /// Probe handler: installs another incarnation's transport on this
+        /// shell's strand and reports whether the new source was adopted.
+        public bool probeInstallTransport(WeakAddress source) {
+            app.actorCommands_ = new ActorCommandClient(new ActorAgentRequestPort(source),
+                    self_.address);
+            watchMainAgentTransport();
+            return mainAgentSource_ == source;
+        }
+
+        /// Probe handler: skips full setup so a test can drive the real
+        /// `start()` notification path without a composed runtime.
+        public void setSkipStartSetupForTest() {
+            skipStartSetupForTest = true;
+        }
+    }
+
+    void drop(long chipId, AbsolutePath path) {
+        void reject(string reason) {
+            app.sendChatMessage("error: %s", reason);
+            onDropReport(DropReport(chipId, TuiChipStatus_Failed, Path.init, reason.idup));
+        }
+
+        if (exiting_) {
+            reject("drop rejected: host is exiting");
+            return;
+        }
+        if (app.actorCommands_ is null) {
+            reject("drop rejected: agent command transport is unavailable");
+            return;
+        }
+        if (app.actorCommands_.hasOutstandingRun) {
+            reject("drop rejected: agent turn is active");
+            return;
+        }
+        if (app.pipelineInvocationActive_) {
+            reject("drop rejected: pipeline invocation is active");
+            return;
+        }
+        if (dropWorker_.empty) {
+            reject("drop rejected: drop worker is unavailable");
+            return;
+        }
+        try {
+            Channel!DropWorker(dropWorker_, null).drop(chipId, path);
+        } catch (Exception e) {
+            reject(text("drop rejected: worker hand-off failed: ", e.msg));
+        }
+    }
     // DropWorker -> owner edge: the chip's outcome is relayed to the UI
     // thread through the messenger (the worker never touches the sink).
     void onDropReport(DropReport r) {
@@ -1449,40 +1128,56 @@ class AppAgentActor : DropOwner {
     }
 
     void start() {
+        // The actor runtime is the application's only runtime, so the shell
+        // announces the actor composition before any setup or exit decision.
+        operationalMetricsOrCreate().recordRuntimeMode(AgentRuntimeMode.actor);
+        version (unittest) {
+            if (skipStartSetupForTest)
+                return;
+        }
+        app.setSessionAckScheduler((ActorSessionAckTimeout timeout, Duration delay) {
+            dynDelayedSend(self_.address, Clock.currTime + delay, "sessionAckTimeout", timeout);
+        });
         try {
             startSetup();
         } catch (Exception e) {
-            logger.errorf("AppAgentActor start failed (%s): %s",
-                    cast(Exception) e !is null ? "Exception" : "Error", e.msg);
+            logger.error("AppAgentActor start failed: ", e.msg);
             startExit(1, ExitReason.unhandledException);
         }
+    }
+
+    private BackendAdapters compositionBackends() {
+        import llm.subsystem : deinitLlmfunLocalModel;
+
+        return BackendAdapters(null, () { deinitLlmfunLocalModel(); }, true);
     }
 
     private void startSetup() {
         makeDefaultFileStructure();
         if (app.conf_.setupDirs)
             makeLocalSetupFileStructure(LlmConfig.init);
-        app.llmConf = readConfig(uconf.config, !app.conf_.prompt.empty,
-                uconf.noCwdConfig, uconf.trustedConfig, app.conf_.workArea).userToLlmConfig(
-                app.conf_);
+        app.llmConf = readConfig(uconf.config, false, uconf.noCwdConfig,
+                uconf.trustedConfig, app.conf_.workArea).userToLlmConfig(app.conf_);
         if (app.conf_.setupDirs)
             inheritCentralUiProfile(app.llmConf);
 
         if (app.llmConf.telemetry.syslog.enabled)
             sendSyslog(sys, app.llmConf.telemetry.syslog);
 
-        app.rag = createRag(app.llmConf);
-        if (app.rag is null) {
-            startExit(1, ExitReason.userShutdown);
-            return;
-        }
+        composition_ = new CompositionServices(app.llmConf, (conf,
+                secondary) => openRagOwner(conf, secondary), compositionBackends());
+        composition_.preparePersistentSchema();
+        ragFactory_ = composition_.ragFactory();
+        dependents_ = composition_.dependents();
+        prepareShutdownSupervisor();
+        prepareRecoverySupervisor();
+        dependents_.register(mainAgentDependentId, new MainAgentStopPort);
 
-        app.skillManager_ = makeSkillManager(app.llmConf);
-        // The /model and /refresh-agent-md rebuilds reuse the startup input.
+        // The shell is body-free: the AgentActor constructs the Agent, chat,
+        // tools, monitor, prompt, skills and its owner-local RAG on its own
+        // execution path. Nothing in this actor's body owns such a handle.
+        // The recovery bootstrap reuses the startup input.
         app.noCwdConfig_ = uconf.noCwdConfig;
-        app.monitor = new MetricMonitor(app.llmConf.dataDir ~ "monitor.jsonl");
-        app.agent_ = new Agent("main", app.llmConf, app.skillManager_,
-                app.monitor, app.rag, app.llmConf.toolFilter.to());
         auto dialogueRagCfg = RagConfig(windowOverlapPercent: 10, nBatch: 1,
                 maxChunksPerTopic: 512);
         // owner = this actor: the worker's one-shot DiDegraded lands
@@ -1491,47 +1186,68 @@ class AppAgentActor : DropOwner {
         // the live handle in `worker`, so the RiJob dispatch below is
         // wired from here on.
         auto reasoningPrompt = loadReasoningPrompt(app.llmConf);
-        app.dialogueIndex = new DialogueIndex(app.llmConf.dialogueDir.AbsolutePath,
-                app.llmConf.embedConfig, dialogueRagCfg, sys, null,
-                app.llmConf.summaryModel, reasoningPrompt, null, self_.address);
-        app.agent_.addCompressionCheckpointListener(&app.dialogueIndex.onCheckpoint);
-        app.agent_.toolContext().setDialogueIndex(app.dialogueIndex);
+        auto dialogueStop = new ActorExitStopPort;
+        dependents_.register(dialogueReasoningWorkerDependentId, dialogueStop);
+        auto dialogueOwner = ragFactory_.acquireExternal(dialogueReasoningWorkerDependentId);
+        try {
+            app.dialogueIndex = new DialogueIndex(app.llmConf.dialogueDir.AbsolutePath,
+                    app.llmConf.embedConfig, dialogueRagCfg, sys, null, app.llmConf.summaryModel,
+                    reasoningPrompt, null, self_.address, dialogueOwner);
+        } catch (Exception e) {
+            dependents_.recordRegistrationFailure(dialogueReasoningWorkerDependentId,
+                    "dialogue worker startup failed: " ~ e.msg);
+            throw e;
+        }
+        dialogueStop.attach(app.dialogueIndex.worker.weakRef);
+        shutdownSupervisor_.watchDependent(dialogueReasoningWorkerDependentId,
+                app.dialogueIndex.worker.weakRef);
         // Live handle to the shared dialogue worker (spawned by the
-        // actor ctor above); the RI dispatches RiJobs to it.
+        // DialogueIndex above), and the reasoning index dispatches RiJobs to it.
         app.reasoningIndex = new ReasoningIndex(app.llmConf.dialogueDir.AbsolutePath,
                 app.llmConf.summaryModel, app.dialogueIndex.worker.weakRef);
-        app.agent_.addCompressionCheckpointListener(&app.reasoningIndex.onCheckpoint);
-        app.agent_.toolContext().setReasoningIndex(app.reasoningIndex);
-
-        app.rebuildSystemPrompt();
         app.setupSession();
-        app.oneShotQuery = !app.conf_.prompt.empty;
-        if (app.oneShotQuery) {
-            app.agentBusy();
-            scope (exit)
-                app.agentReady();
-            app.runAgent(app.conf_.prompt);
-            // explicit, before AgentDone (startExit -> finishExit)
-            startExit(0, ExitReason.userShutdown);
-            return;
-        }
 
         import llm.memory_tier : MemoryTierActor;
 
-        sys.spawn!MemoryTierActor(app.llmConf, app.rag);
-
         {
-            // One-shot auto-optimize check
-            auto embedModel = app.llmConf.embedConfig.match!((RemoteEmbedConfig a) => a.modelName,
-                    (LocalEmbedConfig a) => a.modelName);
-            sys.spawn!AutoOptimizeActor(app.llmConf.ragPrimary.path.AbsolutePath,
-                    app.llmConf.ragConfig.autoOptimizeThreshold,
-                    app.llmConf.ragConfig.autoOptimizeCheckIntervalMin, embedModel,
-                    app.llmConf.embedDimensions, app.llmConf.ragConfig.busyTimeout);
+            auto memoryStop = new ActorExitStopPort;
+            dependents_.register(memoryTierDependentId, memoryStop);
+            auto memoryOwner = ragFactory_.acquireExternal(memoryTierDependentId);
+            try {
+                auto address = sys.spawn!MemoryTierActor(app.llmConf, memoryOwner, self_.address);
+                memoryStop.attach(address.weakRef);
+                shutdownSupervisor_.watchDependent(memoryTierDependentId, address.weakRef);
+            } catch (Exception e) {
+                try
+                    memoryOwner.close(() {}, "memory tier spawn failed: " ~ e.msg);
+                catch (Exception closeError)
+                    logger.errorf("memory tier startup accounting failed: %s", closeError.msg);
+                throw e;
+            }
+
+            auto optimizeStop = new ActorExitStopPort;
+            dependents_.register(autoOptimizeDependentId, optimizeStop);
+            auto optimizeOwner = ragFactory_.acquireExternal(autoOptimizeDependentId);
+            try {
+                auto address = sys.spawn!AutoOptimizeActor(app.llmConf, app.llmConf.ragConfig.autoOptimizeThreshold,
+                        app.llmConf.ragConfig.autoOptimizeCheckIntervalMin,
+                        timeout, optimizeOwner, self_.address);
+                optimizeStop.attach(address.weakRef);
+                shutdownSupervisor_.watchDependent(autoOptimizeDependentId, address.weakRef);
+            } catch (Exception e) {
+                try
+                    optimizeOwner.close(() {}, "auto-optimize spawn failed: " ~ e.msg);
+                catch (Exception closeError)
+                    logger.errorf("auto-optimize startup accounting failed: %s", closeError.msg);
+                throw e;
+            }
         }
 
         { // DropRagSync: background RAG indexing of the drop destination.
             if (app.llmConf.dragDrop.ragSync.enabled) {
+                auto dropStop = new ActorExitStopPort;
+                dependents_.register(dropRagSyncDependentId, dropStop);
+                auto dropOwner = ragFactory_.acquireExternal(dropRagSyncDependentId);
                 Embedder embed;
                 string embedError;
                 try {
@@ -1539,22 +1255,39 @@ class AppAgentActor : DropOwner {
                 } catch (Exception e) {
                     embedError = e.msg;
                 }
-                if (embedError.length)
-                    logger.warningf("DropRagSync disabled: creating the embedder failed: %s",
-                            embedError);
-                else if (embed is null)
-                    logger.warningf("DropRagSync disabled: no embedder from the config");
-                else
-                    dropRag_ = sys.spawn!DropRagActor(buildPath(app.llmConf.workArea.toString,
-                            app.llmConf.dragDrop.destination).AbsolutePath,
-                            app.llmConf.dragDrop.destination.Path, embed,
-                            app.llmConf.ragPrimary.path.AbsolutePath,
-                            app.llmConf.dragDrop.ragSync.maxFileKb * 1024, app.llmConf.ragConfig,
-                            cast(uint) app.llmConf.dragDrop.ragSync.batchFiles);
+                if (embedError.length || embed is null) {
+                    const reason = embedError.length ? embedError : "no embedder from the config";
+                    try
+                        dropOwner.close(() {}, "DropRagSync startup failed: " ~ reason);
+                    catch (Exception e)
+                        logger.errorf("DropRagSync startup accounting failed: %s", e.msg);
+                    logger.warningf("DropRagSync disabled: %s", reason);
+                } else {
+                    try {
+                        dropRag_ = sys.spawn!DropRagActor(buildPath(app.llmConf.workArea.toString,
+                                app.llmConf.dragDrop.destination).AbsolutePath,
+                                app.llmConf.dragDrop.destination.Path, embed,
+                                app.llmConf.ragPrimary.path.AbsolutePath,
+                                app.llmConf.dragDrop.ragSync.maxFileKb * 1024, app.llmConf.ragConfig,
+                                cast(uint) app.llmConf.dragDrop.ragSync.batchFiles,
+                                500.msecs, dropOwner, self_.address);
+                        dropStop.attach(dropRag_.weakRef);
+                        shutdownSupervisor_.watchDependent(dropRagSyncDependentId,
+                                dropRag_.weakRef);
+                    } catch (Exception e) {
+                        try
+                            dropOwner.close(() { embed.destroy(); embed = null; },
+                                    "DropRagSync spawn failed: " ~ e.msg);
+                        catch (Exception closeError)
+                            logger.errorf("DropRagSync startup accounting failed: %s",
+                                    closeError.msg);
+                        throw e;
+                    }
+                }
             }
         }
 
-        auto dropWorker = sys.spawn!DropWorker(makeDropWorkerConfig(app.llmConf.workArea.AbsolutePath,
+        dropWorker_ = sys.spawn!DropWorker(makeDropWorkerConfig(app.llmConf.workArea.AbsolutePath,
                 app.llmConf.dragDrop), TypedAddress!DropOwner(self_.address().lock()));
 
         // threads, like this supervisor, may block on a full mailbox.
@@ -1564,62 +1297,533 @@ class AppAgentActor : DropOwner {
         tui_ = sys.spawnBounded!(Config.detached, TextUserInterfaceActor)(1000,
                 TypedAddress!TUIListener(self_.address().lock()), app.llmConf.uiInitFile, app.llmConf.tui.maxWidth,
                 resolveTuiBackendMode(app.conf_), app.conf_.debugUi,
-                app.llmConf.tui.idleParkMs, app.llmConf.tui.fonts, dropWorker);
+                app.llmConf.tui.idleParkMs, app.llmConf.tui.fonts, dropWorker_);
         app.uiMsg = new UiMessenger(new TuiChannelSink(tui_));
         monitor(self_.address(), tui_);
-        app.uiMsg.initHistory(app.agent_.getUserQueries.map!(a => a.content).array);
-        app.emitReplayTyped();
-        app.agent_.setStreamUpdate(app.makeTypedStreamCallback);
-
+        if (recoverySupervisor_ !is null)
+            recoverySupervisor_.watchTui(tui_.weakRef);
         app.sendSessionList();
+        if (!startActorAgentRuntime())
+            return;
         app.sendRuntimeStatus(true);
     }
 
-    void userQuery(string s) {
-        auto query = s.strip;
-        if (!query.empty) {
-            {
-                app.agentBusy();
-                scope (exit)
-                    app.agentReady();
-                app.sendSessionList();
-                clearStopAgent();
-                app.sendRuntimeStatus(false);
-                final switch (app.runAgent(query)) {
-                case AgentStatus.active:
-                    break;
-                case AgentStatus.terminate:
-                    app.uiMsg.terminate();
-                    break;
-                }
-            }
-            app.sendSessionList();
-            app.sendRuntimeStatus(true);
+    /// Starts the agent execution owner for this shell and installs the
+    /// host-side transport. The shell keeps no Agent/model/monitor/prompt
+    /// handle: identity, stats, skills, sessions and the view all arrive as
+    /// acknowledgments from the AgentActor.
+    private bool startActorAgentRuntime() {
+        if (sys is null || self_.address.empty || ragFactory_ is null || app.sessionStore is null) {
+            logger.error(
+                    "actor shell startup requires a live system, RAG factory and session store");
+            startExit(1, ExitReason.userShutdown);
+            return false;
+        }
+        initialInputBlocked_ = true;
+        try {
+            auto bootstrap = acknowledgedRecoveryBootstrap("main");
+            AgentResourceFactory resources = new StandardAgentResourceFactory(ragFactory_,
+                    app.dialogueIndex, app.reasoningIndex);
+            auto sessions = new SessionPortAdapter(app.llmConf.chatDir);
+            ActorPipelineControlPort pipelineControl;
+            if (!tui_.empty)
+                pipelineControl = prepareActorPipelineRuntime();
+            auto address = sys.spawn!AgentActor(resources, sessions,
+                    bootstrap, self_.address, pipelineControl).weakRef;
+            installActorAgentTransport(address);
+            startInitialAgentView(address);
+            return true;
+        } catch (Exception e) {
+            logger.errorf("actor shell could not start the agent: %s", e.msg);
+            startExit(1, ExitReason.unhandledException);
+            return false;
         }
     }
 
+    /// Installs the correlated command/session transport for the initial agent
+    /// incarnation, exactly as a recovery installation does.
+    private void installActorAgentTransport(WeakAddress address) {
+        auto commands = new ActorCommandClient(new ActorAgentRequestPort(address), self_.address);
+        commands.callbacks.acceptsInput = () => acceptsActorInput();
+        app.installActorCommandClient(commands);
+        app.installActorSessionHost(new ActorSessionHost(new ActorAgentSessionRequestPort(address),
+                app.sessionStore));
+        if (actorPipelineControl_ !is null)
+            actorPipelineControl_.attachAgent(address);
+        app.actorCommands_.subscribeStats();
+    }
+
+    /// Selects this shell's receiver identity and attaches the TUI to the fresh
+    /// agent; input stays closed until the complete snapshot is acknowledged.
+    /// A probe may supply the view through `setInitialViewPreparation`.
+    package void startInitialAgentView(WeakAddress agent) {
+        HostView view;
+        if (initialViewPrepare_ !is null) {
+            view = initialViewPrepare_(agent);
+        } else if (!tui_.empty && !self_.address.empty) {
+            auto scheduler = new RecoveryViewAckScheduler;
+            scheduler.destination = self_.address;
+            view = new HostView(Channel!TUICommands(tui_.weakRef, self_), (AttachView command) {
+                dynSend(agent, "attachView", command);
+            }, (DetachView command) { dynSend(agent, "detachView", command); },
+                    scheduler, (AttachmentUnavailable outcome) {
+                dynSend(self_.address, "attachmentUnavailable", outcome);
+            });
+            scheduler.view = view;
+        } else {
+            // No selectable view exists: nothing can acknowledge a snapshot, so
+            // the typed command boundary is the only gate left.
+            initialInputBlocked_ = false;
+            return;
+        }
+        if (view is null) {
+            initialInputBlocked_ = false;
+            return;
+        }
+        initialView_ = view;
+        initialInputBlocked_ = true;
+        app.uiMsg.busy();
+        view.attachAtEpoch("main", agent, 1);
+    }
+
+    /// Probe seam for the initial attachment handshake.
+    package void setInitialViewPreparation(HostView delegate(WeakAddress agent) prepare) {
+        initialViewPrepare_ = prepare;
+    }
+
+    /// The typed-command admission predicate while the initial view is being
+    /// established. The same predicate is installed on the command client.
+    package bool acceptsActorInput() const {
+        return !initialInputBlocked_ && !exiting_;
+    }
+
+    private bool initialViewAccepted() {
+        return initialView_ !is null && initialView_.status.inputEnabled;
+    }
+
+    void releasePipelineInvocationInputBarrier() {
+        app.releasePipelineInvocationInput();
+    }
+
+    void userQuery(string s) {
+        if (exiting_)
+            return;
+        sampleMailboxes();
+        auto query = s.strip;
+        if (query.empty)
+            return;
+
+        final switch (app.runAgent(query)) {
+        case AgentStatus.active:
+            break;
+        case AgentStatus.terminate:
+            app.uiMsg.terminate();
+            break;
+        }
+    }
+
+    void commandResult(CommandResult result) {
+        if (initialView_ !is null) {
+            initialView_.commandResult(result);
+            if (initialInputBlocked_ && initialViewAccepted()) {
+                initialInputBlocked_ = false;
+                app.uiMsg.ready();
+            }
+        }
+        if (recoveryView_ !is null) {
+            const previousUnavailable = recoveryView_.unavailable;
+            recoveryView_.commandResult(result);
+            auto view = recoveryView_.status;
+            if (recoverySupervisor_ !is null && view.inputEnabled
+                    && recoverySupervisor_.status.awaitingView)
+                recoverySupervisor_.acceptRecoveredSnapshot(view.agentId, view.attachmentEpoch);
+            const currentUnavailable = recoveryView_.unavailable;
+            if (currentUnavailable != previousUnavailable)
+                routeRecoveryViewUnavailable(currentUnavailable);
+        }
+        invalidateStableResumeCheckpoint();
+        if (app.actorSessions_ !is null && app.actorSessions_.commandResult(result))
+            return;
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.commandResult(result);
+    }
+
+    void viewAckTimeout(ViewAckTimeout timeout) {
+        if (initialView_ !is null)
+            initialView_.expire(timeout);
+        if (recoveryView_ !is null)
+            recoveryView_.expire(timeout);
+    }
+
+    void attachmentUnavailable(AttachmentUnavailable outcome) {
+        if (initialView_ !is null) {
+            initialView_.attachmentUnavailable(outcome);
+            if (initialView_.status.recoveryRequired && !initialInputBlocked_) {
+                initialInputBlocked_ = true;
+                app.uiMsg.busy();
+            }
+        }
+        if (recoveryView_ !is null)
+            recoveryView_.attachmentUnavailable(outcome);
+        routeRecoveryViewUnavailable(outcome);
+    }
+
+    private void routeRecoveryViewUnavailable(AttachmentUnavailable outcome) {
+        if (recoverySupervisor_ is null)
+            return;
+        if (!recoverySupervisor_.rejectReplacementView(outcome))
+            recoverySupervisor_.currentViewLost(outcome);
+    }
+
+    void sessionAckTimeout(ActorSessionAckTimeout timeout) {
+        if (app.actorSessions_ !is null)
+            app.actorSessions_.ackTimeout(timeout);
+    }
+
+    void turnTerminal(TurnTerminal terminal) {
+        if (app.actorCommands_ is null)
+            return;
+        const previousTerminalId = app.actorCommands_.status.lastTerminalId;
+        app.actorCommands_.turnTerminal(terminal);
+        auto status = app.actorCommands_.status;
+        if (status.lastTerminalId.length != 0 && status.lastTerminalId != previousTerminalId) {
+            rememberRecoveryAcknowledgment(acknowledgedRecoveryAgentId_, terminal.session);
+            recordStableResumeCheckpoint(terminal);
+        }
+    }
+
+    void agentBootstrapReady(AgentBootstrapReady ready) {
+        if (recoverySupervisor_ !is null) {
+            if (recoverySupervisor_.replacementReady(ready))
+                return;
+            auto status = recoverySupervisor_.status;
+            if (status.agentId.length && ready.agentId != status.agentId) {
+                if (status.replacementAttempts != 0 || status.source != mainAgentSource_)
+                    return;
+                recoverySupervisor_.watchPrimary(ready.agentId, status.source,
+                        status.attachmentEpoch);
+            }
+        }
+        if (app.actorSessions_ is null) {
+            app.sendChatMessage("error: Agent session host is unavailable.");
+            return;
+        }
+        rememberRecoveryAcknowledgment(ready.agentId, ready.session);
+        app.actorSessions_.initialize(ready.session, ready.state, ready.error);
+    }
+
+    void agentBootstrapFailed(AgentBootstrapFailed failed) {
+        if (recoverySupervisor_ !is null && recoverySupervisor_.replacementFailed(failed))
+            return;
+        markMainAgentUnavailable("Agent startup failed before transport monitoring: " ~ failed
+                .error);
+        app.sendChatMessage("error: Agent startup failed: %s", failed.error);
+    }
+
+    AgentBootstrap acknowledgedRecoveryBootstrap(string newAgentId) {
+        import llm.agent.production_resources : cloneAgentBootstrap;
+
+        AgentBootstrap bootstrap;
+        bootstrap.agentId = newAgentId.idup;
+        bootstrap.config = app.llmConf;
+        bootstrap.noCwdConfig = app.noCwdConfig_;
+        if (hasAcknowledgedRecoverySession_) {
+            bootstrap.initialSession = acknowledgedRecoverySession_;
+        } else if (app.actorInitialSession_.sessionId.length != 0) {
+            bootstrap.initialSession = app.actorInitialSession_;
+        } else {
+            throw new Exception("no acknowledged complete session snapshot is available");
+        }
+        if (bootstrap.initialSession.sessionId.length == 0)
+            throw new Exception("acknowledged recovery session has no session identity");
+        if (hasStableResume_) {
+            bootstrap.stableResume = stableResume_;
+            bootstrap.stableResume.session = ownedSessionSnapshot(stableResume_.session);
+        }
+        return cloneAgentBootstrap(bootstrap);
+    }
+
+    void recoveryWorkLost(RecoveryIncident incident) {
+        captureStableResumeCheckpoint();
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.abandonIncarnation(incident.reason);
+        app.actorCommands_ = null;
+        app.runBracketDepth_ = 0;
+        app.runInFlight = false;
+        app.hasAcknowledgedStats_ = false;
+        app.hasSkillManifest_ = false;
+        if (app.actorSessions_ !is null)
+            app.actorSessions_.shutdown();
+        recoveryInputBlocked_ = true;
+    }
+
+    void recoveryPipelineStop(RecoveryIncident incident) {
+        if (actorPipelineControl_ !is null)
+            actorPipelineControl_.pipelineAgentDied(incident.reason);
+        stopAgent();
+    }
+
+    void recoveryDisplayInvalidated(RecoveryIncident incident) {
+        recoveryView_ = null;
+        app.actorPipelineDisplayActive_ = false;
+        app.pipelineInvocationActive_ = false;
+        app.releasePipelineInvocationInput();
+    }
+
+    void recoveryOwnerUnconfirmed(RecoveryIncident incident) {
+        recoveryUnconfirmedErrors_ ~= text(incident.agentId, ": ", incident.reason).idup;
+        if (shutdownSupervisor_ is null)
+            prepareShutdownSupervisor();
+        shutdownSupervisor_.previousIncarnationUnconfirmed(incident.agentId,
+                incident.source, incident.reason);
+    }
+
+    void recoveryUnavailable(RecoveryIncident incident) {
+        recoveryInputBlocked_ = true;
+        app.actorCommands_ = null;
+        app.uiMsg.busy();
+        app.sendChatMessage("error: primary agent interrupted: %s", incident.reason);
+    }
+
+    void recoveryInstall(RecoveryReplacement replacement) {
+        if (replacement.address.empty || self_.address.empty)
+            throw new Exception("replacement lacks a transport or subscription address");
+        if (app.sessionStore is null)
+            throw new Exception("replacement requires the live session store");
+        // The replacement transport replaces the initial view's receiver, which
+        // must not keep the input gate closed.
+        initialView_ = null;
+        initialInputBlocked_ = false;
+        auto commands = new ActorCommandClient(new ActorAgentRequestPort(replacement.address),
+                self_.address);
+        commands.callbacks.acceptsInput = () => !recoveryInputBlocked_ && !exiting_;
+        app.installActorCommandClient(commands);
+        app.installActorSessionHost(new ActorSessionHost(
+                new ActorAgentSessionRequestPort(replacement.address), app.sessionStore));
+        if (ragFactory_ !is null && !tui_.empty) {
+            if (actorPipelineControl_ is null)
+                throw new Exception("replacement pipeline control is unavailable");
+            actorPipelineControl_.attachAgent(replacement.address);
+        }
+        app.actorCommands_.subscribeStats();
+    }
+
+    void recoveryPrepareView(RecoveryReady ready) {
+        if (!recoveryInputBlocked_ || exiting_)
+            throw new Exception("input is not blocked for view replacement");
+        if (app.actorSessions_ is null || app.actorCommands_ is null)
+            throw new Exception("replacement transport and session host are not installed");
+        // A fresh-view recovery takes over from the initial view: the stale
+        // receiver would otherwise re-block input on a late outcome.
+        initialView_ = null;
+        initialInputBlocked_ = false;
+        rememberRecoveryAcknowledgment(ready.replacement.agentId, ready.session);
+        app.actorSessions_.initialize(ready.session, ready.state, ready.error);
+        pendingRecoveryView_ = ready;
+        if (recoveryViewPrepare_ !is null) {
+            recoveryViewPrepare_(ready);
+            return;
+        }
+        if (tui_.empty || self_.address.empty)
+            throw new Exception("no live TUI and host acknowledgment route is available");
+        auto scheduler = new RecoveryViewAckScheduler;
+        scheduler.destination = self_.address;
+        auto view = new HostView(Channel!TUICommands(tui_.weakRef, self_), (AttachView command) {
+            if (command.agentId != ready.replacement.agentId)
+                throw new Exception("stale attach request reached the replacement host");
+            dynSend(ready.replacement.address, "attachView", command);
+        }, (DetachView command) {
+            // A recovery view starts detached from every dead incarnation.
+        }, scheduler, (AttachmentUnavailable outcome) {
+            dynSend(self_.address, "attachmentUnavailable", outcome);
+        });
+        scheduler.view = view;
+        recoveryView_ = view;
+        view.attachAtEpoch(ready.replacement.agentId,
+                ready.replacement.address, ready.replacement.attachmentEpoch);
+    }
+
+    void recoveryUnlock(RecoveryReady ready) {
+        if (!recoveryInputBlocked_ || exiting_)
+            throw new Exception("cannot unlock an exiting or already available host");
+        app.uiMsg.ready();
+        recoveryInputBlocked_ = false;
+        initialInputBlocked_ = false;
+        pendingRecoveryView_ = RecoveryReady.init;
+        app.sendChatMessage(
+                "Primary agent restarted from the last acknowledged session; interrupted work was not replayed.");
+    }
+
+    void recoveryViewLost(AttachmentUnavailable outcome) {
+        scope (exit)
+            startExit(1, ExitReason.kill);
+        recoveryInputBlocked_ = true;
+        recoveryView_ = null;
+        pendingRecoveryView_ = RecoveryReady.init;
+        app.actorPipelineDisplayActive_ = false;
+        app.releasePipelineInvocationInput();
+        app.uiMsg.busy();
+        app.sendChatMessage("error: primary agent view was lost; stopping without replay: %s",
+                outcome.error.length ? outcome.error : "attachment is unavailable");
+    }
+
+    void recoveryAbort(RecoveryFailure failure) {
+        if (failure.bootstrapFailed)
+            operationalMetricsOrCreate().recordReplacementFailure(failure.attempt);
+        recoveryInputBlocked_ = true;
+        recoveryUnconfirmedErrors_ ~= (failure.agentId ~ ": " ~ failure.error).idup;
+        scope (exit)
+            startExit(1, ExitReason.kill);
+        try
+            markMainAgentUnavailable(failure.error);
+        catch (Exception e)
+            logger.errorf("agent recovery unavailable state could not be recorded: %s",
+                    e.msg).collectException;
+        try
+            app.sendChatMessage("error: primary agent recovery failed: %s", failure.error);
+        catch (Exception e)
+            logger.errorf("agent recovery UI failure notification failed: %s",
+                    e.msg).collectException;
+    }
+
+    private void invalidateStableResumeCheckpoint() {
+        stableResume_ = StableResumeCheckpoint.init;
+        stableResumeAgentId_ = null;
+        stableResumeTerminalId_ = null;
+        hasStableResume_ = false;
+    }
+
+    private static bool sameResumeSession(SessionMetaSnapshot left, SessionMetaSnapshot right) {
+        return left.descriptor.sessionId == right.descriptor.sessionId
+            && left.descriptor.absolutePath == right.descriptor.absolutePath
+            && left.descriptor.writeBlocked == right.descriptor.writeBlocked && left.documentRevision.length != 0
+            && left.documentRevision == right.documentRevision && left.title == right.title
+            && left.createdAt == right.createdAt && left.updatedAt == right.updatedAt
+            && left.messageCount == right.messageCount && left.userMessageCount == right.userMessageCount
+            && left.preview == right.preview && left.extra == right.extra;
+    }
+
+    private bool cleanStableResumeBoundary() {
+        return app.actorCommands_ !is null && app.actorSessions_ !is null
+            && !app.actorCommands_.hasOutstandingRun && !app.actorCommands_.status.incarnationAbandoned
+            && !app.actorSessions_.selectionPending && !app.actorSessions_.activeOperationPending;
+    }
+
+    private void recordStableResumeCheckpoint(TurnTerminal terminal) {
+        invalidateStableResumeCheckpoint();
+        if (acknowledgedRecoveryAgentId_.length == 0 || terminal.runId.length == 0
+                || terminal.terminalId.length == 0 || !terminal.resumeAllowed || terminal.persistence.dirty
+                || terminal.persistence.kind == PersistenceKind.error
+                || terminal.session.descriptor.sessionId.length == 0
+                || terminal.session.descriptor.writeBlocked || terminal.session.documentRevision.length == 0
+                || !cleanStableResumeBoundary() || !sameResumeSession(terminal.session,
+                    app.actorSessions_.currentSnapshot())) {
+            return;
+        }
+        stableResume_.session = ownedSessionSnapshot(terminal.session);
+        stableResume_.resumeAllowed = true;
+        stableResumeAgentId_ = acknowledgedRecoveryAgentId_.idup;
+        stableResumeTerminalId_ = terminal.terminalId.idup;
+        hasStableResume_ = true;
+    }
+
+    private void captureStableResumeCheckpoint() {
+        if (!hasStableResume_)
+            return;
+        if (!stableResume_.resumeAllowed || stableResume_.session.documentRevision.length == 0
+                || stableResumeAgentId_ != acknowledgedRecoveryAgentId_
+                || !cleanStableResumeBoundary() || app.actorCommands_.status.lastTerminalId != stableResumeTerminalId_
+                || !sameResumeSession(stableResume_.session, app.actorSessions_.currentSnapshot())) {
+            invalidateStableResumeCheckpoint();
+        }
+    }
+
+    private void rememberRecoveryAcknowledgment(string agentId, SessionMetaSnapshot session) {
+        if (agentId.length == 0 || session.descriptor.sessionId.length == 0)
+            return;
+        if (acknowledgedRecoveryAgentId_.length != 0 && acknowledgedRecoveryAgentId_ != agentId) {
+            invalidateStableResumeCheckpoint();
+        }
+        acknowledgedRecoveryAgentId_ = agentId.idup;
+        acknowledgedRecoverySession_ = session.descriptor;
+        hasAcknowledgedRecoverySession_ = true;
+    }
+
+    private void markMainAgentUnavailable(string error) {
+        if (mainAgentUnavailableError_.length == 0)
+            mainAgentUnavailableError_ = (error.length ? error
+                    : "main agent terminated before its transport was monitored").idup;
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.agentUnavailable(mainAgentUnavailableError_);
+    }
+
+    void sessionSwitchFinalized(SessionSwitchFinalization outcome) {
+        if (app.actorSessions_ !is null)
+            app.actorSessions_.sessionSwitchFinalized(outcome);
+    }
+
+    void activeSessionChanged(ActiveSessionChanged changed) {
+        if (app.actorSessions_ is null)
+            return;
+        invalidateStableResumeCheckpoint();
+        if (app.actorSessions_.activeSessionChanged(changed)
+                && changed.result.kind == CommandResultKind.succeeded)
+            rememberRecoveryAcknowledgment(acknowledgedRecoveryAgentId_, changed.session);
+    }
+
+    void agentStats(AgentStats stats) {
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.agentStats(stats);
+    }
+
+    void modelSelection(ModelSelectionSnapshot selection) {
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.modelSelection(selection);
+    }
+
+    void skillManifest(SkillManifestSnapshot snapshot) {
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.skillManifest(snapshot);
+    }
+
+    void modelChanged(ModelChanged changed) {
+        if (app.actorCommands_ is null || !app.actorCommands_.modelChanged(changed))
+            return;
+        app.llmConf.activeCodeModelIndex = changed.selection.activeCodeModelIndex;
+        try
+            app.llmConf.saveState();
+        catch (Exception e)
+            logger.errorf("acknowledged model selection persistence failed: %s", e.msg);
+    }
+
     void sessionSelect(SessionId id) {
-        app.doSidebarSelect(id);
+        if (!exiting_)
+            app.doSidebarSelect(id);
     }
 
     void sessionNew() {
-        app.doSidebarNew();
+        if (!exiting_)
+            app.doSidebarNew();
     }
 
     void sessionRename(SessionId id, string title) {
-        app.doSidebarRename(id, title);
+        if (!exiting_)
+            app.doSidebarRename(id, title);
     }
 
     void sessionDelete(SessionId id) {
-        app.doSidebarDelete(id);
+        if (!exiting_)
+            app.doSidebarDelete(id);
     }
 
     void sessionPinToggle(SessionId id) {
-        app.doSidebarPinToggle(id);
+        if (!exiting_)
+            app.doSidebarPinToggle(id);
     }
 
     void sessionClone(SessionId id) {
-        app.doSidebarClone(id);
+        if (!exiting_)
+            app.doSidebarClone(id);
     }
 
     void uiTerminated() {
@@ -1646,7 +1850,61 @@ class AppAgentActor : DropOwner {
                 reason);
     }
 
+    void agentDownAfterMailbox(DownMsg d) {
+        if (d.source != deferredMainAgentDown_)
+            return;
+        deferredMainAgentDown_ = WeakAddress.init;
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.onDown(d);
+    }
+
     void onDownMessage(DownMsg d) {
+        sampleMailboxes();
+        const actorExiting = shutdownSupervisor_ !is null ? shutdownSupervisor_.exiting : false;
+        if (!actorExiting && recoverySupervisor_ !is null && recoverySupervisor_.watches(d.source)) {
+            final switch (recoverySupervisor_.onDown(d)) {
+            case RecoveryAction.consumed:
+            case RecoveryAction.replacementStarted:
+            case RecoveryAction.terminalFailure:
+                operationalMetricsOrCreate().observeRecovery(recoverySupervisor_.status);
+                return;
+            case RecoveryAction.tuiFailure:
+                logger.warningf("TUI actor terminated unexpectedly: %s", d.reason.to!string);
+                startExit(1, ExitReason.kill);
+                return;
+            case RecoveryAction.workerFailure:
+                logger.warningf("registered worker terminated unexpectedly: %s",
+                        d.reason.to!string);
+                startExit(1, ExitReason.kill);
+                return;
+            case RecoveryAction.unhandled:
+                startExit(1, ExitReason.kill);
+                return;
+            }
+        }
+        if (actorExiting && d.source == mainAgentSource_
+                && shutdownSupervisor_ !is null && shutdownSupervisor_.handlesDown(d)
+                && !shutdownSupervisor_.completed && !shutdownSupervisor_.snapshot.agentStopped) {
+            // Priority Down must not overtake the agent's typed terminal and stopped results.
+            if (deferredMainAgentDown_.empty) {
+                deferredMainAgentDown_ = d.source;
+                dynSend(self_.address, "agentDownAfterMailbox", d);
+            }
+            return;
+        }
+        if (shutdownSupervisor_ !is null && shutdownSupervisor_.watches(d.source)) {
+            if (!shutdownSupervisor_.handlesDown(d)) {
+                if (shutdownSupervisor_.isResolvedDependent(d.source))
+                    return;
+                startExit(1, ExitReason.kill);
+            }
+            shutdownSupervisor_.onDown(d);
+            return;
+        }
+        if (actorExiting || (recoverySupervisor_ !is null && recoverySupervisor_.status.exiting)) {
+            logger.tracef("ignored Down during actor shutdown: %s", d.reason.to!string);
+            return;
+        }
         logger.warningf("TUI actor terminated unexpectedly: %s", d.reason.to!string);
         startExit(1, ExitReason.kill);
     }
@@ -1661,120 +1919,93 @@ class AppAgentActor : DropOwner {
         startExit(1, ExitReason.kill);
     }
 
+    void cancelDeferredWork() {
+        if (app.actorSessions_ !is null)
+            app.actorSessions_.shutdown();
+    }
+
+    void interruptAgent() {
+        stopAgent();
+    }
+
+    string requestShutdown(string reason) {
+        return app.actorCommands_ is null ? null : app.actorCommands_.shutdown(reason);
+    }
+
+    void writeFinalState(string shutdownId) {
+        app.finishDispose();
+    }
+
+    void complete(ShutdownResult result) {
+        // The entry initialized the process backend and the composed root's
+        // barriers own it. A host that never composed that root still owns it,
+        // so it finalizes the backend here and reports a host-owned result.
+        finalizeUncomposedRootBackend();
+        if (rootBackendFinalized_)
+            result.hostFinalizedBackend = true;
+        sampleMailboxes();
+        operationalMetricsOrCreate().recordShutdown(result);
+        dynSend(supervisor, "agentDone", AgentDone(result.exitCode, result));
+        sendExit(self_.address, exitReason_);
+    }
+
+    /// Finalizes the process backend of a host that never composed a root, so a
+    /// completion cannot claim an owner-closed backend it never handed off.
+    private void finalizeUncomposedRootBackend() {
+        if (composition_ !is null || rootBackendFinalized_)
+            return;
+        auto backends = compositionBackends();
+        if (backends.finalize is null)
+            return;
+        // A failing finalization stays visible and keeps the result honest.
+        try {
+            backends.finalize();
+            rootBackendFinalized_ = true;
+        } catch (Exception e)
+            logger.errorf("process backend finalization without a composed root failed: %s", e.msg);
+    }
+
+    void agentStopped(AgentStopped stopped) {
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.agentStopped(stopped);
+    }
+
+    void dependentStopped(DependentUserStopped stopped) {
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.dependentStopped(stopped);
+    }
+
+    void dependentRegistryStopped(DependentRecord outcome) {
+        if (shutdownSupervisor_ !is null)
+            shutdownSupervisor_.dependentRegistryStopped(outcome);
+    }
+
     void startExit(int code, ExitReason reason) {
         if (exiting_)
             return;
         exiting_ = true;
-        exitCode_ = code;
+        if (recoverySupervisor_ !is null)
+            recoverySupervisor_.beginExit();
         exitReason_ = reason;
-        drainGate_ = new CompletionGate;
-        if (app.beginDispose(self_.address, drainGate_)) {
-            // Arm the deadline AFTER the drain is enqueued (send order):
-            // the worker answers well before this fires; the deadline
-            // only covers a worker that never answers.
-            dynDelayedSend(self_.address,
-                    Clock.currTime + ReasoningDrainBudget + 10.dur!"seconds", "drainTimeout");
-        } else {
-            drainGate_.close();
-            drainDone_ = true;
-            finishExit();
-        }
-    }
-
-    // Phase-2 trigger: the worker's drain reply, delivered to self_
-    // (the replyTo passed to beginDispose).
-    void diDrained(DiDrained d) {
-        if (!exiting_ || drainDone_)
-            return;
-        drainDone_ = true;
-        if (drainGate_ !is null)
-            drainGate_.close();
-        finishExit();
-    }
-
-    void drainTimeout() {
-        diDrained(DiDrained());
-    }
-
-    private void finishExit() {
-        try {
-            app.finishDispose();
-        } catch (Throwable t) {
-            logger.errorf("finishDispose during exit failed: %s", t.msg);
-        }
-        agentDone(exitCode_);
-        sendExit(self_.address, exitReason_);
-    }
-
-    private void agentDone(int code) {
-        dynSend(supervisor, "agentDone", AgentDone(code));
+        // The supervisor always exists; with no composed root it records the
+        // unconfirmed owner closure and still drives the typed shutdown.
+        prepareShutdownSupervisor();
+        const shutdownId = shutdownSupervisor_.begin(reason.to!string, code);
+        if (mainAgentUnavailableError_.length)
+            shutdownSupervisor_.agentUnavailable(mainAgentUnavailableError_);
+        shutdownSupervisor_.hostDone(HostDone(shutdownId, CommandResult("host",
+                CommandResultKind.succeeded)));
     }
 }
 
 int appMain(UserConfig uconf, UserConfig.AgentChatConfig conf) {
-    import llm.subsystem : initLlmfunLocalModel, deinitLlmfunLocalModel;
-    import my.actor;
-    import std.parallelism : TaskPool;
+    import llm.app_agent.actor_entry : AgentInvocationShape, agentInvocationShape, appMainActor;
+    import llm.app_agent.actor_one_shot : appMainOneShot;
 
-    initLlmfunLocalModel();
-    scope (exit)
-        deinitLlmfunLocalModel();
-
-    // The supervisor is a scoped actor pumped by this main thread (not a
-    // pool worker). Declared before the scope guards so LIFO teardown
-    // destroys it LAST - after sys.shutdown + pool.finish - which keeps
-    // its mailbox alive for the agent's final AgentDone.
-    auto sup = scopedActor;
-
-    // Explicit 3-worker pool - the sys actors (AppAgentActor,
-    // TextUserInterfaceActor, and the dialogue worker spawned by the
-    // DialogueIndex actor ctor) each occupy one pool worker for their
-    // full duration; the agents and workers ARE actors, the pool serves
-    // those workloads. Never default pool.
-    // Pool-size policy (a convention - the library does not check it -
-    // documented in the mylib actor README, "Bounded mailbox"):
-    // pool >= actor count + 1 - the three actors take the three pool
-    // workers and this main thread (the supervisor wait below) is the
-    // +1: it holds no worker, so it is the only thread allowed to block
-    // on a bounded mailbox; pool workers never block (they drop instead).
-    // makeSystem(pool) does not own the pool, so sys.shutdown() never
-    // finishes it. Daemon the pool so its idle worker threads do not block
-    // the runtime's exit join by themselves, and finish it explicitly in
-    // the shutdown scope below -- the daemon flag only exempts the threads
-    // from that join, it does not terminate them.
-    auto pool = new TaskPool(3);
-    pool.isDaemon = true;
-    auto sys = makeSystem(pool);
-    scope (exit) {
-        // Two-phase exit + join-all: the agent actor drains the dialogue
-        // worker (bounded deadline) and finishes its cleanup before its
-        // sendExit, so by the time the wait below returns no actor owns
-        // state a later phase needs. Stop the scheduler, then stop and
-        // join the external pool: without finish(true) the pool worker
-        // threads outlive shutdown and process exit hangs in the
-        // runtime's thread_joinAll (the daemon flag only exempts them
-        // from that join, it does not terminate them). finish(true)
-        // makes the worker threads exit.
-        sys.shutdown();
-        pool.finish(true);
-    }
-    try {
-        auto agent = sys.spawn!AppAgentActor(uconf, conf, &sys, sup.address());
-        dynSend(agent, "start");
-        int code = 0;
-        bool done_ = false;
-        while (!done_) {
-            // The 30s re-wait only handles spurious wakeups; the agent's
-            // AgentDone (delivered to sup by the agent itself) ends the
-            // loop.
-            sup.receiveTimeout(30.dur!"seconds", (AgentDone ad) {
-                code = ad.code;
-                done_ = true;
-            });
-        }
-        return code;
-    } catch (Exception e) {
-        logger.warning(e.msg);
-    }
-    return 1;
+    // One runtime, two invocation shapes: a prompt runs the synchronous
+    // one-shot, otherwise the interactive shell host starts. This selection is
+    // the contract that keeps a prompt out of the shell: the shell has no
+    // prompt path of its own.
+    return agentInvocationShape(conf) == AgentInvocationShape.oneShot
+        ? appMainOneShot(uconf, conf) : appMainActor(uconf, conf);
 }

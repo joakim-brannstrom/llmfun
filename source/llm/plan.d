@@ -12,7 +12,7 @@ import llm.config : LlmConfig;
 import llm.metric.monitor : MetricMonitor;
 import llm.pipeline : Pipeline, PipelineResult, pipelineBuilder, NodeConfig,
     pipelineOutputAlwaysOnHook;
-import llm.rag.rag : RAG;
+import llm.rag.access : RagAccess;
 import llm.skill : makeSkillManager;
 import llm.types : IStreamCallback;
 
@@ -27,8 +27,9 @@ import llm.types : IStreamCallback;
 ///     individual tasks, and saves it to plan/implementation_plan.md via writeFile.
 ///
 /// Both agents are transient and only exist for the duration of the pipeline.
-PipelineResult runPlanPipeline(string query, LlmConfig llmConf, RAG rag, MetricMonitor monitor,
-        bool delegate() interrupt, ReFilter toolFilter, IStreamCallback callback) {
+PipelineResult runPlanPipeline(string query, LlmConfig llmConf, RagAccess rag,
+        MetricMonitor monitor, bool delegate() interrupt, ReFilter toolFilter,
+        IStreamCallback callback) {
 
     // dfmt off
     // Agent 1: System Designer
@@ -73,7 +74,8 @@ PipelineResult runPlanPipeline(string query, LlmConfig llmConf, RAG rag, MetricM
 
     auto tmpManager = makeSkillManager(llmConf);
 
-    auto designer = new Agent("system_designer", llmConf, monitor, rag, toolFilter);
+    auto designer = new Agent("system_designer", llmConf,
+            makeSkillManager(llmConf), monitor, rag, toolFilter);
     // Keep pipelineOutput visible under an enabled broker (design section
     // 4.7); resetModel fires the hook for the construction-time model
     // (design section 4.6).
@@ -85,7 +87,8 @@ PipelineResult runPlanPipeline(string query, LlmConfig llmConf, RAG rag, MetricM
     designer.addUserQuery(systemDesignerPrompt);
     designer.addUserQuery(query);
 
-    auto designReview = new Agent("system_design_review", llmConf, monitor, rag, toolFilter);
+    auto designReview = new Agent("system_design_review", llmConf,
+            makeSkillManager(llmConf), monitor, rag, toolFilter);
     designReview.setBrokerAdjustHook(pipelineOutputAlwaysOnHook());
     designReview.resetModel(llmConf.activeCodeModel);
     designReview.setSystemPrompt(llmConf.getPrompt(tmpManager));
@@ -93,7 +96,8 @@ PipelineResult runPlanPipeline(string query, LlmConfig llmConf, RAG rag, MetricM
     designReview.addUserQuery(i"The users task for the system_designer agent was the following:\n\n---\n\n$(
             query)\n\n---\n".text);
 
-    auto planner = new Agent("implementation_planner", llmConf, monitor, rag, toolFilter);
+    auto planner = new Agent("implementation_planner", llmConf,
+            makeSkillManager(llmConf), monitor, rag, toolFilter);
     planner.setBrokerAdjustHook(pipelineOutputAlwaysOnHook());
     planner.resetModel(llmConf.activeCodeModel);
     planner.setSystemPrompt(llmConf.getPrompt(tmpManager));

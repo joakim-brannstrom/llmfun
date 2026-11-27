@@ -1,20 +1,17 @@
 module llm.tui;
 
-import core.time : Duration;
 import logger = std.logger;
-import std.algorithm : filter, among, min, max;
-import std.array : appender, Appender, empty, array;
-import std.conv : text;
+import std.algorithm : among;
+import std.array : appender, Appender, empty;
 import std.logger;
-import std.sumtype : match;
 
 import my.path : AbsolutePath, Path;
 import my.actor;
-import my.time : prettyDuration;
 
 import llm.session : SessionId;
-import llm.chat : MessageTime, NoProcessingTime;
 import llm.dragdrop : DropChipSnapshot, DropWorker, composeQueryWithMarkers;
+import llm.agent.protocol;
+import llm.tui.view_receiver;
 import llmfun_tui;
 
 // Convert a D string to an inbound API `String` (no allocation)
@@ -41,11 +38,6 @@ string toString(String s) {
 // to the wire structs with short-lived `String`s at C-call time (the C side
 // copies inbound strings).
 
-// Wire turn -> D-owned turn payload.
-UiTurnData toTurnData(TuiTurn t) {
-    return UiTurnData(t.id, t.state, t.messageCount);
-}
-
 // D-owned turn payload -> wire turn (no strings in the struct).
 TuiTurn toTuiTurn(UiTurnData t) {
     TuiTurn r;
@@ -53,20 +45,6 @@ TuiTurn toTuiTurn(UiTurnData t) {
     r.state = t.state;
     r.messageCount = t.messageCount;
     return r;
-}
-
-UiBlockData toBlockData(TuiBlock b) {
-    string[] resultKeys, resultValues;
-    if (b.resultCount > 0 && b.resultKeys !is null && b.resultValues !is null) {
-        foreach (i; 0 .. b.resultCount) {
-            resultKeys ~= toString(cast(String) b.resultKeys[i]);
-            resultValues ~= toString(cast(String) b.resultValues[i]);
-        }
-    }
-    return UiBlockData(b.turnId, toString(b.id), toString(b.batchId),
-            toString(b.title), toString(b.meta), toString(b.body),
-            b.durationMs, b.tokensIn, b.tokensOut, b.kind, b.status, b.flags,
-            resultKeys, resultValues, toString(b.resultRaw), b.resultCount, b.resultMore);
 }
 
 TuiBlock toTuiBlock(UiBlockData b) {
@@ -111,64 +89,6 @@ TuiBlock[] toTuiBlocks(UiBlockData[] blocks) {
     foreach (i, ref b; blocks)
         wire[i] = toTuiBlock(b);
     return wire;
-}
-
-// Snapshot conversions the other way, for sinks that hand the payloads to the
-// channel/recording paths.
-UiTurnData[] toTurnDataAll(TuiTurn[] turns) {
-    auto out_ = new UiTurnData[turns.length];
-    foreach (i, ref const t; turns)
-        out_[i] = toTurnData(t);
-    return out_;
-}
-
-UiBlockData[] toBlockDataAll(TuiBlock[] blocks) {
-    auto out_ = new UiBlockData[blocks.length];
-    foreach (i, ref b; blocks)
-        out_[i] = toBlockData(b);
-    return out_;
-}
-
-// Extracts a short summary from a message (strips `#` headers, takes first line up to 100 chars).
-string shortSummary(string msg) nothrow {
-    import std.algorithm : until;
-    import std.ascii : isASCII, isAlphaNum, isWhite;
-    import std.exception : collectException;
-    import std.range : take;
-    import std.string : strip;
-    import std.uni : byCodePoint, byGrapheme, Grapheme;
-    import std.utf : toUTF8, UTFException;
-
-    try {
-        immutable hash = Grapheme('#');
-        immutable newline = Grapheme('\n');
-
-        return msg.byGrapheme
-            .filter!(a => a != hash)
-            .until!(a => a == newline)
-            .take(100).byCodePoint.toUTF8.strip;
-    } catch (UTFException e) {
-    } catch (Exception e) {
-        logger.tracef("this should not happen: %s", e.msg).collectException;
-    }
-
-    return cast(string)(cast(const(ubyte[])) msg).filter!(a => a.isASCII)
-        .filter!(a => (a.isAlphaNum || a.isWhite))
-        .until!(a => a == '\n')
-        .take(100).array;
-}
-
-// The single display-policy site for the message time suffix.
-// No suffix when no time was measured or the stored value is negative (corrupt - trace and stop).
-// Otherwise: " [<prettyDuration(d)>]". Tier formatting is my.time.prettyDuration's job.
-package string timeSuffix(MessageTime time) {
-    return time.match!((Duration d) {
-        if (d < Duration.init) {
-            logger.tracef("negative processing time %s: treated as no processing time", d);
-            return "";
-        }
-        return " [" ~ prettyDuration(d) ~ "]";
-    }, (NoProcessingTime nt) => "");
 }
 
 // One captured log entry, field for field (design §6.4). D no longer formats a line: the
@@ -412,11 +332,6 @@ struct RawLogLevelBorrow {
             return;
         globalLogLevel = saved;
         raised = false;
-    }
-
-    /// Is the level currently borrowed? Read by the tests and the actor's log line.
-    bool isRaised() const {
-        return raised;
     }
 }
 
@@ -699,6 +614,7 @@ struct TextUserInterface {
 
 interface TUIListener {
     void userQuery(string s);
+    void drop(long chipId, AbsolutePath path);
     void sessionSelect(SessionId id);
     void sessionNew();
     void sessionRename(SessionId id, string title);
@@ -711,24 +627,25 @@ interface TUIListener {
 
 interface TUICommands {
     void uiMsg(UiRuntimeStatus m);
-    void uiMsg(UiInitHistory m);
     void uiMsg(UiSessionList m);
     void uiMsg(UiLogFile m);
-    void uiMsg(UiPipelineStreamChatMessage m);
-    void uiMsg(UiPipelineStreamDone m);
-    void uiMsg(UiPipelineAgentStart m);
-    void uiMsg(UiPipelineToolCall m);
-    void uiMsg(UiPipelineToolResult m);
     void uiMsg(UiDropReport m);
-    void uiPipelineClear();
+    void uiMsg(UiBlockUpsert m);
     void uiAgentBusy();
     void uiAgentReady();
     void uiTerminate();
-    void uiMsg(UiSetTurns m);
-    void uiMsg(UiTurnUpsert m);
-    void uiMsg(UiBlockUpsert m);
-    void uiMsg(UiTurnRemove m);
-    void uiThreadClear();
+    CommandResult selectView(SelectView m, WeakAddress acknowledgmentDestination);
+    void snapshotOffer(AgentViewSnapshot m);
+    SnapshotAck snapshotOfferRequest(AgentViewSnapshot m);
+    void lifecycleControl(LifecycleControl m);
+    ReadyAck lifecycleControlRequest(LifecycleControl m);
+    void viewDelta(AgentViewDelta m);
+}
+
+interface PipelineLaneCommands {
+    void pipelineLane(PipelineLaneEnvelope m);
+    void pipelineLaneFence(PipelineLaneFence m, WeakAddress acknowledgmentDestination);
+    LaneFenceAck pipelineLaneFenceRequest(PipelineLaneFence m);
 }
 
 // Human-readable TuiBackendKind name for the startup log line.
@@ -771,7 +688,7 @@ void playNotification() {
     }, (None _) {});
 }
 
-class TextUserInterfaceActor : TUICommands {
+class TextUserInterfaceActor : TUICommands, PipelineLaneCommands {
     import std.datetime : dur, Clock, Duration, SysTime;
     import llm.utility : stopAgent;
     import std.conv : to;
@@ -781,6 +698,9 @@ class TextUserInterfaceActor : TUICommands {
 
         TypedAddress!TUIListener listenerAddress;
         Channel!TUIListener listener;
+
+        ViewReceiver viewReceiver;
+        WeakAddress acknowledgmentDestination;
 
         // Guards uiTick(): the chain stopper. An in-flight tick may still be
         // dispatched after uiTerminate - skip the poll/render work rather than
@@ -844,6 +764,7 @@ class TextUserInterfaceActor : TUICommands {
         ui.setIdlePark(cast(int) idleParkMs);
         ui.setFontChain(fonts);
         ui.setIniFile(iniFile);
+        viewReceiver = new ViewReceiver(new TextViewProjectionTarget(this));
     }
 
     // Headless injection seam (tests): raw C state pointer, no init; a
@@ -865,6 +786,17 @@ class TextUserInterfaceActor : TUICommands {
         ui.setFontChain(fonts);
         ui.setUiAsStdLogger;
         ui.setIniFile(iniFile);
+        viewReceiver = new ViewReceiver(new TextViewProjectionTarget(this));
+    }
+
+    version (unittest) {
+        private long injectedDropChipId;
+        private string injectedDropPath;
+
+        void injectDroppedPathForTest(long chipId, string path) {
+            injectedDropChipId = chipId;
+            injectedDropPath = path.idup;
+        }
     }
 
     // with the flag set, open the Raw Log before the first frame and run the logger sync off the
@@ -970,22 +902,13 @@ class TextUserInterfaceActor : TUICommands {
 
         auto query = ui.userQuery();
 
-        // Composer Stop / Esc (task 3): one poll per rendered frame, before the
-        // typed-query dispatch below. Same call the "/stop" intercept makes, so
-        // a UI cancel and a typed stop are indistinguishable to the agent.
-        if (ui.takeCancel()) {
-            stopAgent();
-            ui.setRuntimeStatus(UiRuntimeStatus(TuiPhase.waiting, "Stopping agent"));
-        }
-
-        if (!query.strip.empty) {
-            if (query == "/stop") {
-                stopAgent();
-                ui.setRuntimeStatus(UiRuntimeStatus(TuiPhase.waiting, "Stopping agent"));
-            } else {
-                listener.userQuery(query);
-            }
-        }
+        const cancelled = ui.takeCancel();
+        const stopQuery = query == "/stop";
+        // The composer Stop and the typed /stop ride the same command path.
+        if (cancelled || stopQuery)
+            listener.userQuery("/stop");
+        if (!query.strip.empty && !stopQuery)
+            listener.userQuery(query);
 
         if (pendingAction != TuiSessionAction_None) {
             switch (pendingAction) {
@@ -1027,10 +950,21 @@ class TextUserInterfaceActor : TUICommands {
         if (!dropWorkerAddress.empty) {
             long chipId;
             string dropPath;
-            ui.pollDroppedPath(chipId, dropPath);
+            version (unittest) {
+                if (injectedDropChipId != 0) {
+                    chipId = injectedDropChipId;
+                    dropPath = injectedDropPath;
+                    injectedDropChipId = 0;
+                    injectedDropPath = null;
+                } else {
+                    ui.pollDroppedPath(chipId, dropPath);
+                }
+            } else {
+                ui.pollDroppedPath(chipId, dropPath);
+            }
             if (chipId != 0)
                 try {
-                    Channel!DropWorker(dropWorkerAddress, null).drop(chipId, dropPath.AbsolutePath);
+                    listener.drop(chipId, dropPath.AbsolutePath);
                 } catch (Throwable t) {
                     logger.warningf("dropped file hand-off failed (chip %s): %s",
                             chipId, t.msg).collectException;
@@ -1060,10 +994,6 @@ class TextUserInterfaceActor : TUICommands {
         ui.setRuntimeStatus(a);
     }
 
-    void uiMsg(UiInitHistory m) {
-        ui.setHistory(m.queries);
-    }
-
     void uiMsg(UiSessionList m) {
         ui.setSessionList(m.items);
     }
@@ -1077,48 +1007,62 @@ class TextUserInterfaceActor : TUICommands {
         ui.useUiLogFile(a.useFile);
     }
 
-    void uiMsg(UiPipelineStreamChatMessage m) {
-        ui.pipelineMessage(m);
-    }
-
-    void uiMsg(UiPipelineStreamDone m) {
-        ui.pipelineMessage(m);
-    }
-
-    void uiMsg(UiPipelineAgentStart m) {
-        ui.pipelineMessage(m);
-    }
-
-    void uiMsg(UiPipelineToolCall m) {
-        ui.pipelineToolCall(m);
-    }
-
-    void uiMsg(UiPipelineToolResult m) {
-        ui.pipelineToolResult(m);
-    }
-
-    void uiMsg(UiSetTurns m) {
-        ui.setTurns(toTuiTurns(m.turns), toTuiBlocks(m.blocks));
-    }
-
-    void uiMsg(UiTurnUpsert m) {
-        ui.turnUpsert(toTuiTurn(m.turn));
-    }
-
     void uiMsg(UiBlockUpsert m) {
         ui.blockUpsert(toTuiBlock(m.block));
     }
 
-    void uiMsg(UiTurnRemove m) {
-        ui.turnRemove(m.turnId);
+    CommandResult selectView(SelectView selection, WeakAddress agentAcknowledgments) {
+        auto result = viewReceiver.selectView(selection);
+        if (result.kind == CommandResultKind.succeeded)
+            acknowledgmentDestination = selection.agentId.length == 0
+                ? WeakAddress.init : agentAcknowledgments;
+        return result;
     }
 
-    void uiThreadClear() {
-        ui.threadClear();
+    void snapshotOffer(AgentViewSnapshot snapshot) {
+        auto ack = viewReceiver.applySnapshot(snapshot);
+        if (!acknowledgmentDestination.empty)
+            Channel!ViewAcknowledgments(acknowledgmentDestination, null).snapshotAck(ack);
     }
 
-    void uiPipelineClear() {
-        ui.pipelineClear();
+    SnapshotAck snapshotOfferRequest(AgentViewSnapshot snapshot) {
+        return viewReceiver.applySnapshot(snapshot);
+    }
+
+    void lifecycleControl(LifecycleControl control) {
+        auto ack = viewReceiver.applyLifecycle(control);
+        if (!acknowledgmentDestination.empty)
+            Channel!ViewAcknowledgments(acknowledgmentDestination, null).readyAck(ack);
+    }
+
+    ReadyAck lifecycleControlRequest(LifecycleControl control) {
+        return viewReceiver.applyLifecycle(control);
+    }
+
+    void pipelineLane(PipelineLaneEnvelope envelope) {
+        viewReceiver.applyPipelineLane(envelope);
+    }
+
+    void pipelineLaneFence(PipelineLaneFence fence, WeakAddress replyDestination) {
+        completePipelineLaneFence(fence, replyDestination);
+    }
+
+    LaneFenceAck pipelineLaneFenceRequest(PipelineLaneFence fence) {
+        return completePipelineLaneFence(fence, WeakAddress.init);
+    }
+
+    private LaneFenceAck completePipelineLaneFence(PipelineLaneFence fence,
+            WeakAddress replyDestination) {
+        auto ack = viewReceiver.applyPipelineLaneFence(fence);
+        if (!acknowledgmentDestination.empty)
+            Channel!PipelineLaneAcknowledgments(acknowledgmentDestination, null).laneFenceAck(ack);
+        if (!replyDestination.empty)
+            Channel!PipelineLaneAcknowledgments(replyDestination, null).laneFenceAck(ack);
+        return ack;
+    }
+
+    void viewDelta(AgentViewDelta delta) {
+        viewReceiver.applyDelta(delta);
     }
 
     package bool agentReady_ = true;
@@ -1151,172 +1095,66 @@ class TextUserInterfaceActor : TUICommands {
     }
 }
 
-struct UiInitHistory {
-    string[] queries;
+private final class TextViewProjectionTarget : ViewProjectionTarget, PipelineViewTarget {
+    private TextUserInterfaceActor owner;
+
+    this(TextUserInterfaceActor owner) {
+        this.owner = owner;
+    }
+
+    override void replaceSnapshot(AgentViewSnapshot snapshot) {
+        owner.ui.threadClear();
+        owner.ui.pipelineClear();
+        if (snapshot.inputHistory.length == 0)
+            tuiInitQueryHistory(owner.state, null, 0);
+        else
+            owner.ui.setHistory(snapshot.inputHistory);
+        owner.ui.setTurns(toTuiTurns(snapshot.turns), toTuiBlocks(snapshot.blocks));
+        owner.ui.setRuntimeStatus(snapshot.runtimeStatus);
+        owner.agentReady_ = snapshot.ready;
+        owner.ui.setReadyStatus(owner.agentReady_);
+    }
+
+    override void upsertTurn(UiTurnUpsert update) {
+        owner.ui.turnUpsert(toTuiTurn(update.turn));
+    }
+
+    override void upsertBlock(UiBlockUpsert update) {
+        owner.ui.blockUpsert(toTuiBlock(update.block));
+    }
+
+    override void removeTurn(UiTurnRemove update) {
+        owner.ui.turnRemove(update.turnId);
+    }
+
+    override void updateRuntimeStatus(UiRuntimeStatus status) {
+        owner.ui.setRuntimeStatus(status);
+    }
+
+    override void resetPipeline() {
+        owner.ui.pipelineClear();
+    }
+
+    override void applyPipelineLane(PipelineLanePayload payload) {
+        import std.sumtype : match;
+
+        payload.match!((UiPipelineStreamChatMessage message) {
+            owner.ui.pipelineMessage(message);
+        }, (UiPipelineStreamDone message) { owner.ui.pipelineMessage(message); },
+                (UiPipelineAgentStart message) {
+            owner.ui.pipelineMessage(message);
+        }, (UiPipelineToolCall message) { owner.ui.pipelineToolCall(message); },
+                (UiPipelineToolResult message) {
+            owner.ui.pipelineToolResult(message);
+        }, (UiPipelineClear message) { owner.ui.pipelineClear(); });
+    }
+
+    override void setReady(bool ready) {
+        owner.agentReady_ = ready;
+        owner.ui.setReadyStatus(ready);
+        if (ready)
+            playNotification();
+    }
 }
 
-/// The UI's phase vocabulary, mirrored from the C side's `model::Phase`
-/// (`cpp_tui/model/status_chips.h`)
-enum TuiPhase {
-    idle = 0,
-    thinking = 1,
-    tooling = 2,
-    writing = 3,
-    waiting = 4,
-    error = 5,
-    offline = 6,
-}
-
-/// The run's status as data (D-STATUS v5): the four facts the now bar's chips
-/// show, plus the phase and the current step. The C++ side formats the numbers
-/// into the chips and never parses them back, so the sentence form is gone -
-/// a value here is what the row says, not text for it to split.
-///
-/// Sender contract (the ABI's, `tui_api.h`): send on every render tick at or
-/// below 20 Hz, one update when a turn starts doing work, one flush at a request
-/// boundary when the window swallowed the newest values, and always the final one
-/// when the turn ends. `phase == offline` is the one value with a consequence
-/// beyond the row: it also drives the thread's offline card and the disabled
-/// composer. A capacity or rate of `0` is *absence* - the row draws the missing
-/// value, never `0` - so an unknown context or a stalled rate is sent as zero,
-/// not as a guess.
-struct UiRuntimeStatus {
-    int phase = TuiPhase.idle;
-    /// The current step: a tool name while tooling, one line.
-    string detail;
-    /// The model context's used/total tokens and the threshold the agent's
-    /// `needCompression` compares the used count with.
-    long contextUsed;
-    long contextMax;
-    long compactAt;
-    /// Generated tokens per second; `0` while none is known.
-    double tokensPerSecond;
-    /// The model display name, `"none"` when no model is configured.
-    string model = "none";
-}
-
-struct UiLogFile {
-    bool useFile;
-}
-
-struct UiTerminate {
-}
-
-struct UiAgentBusy {
-}
-
-struct UiAgentReady {
-}
-
-struct UiPipelineStreamChatMessage {
-    string agentId;
-    string content;
-    string thinking;
-    string role;
-    double tokensPerSecond;
-    string currentTool;
-    long contextUsed;
-    long contextMax;
-    long batch;
-}
-
-struct UiPipelineStreamDone {
-    string agentId;
-}
-
-struct UiPipelineAgentStart {
-    string agentId;
-    /// The task the node was invoked with
-    string task;
-}
-
-struct UiPipelineToolCall {
-    string agentId;
-    string name;
-    string arguments;
-    string id;
-    long batch;
-}
-
-struct UiPipelineToolResult {
-    string agentId;
-    string name;
-    int ok;
-    string text;
-    long batch;
-}
-
-struct UiPipelineClear {
-}
-
-// Session sidebar snapshot (D -> UI): full ordered list of sessions.
-//
-// `flags` bit 0 = a run is in flight, bit 1 = the user
-// pinned the session.
-struct UiSessionItem {
-    SessionId id;
-    string title;
-    string preview;
-    size_t messageCount;
-    bool isActive;
-    long updatedAtMs; // SessionMeta.updatedAt (unix seconds) * 1000; 0 = unknown
-    int flags;
-}
-
-struct UiSessionList {
-    UiSessionItem[] items;
-}
-
-// One dropped-attachment chip outcome (agent -> UI)
-struct UiDropReport {
-    long chipId;
-    int state; // TuiChipStatus_*
-    Path finalPath;
-    string display;
-}
-
-// One turn of the typed thread store.
-struct UiTurnData {
-    long id; // persisted turnId (0 = unstamped)
-    int state; // TuiTurnState_*
-    int messageCount; // informational: LLM messages the turn covers
-}
-
-// One block of the typed thread store.
-struct UiBlockData {
-    long turnId;
-    string id; // tool callId | "answer" | "query" | "content#<n>" | ...
-    string batchId; // "<turnId>#<batchIndex>" (per-response groups); "<turnId>#q" for query/vision/notice
-    string title; // tool block: tool name
-    string meta; // tool block: result summary
-    string body; // display body
-    long durationMs;
-    long tokensIn;
-    long tokensOut;
-    int kind; // TuiBlockKind_*
-    int status; // TuiBlockStatus_*
-    int flags; // TuiBlockFlags bits
-    string[] resultKeys;
-    string[] resultValues;
-    string resultRaw;
-    uint resultCount; // informational: the sender's pair count (== resultKeys.length when set)
-    uint resultMore; // pairs past the sender's cap, 0 when under
-}
-
-// One snapshot of the whole thread: turns + their blocks.
-struct UiSetTurns {
-    UiTurnData[] turns;
-    UiBlockData[] blocks;
-}
-
-struct UiTurnUpsert {
-    UiTurnData turn;
-}
-
-struct UiBlockUpsert {
-    UiBlockData block;
-}
-
-struct UiTurnRemove {
-    long turnId;
-}
+public import llm.ui.types;

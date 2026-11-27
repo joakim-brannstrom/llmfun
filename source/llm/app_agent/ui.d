@@ -1,6 +1,7 @@
-/// UI plumbing for the agent subcommand: UiMessenger (TUI message bridge),
-/// status-text formatting, and the stream updaters that forward streaming
-/// model output to the TUI.
+/// UI plumbing for the shell: the UiMessenger sink bridge (notices, status,
+/// session list, drop chips), the bounded TUI channel sink and the pipeline
+/// lane/console renderers. The main view is the agent view receiver's; this
+/// module never mirrors agent state.
 module llm.app_agent.ui;
 
 import std.algorithm : filter;
@@ -13,6 +14,8 @@ import std.sumtype : match;
 import llm.types : ServerStat, StreamMessage, StreamToolCall, IStreamCallback,
     IStepEventEmitter, IRunDoneEmitter, IRunStartEmitter, ProcessResult;
 import llm.tui;
+public import llm.ui.typed : ToolFlags, TypedEmitContext, contentBlockId,
+    kToolBlockFlags, makeBlockData, queryBatchId, reasoningBlockId, responseBatchId;
 import llmfun_tui;
 import my.path : Path;
 import my.actor.channel : Channel;
@@ -31,22 +34,8 @@ interface TuiSink {
     void terminate();
     void runtimeStatus(UiRuntimeStatus status);
     void logFile(bool useFile);
-    void streamRuntimeStatus(UiRuntimeStatus status);
-    void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
-            double tokensPerSecond, string currentTool, long contextUsed,
-            long contextMax, long batch);
-    void pipelineStreamDone(string agentId);
-    void pipelineAgentStart(string agentId, string task);
-    void pipelineClear();
-    void pipelineToolCall(string agentId, string name, string arguments, string id, long batch);
-    void pipelineToolResult(string agentId, string name, int ok, string text, long batch);
     void sessionList(UiSessionItem[] items);
-    void initHistory(string[] history);
-    void setTurns(UiTurnData[] turns, UiBlockData[] blocks);
-    void turnUpsert(UiTurnData turn);
     void blockUpsert(UiBlockData block);
-    void turnRemove(long turnId);
-    void threadClear();
     void dropChipReport(UiDropReport report);
 }
 
@@ -84,72 +73,21 @@ class TuiChannelSink : TuiSink {
         ch.uiMsg(UiLogFile(useFile));
     }
 
-    override void streamRuntimeStatus(UiRuntimeStatus status) {
-        ch.uiMsg(status);
-    }
-
-    override void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
-            double tokensPerSecond, string currentTool, long contextUsed,
-            long contextMax, long batch) {
-        ch.uiMsg(UiPipelineStreamChatMessage(agentId, content, thinking, role,
-                tokensPerSecond, currentTool, contextUsed, contextMax, batch));
-    }
-
-    override void pipelineStreamDone(string agentId) {
-        ch.uiMsg(UiPipelineStreamDone(agentId));
-    }
-
-    override void pipelineAgentStart(string agentId, string task) {
-        ch.uiMsg(UiPipelineAgentStart(agentId, task));
-    }
-
-    override void pipelineToolCall(string agentId, string name,
-            string arguments, string id, long batch) {
-        ch.uiMsg(UiPipelineToolCall(agentId, name, arguments, id, batch));
-    }
-
-    override void pipelineToolResult(string agentId, string name, int ok, string text, long batch) {
-        ch.uiMsg(UiPipelineToolResult(agentId, name, ok, text, batch));
-    }
-
-    override void pipelineClear() {
-        ch.uiPipelineClear();
+    override void blockUpsert(UiBlockData block) {
+        ch.uiMsg(UiBlockUpsert(block));
     }
 
     override void sessionList(UiSessionItem[] items) {
         ch.uiMsg(UiSessionList(items));
     }
 
-    override void initHistory(string[] history) {
-        ch.uiMsg(UiInitHistory(history));
-    }
-
     override void dropChipReport(UiDropReport report) {
         ch.uiMsg(report);
     }
-
-    override void setTurns(UiTurnData[] turns, UiBlockData[] blocks) {
-        ch.uiMsg(UiSetTurns(turns, blocks));
-    }
-
-    override void turnUpsert(UiTurnData turn) {
-        ch.uiMsg(UiTurnUpsert(turn));
-    }
-
-    override void blockUpsert(UiBlockData block) {
-        ch.uiMsg(UiBlockUpsert(block));
-    }
-
-    override void turnRemove(long turnId) {
-        ch.uiMsg(UiTurnRemove(turnId));
-    }
-
-    override void threadClear() {
-        ch.uiThreadClear();
-    }
 }
 
-/// Blocked (one-shot) sink. Streaming and status messages are dropped (one-shot mode only emits final output).
+/// Blocked sink: no UI is attached, so every ordinary message is dropped.
+/// One-shot output is rendered from its own closed run, never from here.
 class TuiBlockedSink : TuiSink {
     override bool isActive() {
         return false;
@@ -170,62 +108,13 @@ class TuiBlockedSink : TuiSink {
     override void logFile(bool useFile) {
     }
 
-    override void streamRuntimeStatus(UiRuntimeStatus status) {
-    }
-
-    override void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
-            double tokensPerSecond, string currentTool, long contextUsed,
-            long contextMax, long batch) {
-    }
-
-    override void pipelineStreamDone(string agentId) {
-    }
-
-    override void pipelineAgentStart(string agentId, string task) {
-    }
-
-    override void pipelineToolCall(string agentId, string name,
-            string arguments, string id, long batch) {
-    }
-
-    override void pipelineToolResult(string agentId, string name, int ok, string text, long batch) {
-    }
-
-    override void pipelineClear() {
-    }
-
     override void sessionList(UiSessionItem[] items) {
     }
 
-    override void initHistory(string[] history) {
+    override void blockUpsert(UiBlockData block) {
     }
 
     override void dropChipReport(UiDropReport report) {
-    }
-
-    private ConsoleFormatter formatter = new ConsoleFormatter;
-
-    override void setTurns(UiTurnData[] turns, UiBlockData[] blocks) {
-        foreach (line; formatter.onSetTurns(turns, blocks))
-            writeln(line);
-    }
-
-    override void turnUpsert(UiTurnData turn) {
-        foreach (line; formatter.onTurnUpsert(turn))
-            writeln(line);
-    }
-
-    override void blockUpsert(UiBlockData block) {
-        foreach (line; formatter.onBlockUpsert(block))
-            writeln(line);
-    }
-
-    override void turnRemove(long turnId) {
-        formatter.onTurnRemove(turnId);
-    }
-
-    override void threadClear() {
-        formatter.onThreadClear();
     }
 }
 
@@ -241,53 +130,6 @@ class TuiRecordingSink : TuiSink {
 
     /// sessionList snapshots in call order; items are copied at record time so later store mutations cannot leak into the recording.
     UiSessionItem[][] sessionLists;
-
-    /// pipelineStreamChatMessage calls in call order. The arguments are copied field by field
-    /// rather than summarised into `Call.payload`: a test asserts the numbers and the tool name
-    /// the lane row shows, so it must not depend on a formatted string.
-    struct LaneUpdate {
-        string agentId;
-        string content;
-        string role;
-        double tokensPerSecond;
-        string currentTool;
-        long contextUsed;
-        long contextMax;
-        long batch;
-    }
-
-    LaneUpdate[] laneUpdates;
-
-    /// pipelineToolCall calls in call order: field-by-field copies, same
-    /// rationale as LaneUpdate.
-    struct ToolCallEvent {
-        string agentId;
-        string name;
-        string arguments;
-        string id;
-        long batch;
-    }
-
-    ToolCallEvent[] toolCalls;
-
-    /// pipelineToolResult calls in call order.
-    struct ToolResultEvent {
-        string agentId;
-        string name;
-        int ok;
-        string text;
-        long batch;
-    }
-
-    ToolResultEvent[] toolResults;
-
-    /// pipelineAgentStart calls in call order
-    struct AgentStartEvent {
-        string agentId;
-        string task;
-    }
-
-    AgentStartEvent[] agentStarts;
 
     int countOf(string kind) const {
         int n;
@@ -337,42 +179,6 @@ class TuiRecordingSink : TuiSink {
         record("logFile", useFile ? "on" : "off");
     }
 
-    override void streamRuntimeStatus(UiRuntimeStatus status) {
-        record("streamRuntimeStatus", status.detail);
-    }
-
-    override void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
-            double tokensPerSecond, string currentTool, long contextUsed,
-            long contextMax, long batch) {
-        laneUpdates ~= LaneUpdate(agentId, content, role, tokensPerSecond,
-                currentTool, contextUsed, contextMax, batch);
-        record("pipelineStreamChatMessage", agentId ~ ": " ~ content);
-    }
-
-    override void pipelineStreamDone(string agentId) {
-        record("pipelineStreamDone", agentId);
-    }
-
-    override void pipelineAgentStart(string agentId, string task) {
-        agentStarts ~= AgentStartEvent(agentId, task);
-        record("pipelineAgentStart", agentId ~ ": " ~ task);
-    }
-
-    override void pipelineToolCall(string agentId, string name,
-            string arguments, string id, long batch) {
-        toolCalls ~= ToolCallEvent(agentId, name, arguments, id, batch);
-        record("pipelineToolCall", agentId ~ ": " ~ name);
-    }
-
-    override void pipelineToolResult(string agentId, string name, int ok, string text, long batch) {
-        toolResults ~= ToolResultEvent(agentId, name, ok, text, batch);
-        record("pipelineToolResult", agentId ~ ": " ~ name);
-    }
-
-    override void pipelineClear() {
-        record("pipelineClear");
-    }
-
     override void sessionList(UiSessionItem[] items) {
         auto copy = new UiSessionItem[items.length];
         foreach (i, ref const it; items)
@@ -381,51 +187,29 @@ class TuiRecordingSink : TuiSink {
         record("sessionList", "n=" ~ items.length.text);
     }
 
-    override void initHistory(string[] history) {
-        record("initHistory", "n=" ~ history.length.text);
-    }
-
     override void dropChipReport(UiDropReport report) {
         record("dropChipReport",
                 report.chipId.text ~ " state " ~ report.state.text ~ " " ~ report.display);
     }
 
-    struct TurnSnapshot {
-        UiTurnData[] turns;
-        UiBlockData[] blocks;
-    }
-
-    TurnSnapshot[] setTurnsSnapshots;
-    /// turnUpsert payloads in call order (copied at record time).
-    UiTurnData[] turnUpserts;
     /// blockUpsert payloads in call order (copied at record time).
     UiBlockData[] blockUpserts;
-    /// turnRemove ids in call order.
-    long[] turnRemovals;
-
-    override void setTurns(UiTurnData[] turns, UiBlockData[] blocks) {
-        setTurnsSnapshots ~= TurnSnapshot(turns.dup, blocks.dup);
-        record("setTurns", "turns=" ~ turns.length.text ~ " blocks=" ~ blocks.length.text);
-    }
-
-    override void turnUpsert(UiTurnData turn) {
-        turnUpserts ~= turn;
-        record("turnUpsert", turn.id.text);
-    }
 
     override void blockUpsert(UiBlockData block) {
         blockUpserts ~= block;
         record("blockUpsert", block.id);
     }
+}
 
-    override void turnRemove(long turnId) {
-        turnRemovals ~= turnId;
-        record("turnRemove", turnId.text);
-    }
-
-    override void threadClear() {
-        record("threadClear");
-    }
+interface PipelineMessageSink {
+    void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
+            double tokensPerSecond, string currentTool, long contextUsed,
+            long contextMax, long batch);
+    void pipelineStreamDone(string agentId);
+    void pipelineAgentStart(string agentId, string task);
+    void pipelineClear();
+    void pipelineToolCall(string agentId, string name, string arguments, string id, long batch);
+    void pipelineToolResult(string agentId, string name, int ok, string text, long batch);
 }
 
 /// Message bridge between the agent and the TUI: a thin wrapper over a
@@ -440,10 +224,6 @@ class UiMessenger {
 
     bool isActive() {
         return sink.isActive();
-    }
-
-    // No-op: a sink's mode is fixed at construction; kept for call-site compatibility.
-    void setActive(bool onOff) {
     }
 
     void ready() {
@@ -466,67 +246,16 @@ class UiMessenger {
         sink.logFile(useFile);
     }
 
-    void streamRuntimeStatus(UiRuntimeStatus status) {
-        sink.streamRuntimeStatus(status);
-    }
-
-    void pipelineStreamChatMessage(string agentId, string content, string thinking, string role,
-            double tokensPerSecond, string currentTool, long contextUsed,
-            long contextMax, long batch) {
-        sink.pipelineStreamChatMessage(agentId, content, thinking, role,
-                tokensPerSecond, currentTool, contextUsed, contextMax, batch);
-    }
-
-    void pipelineStreamDone(string agentId) {
-        sink.pipelineStreamDone(agentId);
-    }
-
-    void pipelineAgentStart(string agentId, string task) {
-        sink.pipelineAgentStart(agentId, task);
-    }
-
-    void pipelineToolCall(string agentId, string name, string arguments, string id, long batch) {
-        sink.pipelineToolCall(agentId, name, arguments, id, batch);
-    }
-
-    void pipelineToolResult(string agentId, string name, int ok, string text, long batch) {
-        sink.pipelineToolResult(agentId, name, ok, text, batch);
-    }
-
-    void pipelineClear() {
-        sink.pipelineClear();
-    }
-
     void sessionList(UiSessionItem[] items) {
         sink.sessionList(items);
-    }
-
-    void initHistory(string[] history) {
-        sink.initHistory(history);
-    }
-
-    void dropChipReport(UiDropReport report) {
-        sink.dropChipReport(report);
-    }
-
-    void setTurns(UiTurnData[] turns, UiBlockData[] blocks) {
-        sink.setTurns(turns, blocks);
-    }
-
-    void turnUpsert(UiTurnData turn) {
-        sink.turnUpsert(turn);
     }
 
     void blockUpsert(UiBlockData block) {
         sink.blockUpsert(block);
     }
 
-    void turnRemove(long turnId) {
-        sink.turnRemove(turnId);
-    }
-
-    void threadClear() {
-        sink.threadClear();
+    void dropChipReport(UiDropReport report) {
+        sink.dropChipReport(report);
     }
 }
 
@@ -557,7 +286,7 @@ package string jsonStringAt(const JSONValue obj, string key) {
 
 /// Send every tool call in a ToolMessage's `toolCalls` JSON as its own structured
 /// message. Entries without a usable `function.name` are skipped.
-private void emitToolCallsFromJson(UiMessenger uiMsg, string agentId,
+private void emitToolCallsFromJson(PipelineMessageSink uiMsg, string agentId,
         const JSONValue toolCalls, long batch) {
     if (toolCalls.type != JSONType.array)
         return;
@@ -583,7 +312,7 @@ private void emitToolCallsFromJson(UiMessenger uiMsg, string agentId,
 /// stream-done, so the emitter's traffic groups under the batch whose stream
 /// the drill-down just saw. This is the pipeline's UI seam: the pipeline knows
 /// only IStepEventEmitter, and this function supplies the UI knowledge.
-void emitStepToolEvents(UiMessenger uiMsg, string agentId, ProcessResult result, long batch) {
+void emitStepToolEvents(PipelineMessageSink uiMsg, string agentId, ProcessResult result, long batch) {
     foreach (ref msg; result.chat) {
         msg.match!((ToolMessage tool) {
             emitToolCallsFromJson(uiMsg, agentId, tool.toolCalls, batch);
@@ -597,7 +326,7 @@ void emitStepToolEvents(UiMessenger uiMsg, string agentId, ProcessResult result,
 /// Forwards streaming pipeline output to the TUI (per-agent messages).
 class PipelineStreamMessageUpdater : IStreamCallback, IStepEventEmitter,
     IRunStartEmitter, IRunDoneEmitter {
-        UiMessenger uiMsg;
+        PipelineMessageSink uiMsg;
         long contextSize;
         string modelName;
         string agentId;
@@ -608,8 +337,8 @@ class PipelineStreamMessageUpdater : IStreamCallback, IStepEventEmitter,
         /// . The payloads carry it so the C++ derives no step numbering of its own.
         long batchIndex;
 
-        this(UiMessenger messenger, long contextSize, string modelName)
-        in (messenger !is null, "UiMessenger must not be null") {
+        this(PipelineMessageSink messenger, long contextSize, string modelName)
+        in (messenger !is null, "PipelineMessageSink must not be null") {
             this.uiMsg = messenger;
             this.contextSize = contextSize;
             this.modelName = modelName;
@@ -664,227 +393,6 @@ package bool blockDisplayable(UiBlockData b) {
     return (b.flags & TuiBlockFlag_Hidden) == 0;
 }
 
-// Tool blocks are collapsible, open by default, selectable.
-enum int kToolBlockFlags = TuiBlockFlag_Collapsible | TuiBlockFlag_DefaultOpen
-    | TuiBlockFlag_Selectable;
-
-/// The config's displayability, resolved once per turn: `isHidden` is the
-/// config's dual-axis predicate (`LlmConfig.isHiddenTool`), null when the
-/// config hides nothing. `of` folds it into the block's wire flags - a hidden
-/// tool's block carries TuiBlockFlag_Hidden, and the receiver (C++ store,
-/// console) decides displayability from the flag alone, never the name.
-struct ToolFlags {
-    bool delegate(in string) isHidden;
-
-    int of(string name) const {
-        return kToolBlockFlags | (isHidden !is null && isHidden(name) ? TuiBlockFlag_Hidden : 0);
-    }
-}
-
-// Stable block ids / batch ids. Batch ids are "<turnId>#<batchIndex>" (0-based
-// per-response index within the turn, recomputed deterministically on replay);
-// query/vision/notice blocks are not response batches and use "<turnId>#q".
-package string responseBatchId(long turnId, int batchIndex) {
-    return text(turnId) ~ "#" ~ text(batchIndex);
-}
-
-package string queryBatchId(long turnId) {
-    return text(turnId) ~ "#q";
-}
-
-package string contentBlockId(int batchIndex) {
-    return "content#" ~ text(batchIndex);
-}
-
-package string reasoningBlockId(int batchIndex) {
-    return "reasoning#" ~ text(batchIndex);
-}
-
-// Build a wire-shaped block from D values. The body crosses uncut: folding
-// bounds what renders, so an unbounded body costs copies, not display. The
-// id/batchId/title are exact - truncating the id would break the store's
-// upsert-merge; meta arrives pre-summarized, tool bodies pre-capped.
-package UiBlockData makeBlockData(long turnId, string id, string batchId, int kind,
-        int status, int flags, string title, string meta, string body, long durationMs) {
-    return UiBlockData(turnId, id, batchId, title, meta, body, durationMs, 0,
-            0, kind, status, flags);
-}
-
-@("makeBlockData crosses an oversized body verbatim, uncut")
-unittest {
-    // The reported bug: a long answer ended in "..." at the wire. Folding
-    // bounds the render, so the body must arrive whole - 1000 was the cap.
-    string long_body;
-    foreach (_; 0 .. 1500)
-        long_body ~= "x";
-    long_body ~= "\nfinal line";
-    const r = makeBlockData(7, "answer", "7#0", TuiBlockKind_Answer,
-            TuiBlockStatus_None, 0, null, null, long_body, 0);
-    assert(r.body == long_body, "body must cross uncut");
-    assert(r.body[$ - "final line".length .. $] == "final line", "a byte cut would mangle the tail");
-}
-
-// The call's arguments summary for a streaming call whose arguments may still
-// be partial JSON.
-package string summarizedCallBody(string arguments) {
-    string argsSummary;
-    try {
-        argsSummary = summarizeToolCallArguments(parseJSON(arguments), 1000);
-    } catch (Exception e) {
-        // Partial/streaming arguments: summarize the raw text instead.
-        argsSummary = truncatedForWire(arguments);
-    }
-    return argsSummary;
-}
-
-@("summarizedCallBody carries the arguments only, one pair per line")
-unittest {
-    // Complete JSON arguments: the summarizer's pairs verbatim (sorted by
-    // length, the ",\n" joiner stays) - no name, no parentheses.
-    assert(summarizedCallBody(`{"limit":5,"query":"d lang"}`) == "limit=5,\nquery=\"d lang\"");
-
-    // Still-partial streaming arguments: the raw text summarized, never a throw.
-    assert(!summarizedCallBody(`{"query":"d`).empty);
-
-    // Empty arguments: an empty body (the header is the whole card then).
-    assert(summarizedCallBody(`{}`).empty);
-}
-
-/// Shared per-turn state for the typed live emissions: the agent's
-/// emitters (llm.app_agent) create one per live turn and hand it to the typed
-/// stream updater, which mutates it per tick. One instance per live turn.
-package final class TypedEmitContext {
-    /// The turn the emissions attach to (chat's currentTurnId at turn start).
-    long turnId;
-    /// 0-based per-response index within the turn (the batch counter).
-    int batchIndex;
-    /// Vision block ids: unique across the live turn (two vision entries in
-    /// one turn must not upsert-merge into one block).
-    int visionSeq;
-    /// Informational count of the LLM messages the turn covers so far (the
-    /// C-side stepCount over the blocks is the rendered number).
-    int messageCount;
-    /// The step walk already upserted `Done` with the Answer: runAgent's
-    /// exit path must not close the turn a second time.
-    bool closedByAnswer;
-    /// The role the streamed content blocks carry.
-    string role = "assistant";
-    /// The config's displayability for this turn's tool blocks (see ToolFlags).
-    ToolFlags toolFlags;
-
-    /// One in-flight tool call of the live batch: what the Pending upsert
-    /// carried, kept so stream-done can flip the whole batch to Running and a
-    /// stop can flip it to Cancelled without rebuilding the blocks.
-    struct LiveCall {
-        long turnId;
-        string id;
-        string batchId;
-        string title;
-        string body;
-    }
-
-    LiveCall[] liveCalls;
-
-    string batchId() const {
-        return text(turnId) ~ "#" ~ text(batchIndex);
-    }
-
-    void recordLiveCall(string callId, string title, string body) {
-        foreach (ref c; liveCalls)
-            if (c.id == callId)
-                return; // re-upsert of a known call: the record stays as-is
-        liveCalls ~= LiveCall(turnId, callId, batchId, title, body);
-    }
-
-    void clearLiveCall(string callId) {
-        foreach (i, ref c; liveCalls)
-            if (c.id == callId) {
-                liveCalls = liveCalls[0 .. i] ~ liveCalls[i + 1 .. $];
-                return;
-            }
-    }
-}
-
-/// Typed sibling of StreamMessageUpdater: upserts the current batch's
-/// content/reasoning blocks and the known tool calls as Pending per tick and flips the batch's Pending
-/// calls to Running on stream-done (the statuses ride existing events; design
-/// appendix "States"). The recording-sink tests exercise it too.
-///
-/// The context is resolved per event, never captured: every turn start (and a
-/// compression or session switch) installs a new TypedEmitContext, and the
-/// agent keeps ONE callback for the whole process, so a captured context would
-/// take every later turn's stream traffic into the turn and batch it was born
-/// in.
-package final class TypedStreamMessageUpdater : IStreamCallback {
-    UiMessenger uiMsg;
-    long contextSize;
-    string modelName;
-    private TypedEmitContext delegate() ctxProvider;
-
-    this(UiMessenger messenger, long contextSize, string modelName,
-            TypedEmitContext delegate() ctxProvider)
-    in (messenger !is null, "UiMessenger must not be null")
-    in (ctxProvider !is null, "the context provider must not be null") {
-        this.uiMsg = messenger;
-        this.contextSize = contextSize;
-        this.modelName = modelName;
-        this.ctxProvider = ctxProvider;
-    }
-
-    /// The context the next event writes into; null when no turn is live.
-    TypedEmitContext ctx() {
-        return ctxProvider();
-    }
-
-    override void messageUpdate(StreamMessage msg, StreamToolCall[] tools, ServerStat stat) {
-        uiMsg.streamRuntimeStatus(UiRuntimeStatus(phase: !tools.empty ? TuiPhase.tooling
-                : msg.content.empty ? TuiPhase.thinking : TuiPhase.writing, detail: tools.empty
-                ? null : tools[$ - 1].toolName,
-                contextUsed: stat.context, contextMax: contextSize, compactAt: (contextSize * 9) / 10,
-                tokensPerSecond: stat.predictedPerSecond, model: modelName));
-
-        auto c = ctx();
-        if (c is null)
-            return; // a tick that raced a session switch: no turn to write into
-        if (!msg.reasoning.empty)
-            uiMsg.blockUpsert(makeBlockData(c.turnId, reasoningBlockId(c.batchIndex), c.batchId,
-                    TuiBlockKind_Reasoning, TuiBlockStatus_None,
-                    TuiBlockFlag_Collapsible, null, null, msg.reasoning, 0));
-        // The batch's content-so-far block: same id/batchId every tick, so the
-        // store merges in place and the last tick before the step walk wins.
-        uiMsg.blockUpsert(makeBlockData(c.turnId, contentBlockId(c.batchIndex),
-                c.batchId, TuiBlockKind_Prose, TuiBlockStatus_None, 0, null,
-                c.role, msg.content, 0));
-
-        foreach (tool; tools.filter!(a => !a.id.empty)) {
-            const body_ = summarizedCallBody(tool.arguments);
-            uiMsg.blockUpsert(makeBlockData(c.turnId, tool.id, c.batchId,
-                    TuiBlockKind_Tool, TuiBlockStatus_Pending,
-                    c.toolFlags.of(tool.toolName), tool.toolName, null, body_, 0));
-            c.recordLiveCall(tool.id, tool.toolName, body_);
-        }
-    }
-
-    override void streamMessageDone() {
-        auto c = ctx();
-        if (c is null)
-            return;
-        // The batch's Pending -> Running flip rides the stream-done: re-upsert every call the ticks upserted, status Running.
-        foreach (call; c.liveCalls) {
-            uiMsg.blockUpsert(makeBlockData(call.turnId, call.id, call.batchId,
-                    TuiBlockKind_Tool, TuiBlockStatus_Running,
-                    c.toolFlags.of(call.title), call.title, null, call.body, 0));
-        }
-    }
-
-    override void setId(string id) {
-    }
-
-    override IStreamCallback clone() {
-        return new TypedStreamMessageUpdater(uiMsg, contextSize, modelName, ctxProvider);
-    }
-}
-
 /// The one-shot console rebuilt over typed events: a small accumulator
 /// with one method per typed event, each returning the lines that event
 /// produces.
@@ -896,18 +404,6 @@ package final class ConsoleFormatter {
     private UiBlockData[] pendingTools; // insertion order, upsert-merged by id
     private bool[long] seenTurns;
     private bool echoArmed;
-    private bool replayMode;
-
-    string[] onSetTurns(UiTurnData[] turns, UiBlockData[] blocks) {
-        resetPending();
-        seenTurns = null;
-        replayMode = true;
-        string[] lines;
-        foreach (b; blocks)
-            lines ~= handleBlock(b);
-        replayMode = false;
-        return lines;
-    }
 
     string[] onTurnUpsert(UiTurnData t) {
         string[] lines;
@@ -925,19 +421,6 @@ package final class ConsoleFormatter {
         return handleBlock(b);
     }
 
-    string[] onTurnRemove(long turnId) {
-        // Console output is append-only: a removal just drops the pending
-        // batch state so nothing stale is flushed later.
-        resetPending();
-        return null;
-    }
-
-    string[] onThreadClear() {
-        resetPending();
-        seenTurns = null;
-        return null;
-    }
-
     private string[] handleBlock(UiBlockData b) {
         if (!blockDisplayable(b))
             return null;
@@ -953,10 +436,8 @@ package final class ConsoleFormatter {
             return lines;
         }
         if (b.kind == TuiBlockKind_Prose && b.meta == "user") {
-            // The query: live echo is the raw text; replay prefixes the role.
-            if (replayMode)
-                lines ~= "user: " ~ b.body;
-            else if (echoArmed) {
+            // The query echo is the raw text, once per turn.
+            if (echoArmed) {
                 lines ~= b.body;
                 echoArmed = false;
             }
@@ -1030,14 +511,5 @@ package final class ConsoleFormatter {
                 return;
             }
         pendingTools ~= b;
-    }
-
-    private void resetPending() {
-        pendingThinking = null;
-        pendingContent = null;
-        pendingContentMeta = null;
-        pendingTools = null;
-        currentBatchKey = null;
-        echoArmed = false;
     }
 }

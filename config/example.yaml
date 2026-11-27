@@ -105,6 +105,7 @@ sandboxConfig:
 # ragPrimary:
 #   path: llmfun/data/rag.sqlite3
 #   description: Primary RAG database (read/write)
+#   inMemory: false  # optional, true opens the primary as SQLite :memory:
 
 # Optional read-only secondary databases, keyed by a name of your choice:
 # ragSecondary:

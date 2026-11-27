@@ -2,7 +2,7 @@
 
 llmfun persists chat history as sessions. Each session is one JSON file, and the agent always works in one active session. Multiple histories can coexist, be listed, switched between, renamed, and deleted from the agent prompt via slash commands.
 
-The session layer is deliberately chat-free: it stores and parses JSON only and has no dependency on the `Chat` type. `app_agent.d` bridges the two worlds by feeding session JSON into `agent_.chat.load()` and writing `agent_.chat.toSaveJson()` back through the store.
+The session layer is deliberately chat-free: it stores and parses JSON only and has no dependency on the `Chat` type. The application bridge feeds session JSON into the agent's own `Chat` (`AgentSessionPort` load) and writes `Chat.toSaveJson()` back through the store on commit; `app_agent/session_port_adapter.d` is the application side of that port.
 
 ---
 
@@ -52,10 +52,10 @@ The core idea is simple: **one JSON file per session, no in-memory cache**.
 |--------|----------|
 | Storage | One JSON file per session in the chat directory (`<dataDir>/chat/`) |
 | Identity | Session id = filename (immutable). Renaming changes the header title only |
-| State | The store is stateless; `AgentApp` holds the active session's `SessionMeta` |
+| State | The store is stateless; the shell holds the acknowledged active `SessionMeta` |
 | Format | JSON contract only — the session module knows nothing about `Chat` |
 | Active session | Persisted in `state.json` as `activeChatSessionId` and reopened on startup |
-| Writes | Atomic (tmp file + rename), single writer (the agent thread) |
+| Writes | Atomic (tmp file + rename), single writer (the `AgentActor` execution path through `AgentSessionPort`) |
 
 ---
 
@@ -191,47 +191,42 @@ Practical notes:
 
 ## Agent Integration
 
-`AgentApp` (module `llm.app_agent`) owns the store and the active session. The store itself is stateless — `activeSession` lives in `AgentApp`, and `save()` returns the updated meta.
+The store is stateless and the actor runtime splits the two roles. `AgentApp` (module `llm.app_agent`) owns the `SessionStore`, the acknowledged `activeSession` metadata, the pending delete confirmation and the global state file. The `AgentActor` owns the assigned session file: it loads, stages, commits and renames it through `AgentSessionPort`, and it is the only writer. The shell asks for a change (`ActorSessionHost` in `actor_session_host.d`) and adopts what the correlated acknowledgment reports.
 
 ### Startup
 
-`setupSession()`:
+`AppAgentActor.startSetup()` resolves the startup descriptor through the shell's `SessionStore` (saved `activeChatSessionId` if it still exists -> else the most recently updated session -> else a fresh one), then hands it to the agent. The `AgentActor` stages the descriptor, loads it into its own chat, resets the response index (preventing replay of old history), syncs the context size and activates the staged assignment.
 
-1. Constructs `SessionStore(<dataDir>/chat)`.
-2. Lists sessions.
-3. Resolves the active session: saved `activeChatSessionId` if it still exists → else the most recently updated session → else `create()` a fresh one (at least one session always exists).
-4. Loads the active session into `agent_.chat`, resets the response index (preventing replay of old history), and syncs the context size.
-5. Persists the active id to `state.json`.
+A descriptor that cannot be loaded keeps its own path and bytes. The agent stages a distinct fresh session instead, or stays blocked when fresh creation fails, and it reports that outcome; it never writes empty history over the corrupt file.
 
-One-shot mode (`-p`) runs the same path — the prompt is appended to the last active session. Only the UI thread differs.
+One-shot mode (`-p`) resolves the same way: the run is assigned the last active session, and the global state file records it. The one-shot build creates no dialogue/reasoning index worker and attaches no view.
 
 ### Commit Points
 
-The in-memory chat is persisted back to the active session file:
+The in-memory chat is persisted back to the assigned session file:
 
-- **After every query** — `processResult()` calls `commitActiveSession()`, which converts the chat with `toSaveJson()`, strips `role: "system"` entries from `messages` (the system prompt is re-set at startup, so it is never persisted), and calls `store.save(activeSession.id, activeSession, doc)`.
-- **At shutdown** — `dispose()` commits once more as a safety net for error/early-exit paths (a harmless rewrite that bumps `updatedAt` once more), then saves `state.json`.
+- **After every model result** - the actor's result observation converts the chat with `toSaveJson()` and commits through `AgentSessionController.commit`; the application port strips `role: "system"` entries in `SessionPortAdapter.save` (the system prompt is re-set at startup, so it is never persisted). The result's projection is emitted before the commit.
+- **At run close** - `AgentRunFinalizer` commits the closed-run document once, before the terminal is published.
+- **At shutdown** - the shutdown controller commits before the bounded index drain and the owner-local resource close, and reports the commit outcome in `AgentStopped`.
 
-The write is gated on the `chatDirty` flag: every code path that appends persisted content to the chat must set `chatDirty`. The commit itself is no-op-gated in `commitActiveSession()` to protect sidebar `updatedAt` ordering.
+The commit is dirty-gated on the agent side, and every code path that appends persisted content marks the document dirty. A failed commit keeps the previous file and the caller's dirty state, so the next attempt retries it.
 
 ### Slash Commands
 
-All session commands are handled by reusable private `AgentApp` methods, so a future TUI sidebar can share the same code path:
+Session commands are shell handlers that delegate the stateful half to the actor:
 
 | Command | Handler | Behavior |
 |---------|---------|----------|
-| `/sessions` | `doListSessions` | Lists sessions (most recent first): index, `[*]` active marker, short id, title, preview, message count, updated date |
-| `/switch <n\|id\|title>` | `switchToSession` | Resolves the argument, commits the current session, activates the target |
-| `/new` | `doCreateSession` | Creates a fresh session and switches to it |
-| `/rename <title>` | `doRenameSession` | Renames the active session's title (empty title rejected, previous title kept) |
+| `/sessions` | `doListSessions` | Lists sessions from the store (most recent first): index, `[*]` active marker, short id, title, preview, message count, updated date |
+| `/switch <n\|id\|title>` | `switchToSession` | Resolves the argument in the store, then submits one correlated selection; the agent commits the outgoing session, stages and activates the target |
+| `/new` | `doCreateSession` | Creates a fresh session in the store and submits it as the selection |
+| `/rename <title>` | `doRenameSession` | Renames a session's title (empty title rejected, previous title kept) |
 | `/delete <n>` | `doDeleteSession` | Deletes a session; repeats require confirmation (see below) |
-| `/clear` | (inline) | Wipes the chat history **inside** the active session and saves |
+| `/clear` | `clearActorChat` | Submits the correlated clear; the agent wipes the chat history **inside** the assigned session and commits it |
 
-`switchToSession` is commit + activate: the current session is committed exactly once, then the target is activated. Switching to the already-active session still commits, so pending changes are persisted.
+A switch is staged before it swaps: the agent commits the outgoing session exactly once, then loads and activates the target. A failed load or activation keeps the current assignment and its file, and the shell reports the correlated failure instead of assuming the switch happened. Switching to the already-active session still commits, so pending changes are persisted.
 
-`activateSession` loads the target **first** — if the load fails (missing/corrupt), it reports an error and keeps the current in-memory chat and active id unchanged. On success it clears the chat, loads the session doc, resets the response index, syncs the context, clears the UI chat/pipeline, replays the messages, resends the UI history, and persists the new active id.
-
-Deleting the **active** session skips the pre-switch commit (the deleted file must not be resurrected by the fallback switch). The fallback is the most recently updated remaining session, or a fresh session when none remain.
+Deleting the **active** session needs an idle agent with no pipeline display. The agent stages and activates a distinct successor **before** the old file is removed; the shell then deletes it with a checked remove that is refused while the old session is still current and before the selected global state is acknowledged. An unknown outcome keeps both files and reports the partial result instead of deleting anything. A restart never resumes an unfinished delete.
 
 ### Delete Confirmation
 
@@ -255,7 +250,7 @@ The TUI has a session sidebar: a left panel listing all sessions (id, title, pre
 The panel is a `ChatTabSessionPanel` (`cpp_tui/tui.h`), auto-opened at startup:
 
 - Open width is 30 columns (`PanelWActivated`); collapsing leaves an 8-column "Open" button strip so the output area never covers it.
-- One row per session: title truncated to the row width with an ellipsis (UTF-8 safe) plus the always-kept ` [N]` message-count suffix; the active row is highlighted; hovering shows a tooltip with the full title and preview. The preview has no line of its own (task 7): it is tooltip text that still feeds the filter, and it returns as a second row line with the rebuilt rail.
+- One row per session: title truncated to the row width with an ellipsis (UTF-8 safe) plus the always-kept ` [N]` message-count suffix; the active row is highlighted; hovering shows a tooltip with the full title and preview. The preview has no line of its own: it is tooltip text that still feeds the filter, and it returns as a second row line with the rebuilt rail.
 - "New" at the top queues a create action. A row's menu opens on right-click, on the `...` that appears while the row is hovered, and on `m` — which acts on the row under the pointer, else the row with keyboard focus, else the active session, else the first visible one. It is a small popup with `Rename` and `Delete` items, anchored to the row it acts on (flipped above it near the bottom edge, where it would otherwise cover that row's title). Rename is available on any row, and delete is single-press (the arm/confirm re-ask is gone). `m` reads the frame's input *characters*, because the ncurses backend never turns a printable key into a key event; it does not fire while the rename box is open or a text field edits.
 - The rows live in a child with a vertical scrollbar, so every session is reachable: drag the one-cell bar in the TUI (no wheel events are forwarded), use the wheel in the GUI, or click a row and walk with the arrow keys — ImGui scrolls the focused row into view.
 
@@ -263,7 +258,7 @@ The panel is a `ChatTabSessionPanel` (`cpp_tui/tui.h`), auto-opened at startup:
 
 ```
 startup / mutation / query completion:
-  AgentApp (agent thread)
+  AgentApp (shell actor)
     sendSessionList() -> UiSessionList(items) -> UI thread
       ui.setSessionList(items) -> tuiSetSessionList(state, items, n)
         -> C++ replaces the panel snapshot (full replace)
@@ -289,10 +284,12 @@ sidebar interaction:
     each mutating callee ends with exactly one sendSessionList() refresh
 ```
 
-The diagram omits two UI-thread gates: the drained query is sent only when
-its stripped form is non-empty, and the exact raw string `/stop` is
-intercepted by the UI thread itself (`stopAgent()`) and never sent to the
-agent. Both gates predate the sidebar and are unchanged.
+The diagram omits two UI-thread gates: the drained query is sent only when its
+stripped form is non-empty, and the exact raw string `/stop` (and the composer
+Stop) is forwarded as the typed `/stop` query instead of being sent as model
+input. The shell then signals the global stop and submits the correlated
+`StopTurn`; a trailing-space `/stop ` arrives as an ordinary query and dispatches
+to the same handler after the strip.
 
 The inbound snapshot lives in `source/llm/tui/package.d` (module `llm.tui`),
 the outbound actions are dispatched through the `TUIListener` interface in the
@@ -308,7 +305,7 @@ same module:
 | UI -> D | `TUIListener.sessionPinToggle` | `SessionId id` |
 | UI -> D | `TUIListener.sessionClone` | `SessionId id` |
 
-The action poll mirrors the existing submit-query poll (`tuiIsSubmitReady` / `tuiGetSubmitQuery` / `tuiResetSubmit`): the C++ side owns UI state, the D side polls and forwards, the agent thread owns semantics. `pollSessionAction` frees every returned string exactly once with `String_Free` (a no-op on the empty-queue `None` sentinel's `{NULL, 0}` fields).
+The action poll mirrors the existing submit-query poll (`tuiIsSubmitReady` / `tuiGetSubmitQuery` / `tuiResetSubmit`): the C++ side owns UI state, the D side polls and forwards, the shell actor owns semantics. `pollSessionAction` frees every returned string exactly once with `String_Free` (a no-op on the empty-queue `None` sentinel's `{NULL, 0}` fields).
 
 The per-frame stash is deferred to the top of the next loop iteration so that a same-frame query + click reaches the agent in a deterministic order: the drained user query is sent first, then the click. A query typed in frame N runs in the session it was typed in; the switch applies after. The agent's `sendSessionList()` is guarded by `uiMsg.isActive()`, so one-shot mode (`-p`) never sends.
 
@@ -320,9 +317,8 @@ always wins the slot while agents are present; the session panel renders only
 when the pipeline is empty. The rule is keyed on **agents-present**
 (`!state.left.agents.empty()`), not on the pipeline's open/closed state, and
 panel state is preserved, so the session panel reappears exactly as it was
-when the pipeline clears. The output area offsets by `leftPanelWidth(state)` (**removed in
-task 41** with the legacy renderer: the workbench's rail column comes from `ui::computeShell()`
-through `views::shellLayoutFor()`):
+when the pipeline clears. The output area offset comes from the workbench's rail
+column (`ui::computeShell()` through `views::shellLayoutFor()`):
 session panel open = 30 columns, collapsed = 8-column "Open" strip, pipeline
 present = the pipeline panel's width. See `doc/tui_design.md` for the panel
 internals.
@@ -335,7 +331,7 @@ While the agent is busy (`readyStatus == false`), sidebar actions are guard-and-
 
 - The rename box binds to **its row** (`renameRowId`; any row via the menu — no follow-active rebind) and the action carries that id; D renames that id regardless of the current active session, so a rename can never hit the wrong session if a switch raced in between. Menu `Rename` on row B while the box is open on row A retargets the box to B and reinitializes its buffer, discarding A's draft (logged). That branch is defensive-only with a mouse: opening another row's menu first deactivates the open input, so the focus-loss terminate fires before the popup's Rename item can run — it is kept as a safety net. Empty/whitespace-only titles are rejected in the panel and again in D; there is no length cap anywhere (matching `/rename` and `SessionStore.rename`). The panel buffer holds 256 bytes; a title that does not fit initializes the buffer empty, so a blind Enter is rejected as empty until a new title is typed — no silent truncation. The buffer is (re)initialized only on open/retarget, never per frame.
 - Delete is single-press via the menu: clicking `Delete` queues `{Delete, id}` immediately (guard-and-skipped while busy) — no armed/pending state exists in the C++ panel anymore. The slash-command `/delete` keeps its own two-step confirmation state machine (`decideDeleteCommand` and the agent-side `pendingDeleteId`, untouched), and every sidebar handler still clears the agent-side `pendingDeleteId` on entry, so a stale slash confirmation can never fire against a session that was switched away from, renamed, or deleted via the sidebar.
-- The workbench rail (task 23) says the same thing in its own view: the row menu's `Delete` and the `d` row key queue `{Delete, id}` in one press, with no confirmation anywhere. `d` acts only on the row under the pointer or the row that holds the keyboard-nav focus (`targetRow()`); there is no fallback to the active session, so a stray `d` does nothing. `Esc` has no delete step — the rail's chain is "close the rename box, then clear the search". The `/delete` slash command keeps its own two-step rule (above) because it is a typed command, not an aimed click.
+- The workbench rail says the same thing in its own view: the row menu's `Delete` and the `d` row key queue `{Delete, id}` in one press, with no confirmation anywhere. `d` acts only on the row under the pointer or the row that holds the keyboard-nav focus (`targetRow()`); there is no fallback to the active session, so a stray `d` does nothing. `Esc` has no delete step - the rail's chain is "close the rename box, then clear the search". The `/delete` slash command keeps its own two-step rule (above) because it is a typed command, not an aimed click.
 - Pin toggle and clone follow the same aimed-row shape: the row menu has `Pin`/`Unpin` and `Clone` items, and the rail's `p` row key toggles the pin. A pin is the agent's state, not a workbench preference: the persisted pin set is `llmConf.pinnedChatSessions` in `state.json` (saved eagerly on toggle), and the toggle queues the action through the one registry entry like the other sidebar mutations - D applies it and sends the refreshed snapshot, so the pinned bit comes back as `SessionItem.flags` bit 1. Clone duplicates the session in the store under a fresh id (same title and messages, recomputed counts, untouched original) and makes the clone the active session via `switchToSession`. The single-send refresh rule applies to both paths, so neither sends the list twice.
 - Deleting the active session goes through the same fallback (most recently updated remaining session, else a fresh one); deleting a non-active session removes it and refreshes without switching.
 
@@ -343,9 +339,9 @@ While the agent is busy (`readyStatus == false`), sidebar actions are guard-and-
 
 The sidebar snapshot is a full replace: D sends the complete ordered list (`SessionStore.list()` order, i.e. `updatedAt` descending) with `isActive` marking the active session, and C++ replaces its copy wholesale. Refresh points:
 
-1. At startup, after the message replay in `run()`.
-2. After every completed query, next to `uiMsg.ready()` (covers `/clear`, since `commitActiveSession` bumps `updatedAt` and recomputes counts/preview on every save).
-3. At the end of every mutation chain: `activateSession` (success path) / `switchToSession` / `doRenameSession` / `doDeleteSession` (non-active path); `doCreateSession` sends via the `switchToSession` -> `activateSession` chain. `activateSession` deliberately sends nothing - nothing changed, the same gate as delete).
+1. At startup, after the first complete snapshot is accepted.
+2. After every completed run, from the terminal's merged session snapshot (`ActorSessionHost.turnTerminal` -> `mergeCurrent` -> `refreshSidebar`); `/clear` is covered because the actor's commit bumps `updatedAt` and recomputes counts/preview on every save. Composer readiness comes from the projected snapshot's `ready` flag, not from `uiMsg.ready()`.
+3. At the end of every mutation chain: a correlated switch/activation result, `doRenameSession`, `doDeleteSession` (non-active path); `doCreateSession` goes through the selection chain. A rejected or failed correlation sends the refreshed list without assuming the change happened.
 
 The mutating callees send the list themselves; a sidebar handler sends only when its path does not end in a sending callee - no double sends per sidebar action. `doSidebarRename` goes straight to the store (there is no active-only rename callee for an arbitrary id), so it sends the refreshed list on both the success and the error path. `doSidebarClone` keeps the same rule on its unknown-id failure path. Slash-triggered mutations are exempt from the single-send rule: they arrive as user queries, so the callee send and the receive-loop refresh may both fire in one pass. Idempotent (C++ full replace), accepted.
 
@@ -480,8 +476,7 @@ re-asserted with stale text.
   unit test for the matcher: match/no-match, case-folding, subsequence
   order, ranking, clamping, multi-byte behavior. Links only the standard
   library, which also verifies the header is TUI-independent.
-- `test_session_filter_smoke` (`cpp_tui/test_session_filter_smoke.cpp`) — **removed in task 41**
-  (the legacy sidebar it drove retired); the rail's coverage is `test_rail` + `test_rail_gui` —
+- The rail's coverage is `test_rail` + `test_rail_gui`, a
   committed panel-level headless smoke harness driving the real
   `TuiState` and frame loop through the text backend (no terminal), with a
   13-session seed: type/narrow/rank, no-match, Esc, Enter, click,
@@ -499,7 +494,7 @@ Build and run from the repo root (glibc environment):
 make -f tui.mak
 cd build/tui
 ./test_session_fuzzy
-# (removed in task 41: `./test_rail` and `./test_rail_gui --out DIR` replace it)
+# (`./test_rail` and `./test_rail_gui --out DIR` cover the rail)
 ```
 
 ### Follow-ups (designed for, deferred)
@@ -530,8 +525,8 @@ The store never throws on bad input; it logs a warning via a `@safe nothrow` `sa
 
 ## Concurrency and Atomicity
 
-- **Single writer**: only the agent thread touches the store, so no locking is needed.
-- **Atomic writes**: content is written to `<id>.json.tmp` and renamed over `<id>.json` (same pattern as the legacy `Agent.saveHistory`). A crash between write and rename leaves only a `.tmp` file, which is swept on the next store construction.
+- **Single writer per file**: the `AgentActor` session controller is the only writer of the assigned session. The shell host owns its own store for listing, create, clone, non-active rename/delete and the checked removal of a retired active file. The two owners never write the same file: the shell's active-session paths go through `ActorSessionHost`, and `deleteOldFile` refuses `removeChecked` while the old session is still current and before the selected global state is acknowledged (`app_agent/actor_session_host.d`).
+- **Atomic writes**: content is written to `<id>.json.tmp` and renamed over `<id>.json`. A crash between write and rename leaves only a `.tmp` file, which is swept on the next store construction.
 
 ---
 
@@ -547,7 +542,7 @@ Unit tests live in `session/tests.d` (module `llm.session.tests`) and cover:
 - List ordering (updatedAt descending, deterministic ties)
 - Collision retry during id generation
 
-The agent-side helpers (`decideDeleteCommand`, `pickFallbackAfterDelete`) are unit-tested in `app_agent.d`.
+The delete-confirmation helper `decideDeleteCommand` is unit-tested in `slash_session.d`. The actor-side session rules - staged activation, corrupt-history recovery, checked deletion, unknown-outcome handling and the restart policy - are covered by `session_port_tests.d`, `session_fault_tests.d`, `session_controller_tests.d` and the actor acceptance tests.
 
 Run them with `dub test`; the session warnings printed during the run are the expected negative-path test output.
 

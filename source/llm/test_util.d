@@ -22,7 +22,28 @@ import std.string : indexOf, split;
 import llm.rag.database : timeout;
 
 version (unittest) {
+    import core.sys.posix.pthread : PTHREAD_MUTEX_INITIALIZER,
+        pthread_mutex_lock, pthread_mutex_t, pthread_mutex_unlock;
+
     import llm.common.embedder : Embedder, EmbedResult;
+
+    // A statically initialized pthread mutex: no module constructor, so this
+    // module adds no constructor-order edge (llm.rag.rag imports it in tests
+    // while it imports llm.rag).
+    private __gshared pthread_mutex_t globalStopMutex = PTHREAD_MUTEX_INITIALIZER;
+
+    /// Serializes the tests that mutate or assert the process-global stop flag
+    /// (`llm.utility.stopAgent`). The flag is process-wide, so two tests must
+    /// never interleave inside it: one test's clear would otherwise be
+    /// observable in the other's window (or vice versa), and the suite runs
+    /// modules concurrently.
+    package void lockGlobalStopTest() nothrow @trusted {
+        pthread_mutex_lock(&globalStopMutex);
+    }
+
+    package void unlockGlobalStopTest() nothrow @trusted {
+        pthread_mutex_unlock(&globalStopMutex);
+    }
 
     /// Deterministic FNV-1a fake embedder (hoisted from memory_tier.d and
     /// agent/context.d, which had diverging copies): equal text -> equal

@@ -22,6 +22,7 @@ import llm.environment.config : EnvironmentBackend;
 import llm.environment.dispatch : EnvironmentContext;
 import llm.metric.calculator : MetricsCalculator;
 import llm.metric.monitor : MetricMonitor, ToolCallEvent;
+import llm.rag.access : OwnedRagAccess, RagAccess;
 import llm.rag.rag : RAG, Origin;
 import llm.rag.dialogue_index : DialogueIndex, DialogueContext;
 import llm.rag.reasoning_index : ReasoningIndex, ReasoningContext;
@@ -59,7 +60,7 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
         private {
             LlmConfig conf;
             AbsolutePath workArea_;
-            RAG rag;
+            RagAccess rag;
             MetricMonitor monitor;
             MetricsCalculator calculator;
             void delegate(string) taskDoneHandler;
@@ -112,10 +113,18 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
         string agentName;
 
         /// RAG is optional: when null, RAG-dependent tools degrade gracefully.
-        this(LlmConfig conf, RAG rag, MetricMonitor monitor = null) {
+        /// Raw RAG input retains caller ownership.
+        this(R)(LlmConfig conf, R rag, MetricMonitor monitor = null)
+                if (is(R == typeof(null)) || is(R : RAG) || is(R : RagAccess)) {
             this.conf = conf;
             this.workArea_ = conf.workArea.AbsolutePath;
-            this.rag = rag;
+            static if (is(R == typeof(null))) {
+                this.rag = null;
+            } else static if (is(R : RagAccess)) {
+                this.rag = rag;
+            } else {
+                this.rag = rag is null ? null : new OwnedRagAccess(rag);
+            }
             this.monitor = monitor;
             this.memoryVfs = FlatVfs(memoryTierDirs(conf.memoryArea));
             this.memoryShortVfs = FlatVfs(conf.memoryArea.map!(a => memoryShortDir(a)).array);
@@ -230,7 +239,7 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
             return new DedicatedVisionAgent(config, prompt);
         }
 
-        override RAG getRAG() {
+        override RagAccess getRagAccess() {
             return rag;
         }
 
@@ -238,7 +247,8 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
             return conf.ragConfig;
         }
 
-        /// Set the dialogue index (wired by AgentApp after construction).
+        /// Set the dialogue index (wired by the agent's resource factory
+        /// before the first run).
         void setDialogueIndex(DialogueIndex di) {
             dialogueIndex = di;
         }
@@ -247,7 +257,8 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
             return dialogueIndex;
         }
 
-        /// Set the reasoning index (wired by AgentApp after construction).
+        /// Set the reasoning index (wired by the agent's resource factory
+        /// before the first run).
         void setReasoningIndex(ReasoningIndex ri) {
             reasoningIndex = ri;
         }
@@ -331,7 +342,7 @@ The write above was NOT saved. To replace it, write the full memory content agai
                         auto longFile = memoryLongDir(area) ~ (topic ~ ".md");
                         if (longFile.exists) {
                             try {
-                                rag.db.removeSource(Origin(longFile));
+                                rag.removeSource(Origin(longFile));
                             } catch (Exception e) {
                                 logger.tracef("RAG removal failed: %s", e.msg);
                             }
@@ -371,7 +382,7 @@ The write above was NOT saved. To replace it, write the full memory content agai
                     removed = true;
                     try {
                         if (rag !is null)
-                            rag.db.removeSource(Origin(f));
+                            rag.removeSource(Origin(f));
                     } catch (Exception e) {
                         logger.warningf("RAG source removal failed: %s", e.msg);
                     }
@@ -511,6 +522,8 @@ unittest {
 @(
         "the second write (with the stored content) lands in short/ and removes the long/ file + its RAG source")
 unittest {
+    import llm.rag.optimize_counter : readOptimizeCounter;
+
     auto testDir = testArea("ctx_f7");
     scope (exit)
         testDir.cleanup();
@@ -521,6 +534,7 @@ unittest {
     fx.rag.add(Document(Origin(fx.memFile("long", "alpha")), stored,
             Offset.init), fx.conf.ragConfig);
     assert(fx.rag.db.getSources.length == 1);
+    const optimizeBefore = readOptimizeCounter(fx.rag.db.db);
 
     // The second write carries the stored content plus the additions (merge).
     auto r = fx.ctx.saveMemoryFile("alpha", stored ~ "\n\nplus the new additions that is long "
@@ -530,6 +544,8 @@ unittest {
             ~ "enough to chunk: a b c d e f g h i j k l m n o p q r s t u v w x y z");
     assert(!fx.memFile("long", "alpha").exists, "the stale long/ file must be removed");
     assert(fx.rag.db.getSources.length == 0, "the long/ file's RAG source must be removed");
+    assert(readOptimizeCounter(fx.rag.db.db) == optimizeBefore,
+            "memory replacement must preserve the legacy non-counting removal");
 }
 
 @("readMemory resolves across both tiers; short shadows long; missing topic is none")
@@ -552,6 +568,7 @@ unittest {
         "removeMemory clears both tiers + RAG sources; archive untouched; archived topic reports nonexistent")
 unittest {
     import std.conv : to;
+    import llm.rag.optimize_counter : readOptimizeCounter;
 
     auto testDir = testArea("ctx_f8_remove");
     scope (exit)
@@ -564,11 +581,14 @@ unittest {
             fx.conf.ragConfig);
     fx.writeMem("archive", "oldie", "COLD content that is unreachable cold storage");
     assert(fx.rag.db.getSources.length == 1);
+    const optimizeBefore = readOptimizeCounter(fx.rag.db.db);
 
     assert(fx.ctx.removeMemory("alpha"), "a reachable topic must remove");
     assert(!fx.memFile("short", "alpha").exists && !fx.memFile("long", "alpha").exists);
     assert(fx.rag.db.getSources.length == 0, "both RAG sources must be gone");
     assert(fx.memFile("archive", "oldie").exists, "archive/ is untouched");
+    assert(readOptimizeCounter(fx.rag.db.db) == optimizeBefore,
+            "memory removal must preserve the legacy non-counting removal");
 
     assert(!fx.ctx.removeMemory("oldie"), "an archived topic is unreachable => nonexistent");
     assert(!fx.ctx.removeMemory("ghost"), "an unknown topic is nonexistent");
@@ -600,4 +620,17 @@ unittest {
     assert(r.success, r.message);
     assert(readText(fx.memFile("short", "fresh")).canFind("brand-new short-term content"));
     assert(fx.rag.db.getSources.length == 0, "short-term writes are disk-only: no RAG entry");
+}
+
+@("an owner-local RagAccess passes through AgentContext without being replaced")
+unittest {
+    auto testDir = testArea("ctx_rag_access_identity");
+    scope (exit)
+        testDir.cleanup();
+    auto fx = CtxFixture(testDir);
+    RagAccess access = fx.ctx.getRagAccess();
+
+    auto ctx = new AgentContext(fx.conf, access);
+    assert(ctx.getRagAccess() is access);
+    assert(fx.ctx.getRagAccess() is access);
 }

@@ -4,14 +4,12 @@
 module llm.app_agent.slash_model;
 
 import std.array : empty;
-import std.conv : text, to;
-import std.exception : ifThrown;
+import std.conv : text;
 import std.functional : toDelegate;
 import std.string : strip;
 
 import llm.app_agent; // AgentApp (cyclic package import, same pattern as slash.d)
 import llm.app_agent.slash;
-import llm.agent_md : agentMdSwitchMaySummarize;
 
 package void registerModelCommands(ref SlashCommandRegistry registry) {
     auto ignore = registry.register(SlashCommand("model", [],
@@ -22,50 +20,21 @@ package void registerModelCommands(ref SlashCommandRegistry registry) {
     ], SlashArgMode.optional, 110, toDelegate(&modelHandler)));
 }
 
-/// `/model [arg]`: no arg lists the available models; an index selects by
-/// position, anything else is tried as an exact (case-insensitive) name.
-/// The index is parsed into a signed `long` so a non-numeric arg (a model
-/// name) routes to the name-match branch - an unsigned index would make
-/// `idx >= 0` always true and leave `/model <name>` unreachable.
+/// `/model [arg]`: no arg lists the immutable table with the last acknowledged selection marked.
+/// Any arg goes to the main agent's ChangeModel command, whose correlated result is the only switch output.
 private AgentStatus modelHandler(ref AgentApp app, string arg) {
     arg = arg.strip;
     if (arg.empty) {
         auto m = "Available models:";
+        const activeIndex = app.acknowledgedModelIndex_;
         foreach (i, model; app.llmConf.codeModels) {
-            auto activeMarker = (i == cast(size_t) app.llmConf.activeCodeModelIndex) ? " [active]"
-                : "";
+            auto activeMarker = activeIndex >= 0 && i == cast(size_t) activeIndex ? " [active]" : "";
             m ~= i"  $(i)  $(model.display)$(activeMarker)\n".text;
         }
         m ~= "Use /model <index> or /model <name> to switch.";
         app.sendChatMessage(m);
     } else {
-        const oldModel = app.llmConf.activeCodeModel.display;
-        bool switched;
-        long idx = ifThrown(arg.to!long, -1);
-        if (idx >= 0) {
-            switched = app.llmConf.selectModelByIndex(idx);
-            if (!switched) {
-                app.sendChatMessage("error: Invalid model index '%s'. Valid indices: 0-%s.", arg,
-                        app.llmConf.codeModels.length == 0
-                        ? "none" : text(app.llmConf.codeModels.length - 1));
-            }
-        } else {
-            auto result = app.llmConf.selectModelByName(arg);
-            switched = result.empty;
-            if (!switched)
-                app.sendChatMessage("failed to switch model: %s", result);
-        }
-        if (switched) {
-            auto newModel = app.llmConf.activeCodeModel();
-            app.agent_.resetModel(newModel);
-            app.agent_.setStreamUpdate(app.makeTypedStreamCallback);
-            if (agentMdSwitchMaySummarize(app.llmConf, newModel, app.agentsMdFile_)) {
-                app.sendChatMessage("recomputing system prompt…");
-            }
-            app.rebuildSystemPrompt();
-            app.sendChatMessage("switched agent model: %s -> %s context: %s", oldModel,
-                    app.llmConf.activeModelDisplayName(), app.agent_.modelContextSize);
-        }
+        app.changeModel(arg);
     }
     return AgentStatus.active;
 }
@@ -85,8 +54,7 @@ unittest {
 
     // SlashArgMode.optional: bare /model dispatches to the handler (lists
     // models) - the empty-arg form must NOT take the unknown-command path.
-    // The default LlmConfig has an empty codeModels list, so the list branch
-    // runs without dereferencing agent_ (only created in run()).
+    // The default LlmConfig has an empty codeModels list.
     assert(reg.execute(app, "/model") == AgentStatus.active);
     assert(reg.execute(app, "/model ") == AgentStatus.active);
 
@@ -102,28 +70,76 @@ unittest {
     assert(help.indexOf("   /model <index>") < help.indexOf("   /model <name>"));
 }
 
-@("a non-numeric /model arg takes the name-match branch and an out-of-range index takes the error branch without touching the agent")
+@(
+        "bare /model marks only the last acknowledged selection and a selector submits one correlated ChangeModel")
 unittest {
-    // The failure branches must not dereference `agent_` (null outside run()).
+    import llm.agent.protocol : ChangeModel, CommandResult, CommandResultKind;
+    import llm.agent.stats : ModelChanged, ModelSelectionSnapshot;
+    import llm.app_agent.actor_command_client : ActorCommandCallbacks,
+        ActorCommandClient, RecordingAgentRequestPort;
+    import llm.app_agent.ui : TuiRecordingSink, UiMessenger;
     import llm.app_config : UserConfig;
-    import llm.config : CodeModelConfig;
     import llm.common.config : ServerConfig;
+    import llm.config : CodeModelConfig;
+    import my.actor : WeakAddress;
+    import std.algorithm.searching : canFind;
+    import std.sumtype : match;
 
     auto app = AgentApp(UserConfig.AgentChatConfig.init);
+    app.llmConf.codeModels = [
+        CodeModelConfig(server: ServerConfig.init, display: "gpt-test", modelName: "gpt-test"),
+        CodeModelConfig(server: ServerConfig.init, display: "gpt-other", modelName: "gpt-other")
+    ];
+    auto sink = new TuiRecordingSink;
+    app.uiMsg = new UiMessenger(sink);
+    auto port = new RecordingAgentRequestPort;
+    auto client = new ActorCommandClient(port, WeakAddress.init,
+            ActorCommandCallbacks.init, "model-test");
+    app.installActorCommandClient(client);
     SlashCommandRegistry reg;
     registerModelCommands(reg);
 
-    // Give the app a single model so `activeCodeModel()` works and
-    // selectModelByIndex can be exercised.
-    app.llmConf.codeModels = [
-        CodeModelConfig(server: ServerConfig.init, modelName: "gpt-test")
-    ];
-    app.llmConf.activeCodeModelIndex = 0;
+    // Listing only reads the immutable table plus the acknowledged selection.
+    assert(reg.execute(app, "/model") == AgentStatus.active);
+    assert(port.sent.length == 0, "listing must not submit a command");
+    assert(sink.lastNoticeBody.canFind("  0  gpt-test"), sink.lastNoticeBody);
+    assert(!sink.lastNoticeBody.canFind("[active]"),
+            "no acknowledged selection means no active marker");
 
-    // Non-numeric arg -> name-match branch. Unknown name -> error message, no
-    // agent_ deref.
-    assert(reg.execute(app, "/model nosuchmodel") == AgentStatus.active);
+    app.acknowledgeModelSelection(ModelSelectionSnapshot("agent-a", 1, "gpt-other"));
+    assert(reg.execute(app, "/model") == AgentStatus.active);
+    assert(sink.lastNoticeBody.canFind("  1  gpt-other [active]"), sink.lastNoticeBody);
+    assert(!sink.lastNoticeBody.canFind("gpt-test [active]"),
+            "the marker follows the acknowledged selection only");
+    assert(port.sent.length == 0);
 
-    // Numeric but out-of-range -> index branch error, no agent_ deref.
-    assert(reg.execute(app, "/model 99") == AgentStatus.active);
+    // A selector submits exactly one ChangeModel with the raw argument.
+    assert(reg.execute(app, "/model  gpt-other") == AgentStatus.active);
+    assert(port.sent.length == 1);
+    string requestId;
+    port.sent[0].match!((ChangeModel command) {
+        requestId = command.requestId;
+        assert(command.selector == "gpt-other");
+    }, (_) => assert(false));
+
+    // The correlated failure is the only source of the error text.
+    client.commandResult(CommandResult(requestId, CommandResultKind.failed,
+            "No model matches 'gpt-other'. Available models: [gpt-test]"));
+    assert(sink.lastNoticeBody == "error: No model matches 'gpt-other'. Available models: [gpt-test]",
+            sink.lastNoticeBody);
+
+    // A correlated switch publishes the acknowledged model and context.
+    assert(reg.execute(app, "/model 0") == AgentStatus.active);
+    port.sent[$ - 1].match!((ChangeModel command) {
+        requestId = command.requestId;
+    }, (_) => assert(false));
+    ModelChanged changed;
+    changed.requestId = requestId;
+    changed.oldModel = "gpt-other";
+    changed.selection = ModelSelectionSnapshot("agent-a", 0, "gpt-test");
+    changed.stats.contextMax = 40;
+    client.commandResult(CommandResult(requestId, CommandResultKind.succeeded));
+    assert(client.modelChanged(changed), "the matching ChangeModel waiter takes the event");
+    assert(sink.lastNoticeBody == "switched agent model: gpt-other -> gpt-test context: 40",
+            sink.lastNoticeBody);
 }

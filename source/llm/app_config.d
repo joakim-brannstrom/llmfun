@@ -11,6 +11,7 @@ import my.path;
 import colorlog : VerboseMode;
 
 import llm.config : RagDatabaseConfig, LlmConfig, EmbedConfig, RemoteEmbedConfig, TuiConfig;
+import llm.rag.access : OwnedRagAccess;
 import llm.rag.rag : RAG;
 
 struct UserConfig {
@@ -250,4 +251,10 @@ RAG createRag(LlmConfig conf, bool openSecondary = true) {
     }
 
     return null;
+}
+
+/// Adapt an existing raw RAG constructor into one complete caller-owned RAG access instance.
+OwnedRagAccess openRagOwner(LlmConfig conf, bool openSecondary = true) {
+    auto raw = createRag(conf, openSecondary);
+    return raw is null ? null : new OwnedRagAccess(raw);
 }

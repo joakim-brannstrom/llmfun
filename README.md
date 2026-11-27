@@ -89,6 +89,52 @@ create a configuration file. Omit `--tui` to select the UI automatically, or
 use `--gui` to require the graphical interface. See [CLI Commands](#cli-commands)
 for UI behavior.
 
+### Agent Runtime
+
+The `agent` command has one runtime with two invocation shapes. A shell host
+(`AppAgentActor`) owns the user interface, the global session metadata and the
+shutdown supervisor. A separate execution owner (`AgentActor`) owns the main
+agent, its prompt, tools, monitor, skills and stats, and it is the only writer
+of the assigned session. A normal invocation attaches the shell's view, and a
+prompt (`--prompt`) starts the one-shot entry instead. No runtime selector
+exists, so no environment variable changes this composition.
+
+Limits that apply:
+
+- `/plan` and `/code` run synchronous pipelines. The graph runs on the
+  invoking shell, so other input is refused with a notice while a pipeline is
+  displayed and the parked main view is restored after it closes; an exit
+  requested during the display is handled after the invocation returns.
+- A stop is cooperative. A model request or tool call that is already running is
+  not force killed; it finishes or reaches a safe point before the typed stop
+  acknowledgment. Killing the process instead is destructive and leaves that
+  owner's resources unconfirmed for the next start.
+- One unexpected failure of the execution owner is recovered by starting one
+  fresh owner from the configuration, the last acknowledged session and the
+  persistent corpus. The failed step is not replayed. A second unexpected
+  failure ends the process with a non-zero status instead of trying again.
+- The main view is a complete snapshot. View selection, snapshot acceptance and
+  pipeline start/fence/close are acknowledged controls: three attempts of 250 ms
+  each before a typed recovery state. Ordinary live updates are best effort -
+  the TUI mailbox holds 1000 messages and drops new messages from actor senders
+  (a non-actor sender waits for a slot) - so a dropped update is repaired by the
+  next complete snapshot and ordinary revisions need not be contiguous. When the
+  final view cannot be delivered, input stays gated in an explicit recovery
+  state while the run's execution and persistence outcomes are reported as they
+  happened.
+- The required-control retry window is accounting, not an SLA: a paused
+  continuation waits up to 750 ms of retries plus the measured snapshot build
+  and handoff. Scheduler, acknowledgment processing and UI application time are
+  outside that figure.
+- `--prompt` is synchronous to the caller: the process exits when the run
+  closes. stdout is that closed run's own console output (no recalled history
+  replay) and no dialogue/reasoning index worker starts, so a one-shot turn does
+  not feed the memory tiers. The assigned session is still recorded in the
+  global state file.
+- The `llm.agent` library exposes a synchronous `Agent.runToCompletion` API for
+  pipelines and `AgentPool`, and `AgentRunDriver` exposes the same run one step
+  at a time. The actor uses that driver and remains the only application entry.
+
 ### Supported Platforms and Build Prerequisites
 
 The quick start covers Ubuntu/Debian on Linux x86_64. On another distribution,
@@ -486,13 +532,15 @@ These parameters apply to all commands:
 
 ## Slash Commands
 
-When in interactive agent mode (`agent` command), the following slash commands are available:
+In the interactive `agent` command, the following slash commands are available (help order):
 
 | Command | Description |
 |---------|-------------|
 | *(bare query)* | Send a message to the agent |
 | `/help` | Show the help message with all slash commands |
 | `/quit`, `/q`, `/exit` | Exit the agent |
+| `/stop` | Stop the currently active query (cooperative, not a hard kill) |
+| `/continue`, `/c`, `/cont` | Resume the last query after an interrupted run |
 | `/compact` | Force compress the chat history (summarize older messages to save context space) |
 | `/sessions` | List chat sessions (index, id, title, preview) |
 | `/switch <n\|id\|title>` | Switch to another session |
@@ -500,8 +548,12 @@ When in interactive agent mode (`agent` command), the following slash commands a
 | `/rename <title>` | Rename the current session |
 | `/delete <n>` | Delete a session (repeat to confirm) |
 | `/clear` | Clear the current chat history |
-| `/plan <query>` | Run the plan pipeline (System Designer → Implementation Planner) |
-| `/code <query>` | Run the coder pipeline (Coder → Code Reviewer loop) |
+| `/model [index]` | List the available models, or select one by index |
+| `/plan <query>` | Run the plan pipeline (System Designer -> Implementation Planner) |
+| `/code <query>` | Run the coder pipeline (Coder <-> Code Reviewer loop) |
+| `/debug` | Toggle verbose debug output |
+| `/skills` | List available skills |
+| `/refresh-agent-md` | Force re-summarize `AGENTS.md` |
 
 ### Pipeline Commands
 
@@ -515,8 +567,9 @@ The agent persists chat history as sessions — one JSON file per session under 
 
 - Each session is `<dataDir>/chat/<id>.json` with header fields `title`, `createdAt`, `updatedAt`, and `messages`.
 - The session id is the filename (immutable), format `<YYYYMMDD-HHMMSS>-<4hex>` (e.g. `20260618-153045-a1b2`); renaming a session changes the header title only.
-- The active session id is persisted in `llmfun/data/state.json` (`activeChatSessionId`) and reopened on startup. One-shot mode (`-p`) appends to the last active session.
-- `/delete <n>` asks twice before deleting. Deleting the active session switches to the most recently updated remaining session.
+- The active session id is persisted in `llmfun/data/state.json` (`activeChatSessionId`) and reopened on startup. One-shot mode (`-p`) assigns the last active session as well.
+- A session change is staged: the target is loaded and activated before it replaces the current assignment, so a failed load or save keeps the current session and its file intact. A corrupt or unreadable session keeps its own path and bytes; the agent works in a distinct fresh session and reports the original as blocked when no fresh file can be created.
+- `/delete <n>` asks twice before deleting. Deleting the active session requires an idle agent with no pipeline display: the agent activates a distinct successor before it deletes the old file, and an unknown outcome keeps both files and reports the partial result instead of deleting anything. A restart never resumes an unfinished delete.
 - System-prompt entries are stripped from `messages` before saving; the prompt is re-set at startup.
 
 See `doc/sessions.md` for the full design and the `SessionStore` API.
@@ -946,7 +999,10 @@ The primary database is used for indexing and retrieval.
 ragPrimary:
   path: llmfun/data/rag.sqlite3
   description: Recent project source code, documentation and files added with tools loadFileToRAG, loadContentToRAG
+  inMemory: false
 ```
+
+Set `inMemory: true` to open the primary as SQLite `:memory:` for the process lifetime. The path then serves as a label/identity; no database file is created. The normal missing-directory fallback remains implicit when no local setup is present.
 
 #### Secondary Databases (`ragSecondary`)
 A collection of read-only databases organized by category.

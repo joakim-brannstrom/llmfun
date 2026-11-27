@@ -13,37 +13,135 @@ module llm.memory_tier;
 import logger = std.logger;
 import std.algorithm : filter, map;
 import std.datetime : Clock, Duration, dur;
+import std.exception : collectException;
 import std.file : exists, isFile, mkdirRecurse, readText, remove, rename;
 import std.path : stripExtension;
 import std.sumtype : match;
 
-import llm.config : LlmConfig, ensureMemoryTierDirs, memoryArchiveDir,
-    memoryLongDir, memoryShortDir;
-import llm.rag.rag : add, Document, Offset, Origin, RAG;
-import my.actor : ActorRef;
+import llm.config : LlmConfig, RagDatabaseConfig, ensureMemoryTierDirs,
+    memoryArchiveDir, memoryLongDir, memoryShortDir;
+import llm.rag.access : ExternalResourceOwner, OwnedRagAccess, RagAccess;
+import llm.rag.rag : Document, Offset, Origin;
+import my.actor : ActorRef, ExitMsg, WeakAddress, monitor;
 import my.path : AbsolutePath, Path;
 
 final class MemoryTierActor {
     private {
         LlmConfig llmConf_;
-        RAG rag_;
+        ActorRef self_;
+        RagAccess rag_;
+        OwnedRagAccess ownedRag_;
+        ExternalResourceOwner externalOwner_;
+        WeakAddress lifetimeObserver_;
     }
 
-    /// Owner/message pattern: the ctor stores config only - no I/O, no
-    /// sends (it runs on the caller's thread; the actor has no address yet).
-    this(LlmConfig llmConf, RAG rag) @safe nothrow {
-        llmConf_ = llmConf;
+    this(LlmConfig llmConf) @safe nothrow {
+        llmConf_ = ownedBootstrap(llmConf);
+    }
+
+    this(LlmConfig llmConf, ExternalResourceOwner externalOwner, WeakAddress lifetimeObserver) @safe nothrow {
+        this(llmConf);
+        externalOwner_ = externalOwner;
+        lifetimeObserver_ = lifetimeObserver;
+    }
+
+    /// Explicit single-threaded fixture seam. The fixture retains ownership.
+    this(LlmConfig llmConf, RagAccess rag) @safe nothrow {
+        this(llmConf);
         rag_ = rag;
     }
 
-    /// The first pass runs HERE, on the actor's own thread, and the
-    /// repeating tick is armed from here - so program startup latency is
-    /// unchanged.
+    private OwnedRagAccess delegate(LlmConfig) fixtureOpenRag_;
+
+    this(LlmConfig llmConf, OwnedRagAccess delegate(LlmConfig) fixtureOpenRag) @safe nothrow {
+        this(llmConf);
+        fixtureOpenRag_ = fixtureOpenRag;
+    }
+
+    private static LlmConfig ownedBootstrap(LlmConfig conf) @safe nothrow {
+        import std.algorithm : map;
+        import std.array : array;
+
+        conf.memoryArea = conf.memoryArea.map!(a => Path(a.toString.idup)).array;
+        conf.ragPrimary = RagDatabaseConfig(Path(conf.ragPrimary.path.toString.idup),
+                conf.ragPrimary.description.idup);
+        auto secondary = conf.ragSecondary.dup;
+        foreach (ref configs; secondary) {
+            configs = configs.dup;
+            foreach (ref db; configs)
+                db = RagDatabaseConfig(Path(db.path.toString.idup), db.description.idup);
+        }
+        conf.ragSecondary = secondary;
+        return conf;
+    }
+
+    private OwnedRagAccess openRagAccess() {
+        import llm.app_config : createRag;
+
+        version (unittest) {
+            if (fixtureOpenRag_ !is null)
+                return fixtureOpenRag_(llmConf_);
+        }
+        auto raw = createRag(llmConf_);
+        return raw is null ? null : new OwnedRagAccess(raw);
+    }
+
+    /// The actor opens, uses, and closes its RAG on its own execution path.
     void onSpawn(ActorRef self) {
-        runPass();
-        const interval = passInterval();
-        if (armsRepeatingTick(interval))
-            self.scheduleRepeating(interval, "runPass");
+        self_ = self;
+        if (externalOwner_ !is null && !lifetimeObserver_.empty)
+            monitor(lifetimeObserver_, self.address);
+        try {
+            if (!llmConf_.noMemory && rag_ is null) {
+                ownedRag_ = openRagAccess();
+                rag_ = ownedRag_;
+                if (externalOwner_ !is null && ownedRag_ !is null)
+                    externalOwner_.markOpen();
+            }
+            runPass();
+            const interval = passInterval();
+            if (armsRepeatingTick(interval))
+                self.scheduleRepeating(interval, "runPass");
+        } catch (Exception e) {
+            if (externalOwner_ is null)
+                throw e;
+            settleExternalOwner("memory tier startup failed: " ~ e.msg);
+            self_.forceShutdown();
+        }
+    }
+
+    private void closeOwnedRag() {
+        if (ownedRag_ is null)
+            return;
+        ownedRag_.close();
+        ownedRag_ = null;
+        rag_ = null;
+    }
+
+    private void settleExternalOwner(string operationError = null) {
+        if (externalOwner_ is null)
+            return;
+        try {
+            const error = externalOwner_.close(&closeOwnedRag, operationError);
+            if (error.length)
+                logger.errorf("memory tier cleanup failed: %s", error).collectException;
+        } catch (Exception e)
+            logger.errorf("memory tier cleanup accounting failed: %s", e.msg).collectException;
+    }
+
+    void onExit(ExitMsg _) {
+        scope (exit) {
+            if (!self_.address.empty)
+                self_.forceShutdown();
+        }
+        if (externalOwner_ !is null) {
+            settleExternalOwner();
+            return;
+        }
+        try
+            closeOwnedRag();
+        catch (Exception e)
+            logger.errorf("memory tier RAG close failed: %s", e.msg).collectException;
     }
 
     private bool armsRepeatingTick(Duration interval) const @safe nothrow {
@@ -57,44 +155,30 @@ final class MemoryTierActor {
             ? dur!"hours"(llmConf_.tierPassIntervalHours) : Duration.zero;
     }
 
-    // TODO: make this function nothrow
-    /// One full pass: the one-time flat-layout upgrade (self-no-op once no
-    /// flat *.md files remain), then reconcile -> promoteAged -> demoteAged.
-    /// Public for tests and for the periodic tick: the framework dispatches
-    /// the tick by this exact method name.
+    /// One full pass: upgrade, reconcile, promote, then demote. The public
+    /// method is also the repeating tick's dispatch target.
     void runPass() {
-        // Every phase below moves or writes memory files, so the tier
-        // structure must exist first: a pre-tier flat memory would otherwise
-        // fail its rename into a missing short/ or long/ dir. The pass runs at
-        // startup and on every tick, which makes the structure self-healing
-        // for every configured memory area.
-        ensureMemoryTierDirs(llmConf_.memoryArea);
-
-        if (rag_ is null || rag_.isPrimaryInMemory || llmConf_.noMemory)
-            return;
-        // The flat-layout upgrade completes BEFORE the phases touch
-        // the tier dirs - a just-adopted flat file is processed exactly once
-        // (adopted and indexed here, then seen by reconcile as a normal long/
-        // file). The upgrade self-no-ops once no flat *.md files remain, so
-        // periodic re-runs only pay a shallow dir scan - no firstPass flag.
-        // A failure is logged and skipped; a per-file failure is retried
-        // by the NEXT pass while the file remains flat (a one-shot flag would
-        // strand an unreachable flat file until restart).
         try {
-            upgradeFlatLayout();
+            ensureMemoryTierDirs(llmConf_.memoryArea);
+            if (rag_ is null || rag_.isPrimaryInMemory || llmConf_.noMemory)
+                return;
+            runPass(rag_);
+        } catch (Exception e) {
+            logger.warningf("memory tier pass setup failed: %s", e.msg);
+        }
+    }
+
+    private void runPass(RagAccess rag) {
+        try {
+            upgradeFlatLayout(rag);
         } catch (Exception e) {
             logger.warningf("memory tier flat-layout upgrade failed: %s", e.msg);
         }
-        // An exception escaping a phase must never kill the actor - the
-        // periodic tick is dispatched by name, so a thrown runPass would
-        // shutdown this actor silently (no onException hook here) and tier
-        // enforcement would stop until restart. mdFilesUnder deliberately
-        // does NOT swallow FileException: a failed tier scan must abort the
-        // reconcile phase BEFORE the purge removes anything, not degrade into an
-        // empty longFiles set (which would mass-remove memory sources).
+        // An exception escaping a phase must never kill the actor. A failed
+        // scan must abort reconcile before its purge, not look like empty disk.
         foreach (phase; [&reconcile, &promoteAged, &demoteAged]) {
             try {
-                phase();
+                phase(rag);
             } catch (Exception e) {
                 logger.warningf("memory tier pass failed: %s", e.msg);
             }
@@ -104,7 +188,7 @@ final class MemoryTierActor {
     /// Reconcile disk vs the RAG index: re-adds every long/ file,
     /// removes RAG memory entries whose topic is not in long/, removes
     /// stale long/ duplicates of short/ topics. Archive/ is never scanned.
-    private void reconcile() {
+    private void reconcile(RagAccess rag) {
         // Topic -> owning long/ file, across every memoryArea dir.
         // longFiles is the global membership set; longFilesByArea
         // keys the same data per area for the duplicate check.
@@ -119,17 +203,17 @@ final class MemoryTierActor {
 
         foreach (topic, f; longFiles) {
             try {
-                rag_.add(Document(Origin(f), readText(f), Offset.init), llmConf_.ragConfig);
+                rag.add(Document(Origin(f), readText(f), Offset.init), llmConf_.ragConfig);
             } catch (Exception e) {
                 logger.warningf("reconcile: failed to index memory '%s': %s", topic, e.msg);
             }
         }
 
-        foreach (src; rag_.db.getSources()) {
+        foreach (src; primarySources(rag)) {
             src.origin.match!((Path p) {
                 try {
                     if (isMemoryAreaPath(p) && topicOf(p) !in longFiles)
-                        rag_.db.removeSource(src.origin);
+                        rag.removeSource(src.origin);
                 } catch (Exception e) {
                     logger.warningf("reconcile: failed to remove stale memory source '%s': %s",
                         p, e.msg);
@@ -150,7 +234,7 @@ final class MemoryTierActor {
                 if (auto stale = topic in areaLongFiles) {
                     try {
                         remove(*stale);
-                        rag_.db.removeSource(Origin(*stale));
+                        rag.removeSource(Origin(*stale));
                         logger.infof("reconcile: memory '%s' exists in both tiers; the short-term copy wins",
                                 topic);
                     } catch (Exception e) {
@@ -165,7 +249,7 @@ final class MemoryTierActor {
     /// Promote aged short-term memories - RAG FIRST with the long/
     /// DESTINATION origin, then rename short/ -> long/. A step failure is
     /// logged and skipped; the next pass heals it.
-    private void promoteAged() {
+    private void promoteAged(RagAccess rag) {
         foreach (area; llmConf_.memoryArea) {
             foreach (f; mdFilesUnder(memoryShortDir(area))) {
                 const topic = topicOf(f);
@@ -173,7 +257,7 @@ final class MemoryTierActor {
                     if (ageOf(f) <= dur!"days"(llmConf_.shortTermDays))
                         continue;
 
-                    rag_.add(Document(Origin(memoryLongDir(area) ~ (topic ~ ".md")),
+                    rag.add(Document(Origin(memoryLongDir(area) ~ (topic ~ ".md")),
                             readText(f), Offset.init), llmConf_.ragConfig);
                     rename(f, memoryLongDir(area) ~ (topic ~ ".md"));
                     logger.infof("promoted memory '%s' to long-term", topic);
@@ -187,7 +271,7 @@ final class MemoryTierActor {
     /// Mirror image of promoteAged: RAG-remove FIRST, then rename
     /// long/ -> archive/. The file is never deleted - demotion is
     /// write-once cold storage.
-    private void demoteAged() {
+    private void demoteAged(RagAccess rag) {
         foreach (area; llmConf_.memoryArea) {
             foreach (f; mdFilesUnder(memoryLongDir(area))) {
                 const topic = topicOf(f);
@@ -195,7 +279,7 @@ final class MemoryTierActor {
                     if (ageOf(f) <= dur!"days"(llmConf_.longTermDays))
                         continue;
 
-                    rag_.db.removeSource(Origin(f));
+                    rag.removeSource(Origin(f));
                     rename(f, memoryArchiveDir(area) ~ (topic ~ ".md"));
                     logger.infof("demoted memory '%s' to archive", topic);
                 } catch (Exception e) {
@@ -207,13 +291,13 @@ final class MemoryTierActor {
 
     // TODO: make this function nothrow
     /// One-time adoption of pre-tier flat memories: `*.md`.
-    private void upgradeFlatLayout() {
+    private void upgradeFlatLayout(RagAccess rag) {
         foreach (area; llmConf_.memoryArea) {
             foreach (f; mdFilesUnder(area)) {
                 const topic = topicOf(f);
                 try {
                     // Retire a pre-tier index of this file
-                    rag_.db.removeSource(Origin(f));
+                    rag.removeSource(Origin(f));
 
                     const toShort = ageOf(f) <= dur!"days"(llmConf_.shortTermDays);
                     const dest = toShort ? memoryShortDir(area) ~ (
@@ -232,7 +316,7 @@ final class MemoryTierActor {
                     if (!toShort) {
                         // Destination-origin rule: the indexed origin is
                         // the long/ DESTINATION path.
-                        rag_.add(Document(Origin(dest), readText(dest),
+                        rag.add(Document(Origin(dest), readText(dest),
                                 Offset.init), llmConf_.ragConfig);
                     }
                     logger.infof("adopted pre-tier memory '%s' into %s", topic,
@@ -258,6 +342,17 @@ final class MemoryTierActor {
         }
         return false;
     }
+}
+
+private auto primarySources(RagAccess rag) {
+    import std.array : appender;
+    import llm.rag.database : Source;
+
+    auto result = appender!(Source[])();
+    foreach (database; rag.getSources())
+        if (database.isPrimary)
+            result.put(database.sources);
+    return result.data;
 }
 
 /// Basename minus the `.md` extension: the memory topic of a tier file.
@@ -302,7 +397,9 @@ version (unittest) {
     import std.file : getTimes, mkdirRecurse, setTimes, write;
     import std.path : absolutePath;
 
-    import llm.config : RagDatabaseConfig;
+    import llm.common.embedder : Embedder;
+    import llm.config : RagConfig, RagDatabaseConfig;
+    import llm.rag.rag : add, RAG;
     import llm.test_util : TestArea, TestEmbedder, testArea;
 
     private SysTime makeOld(Path f, long days) @safe {
@@ -313,25 +410,17 @@ version (unittest) {
         return modifiedTime;
     }
 
-    /// A tier fixture: tier dirs under a private temp area, a real file-backed
-    /// RAG over them, and the actor wired to both. The RAG is registered in
-    /// the TestArea so cleanup destroys it before the dir is removed
-    /// (d2sqlite3's debug build asserts in the GC finalizer otherwise).
+    /// Explicit single-threaded access for the existing actor tests.
     private struct TierFixture {
-        // Points at the caller's TestArea: a by-value copy would make addRag
-        // register the RAG in the fixture's copy only, so the test's
-        // scope(exit) testDir.cleanup() would see an empty rags list and leave
-        // the RAG (and its sqlite statements) to the GC finalizer, which
-        // aborts the test binary (d2sqlite3 ensureNotInGC).
-        TestArea* testDir;
         Path area;
         LlmConfig conf;
-        RAG rag;
+        Embedder embedder;
+        RagDatabaseConfig ragDb;
+        OwnedRagAccess access;
         MemoryTierActor actor;
 
         this(ref TestArea testDir_, uint shortTermDays = 7, uint longTermDays = 100,
                 bool inMemoryRag = false, bool createTierDirs = true) {
-            testDir = &testDir_;
             area = testDir_ ~ "memory";
             mkdirRecurse(area.toString);
             if (createTierDirs)
@@ -344,20 +433,62 @@ version (unittest) {
             conf.longTermDays = longTermDays;
             conf.tierPassIntervalHours = 0;
 
-            // A nonexistent primary dir makes openDatabase fall back to an
-            // in-memory RAG (isPrimaryInMemory true) - the gating fixture.
-            rag = new RAG(new TestEmbedder(), RagDatabaseConfig(inMemoryRag
-                    ? Path("/nonexistent_dir/x.db") : area ~ "rag.sqlite3", "test rag"), null);
-            testDir.addRag(rag);
-            actor = new MemoryTierActor(conf, rag);
+            // A nonexistent primary dir selects the deliberate in-memory gate.
+            embedder = new TestEmbedder();
+            ragDb = RagDatabaseConfig(inMemoryRag
+                    ? Path("/nonexistent_dir/x.db") : area ~ "rag.sqlite3", "test rag");
+            access = new OwnedRagAccess(new RAG(embedder, ragDb, null, conf.ragConfig));
+            actor = new MemoryTierActor(conf, access);
         }
 
-        void cleanup() {
-            try {
-                rag.destroy;
-            } catch (Exception) {
+        ~this() {
+            close();
+        }
+
+        void close() {
+            if (access !is null) {
+                try
+                    access.close();
+                catch (Exception e)
+                    logger.errorf("fixture RAG close failed: %s", e.msg).collectException;
+                access = null;
             }
-            testDir.cleanup();
+        }
+
+        private auto openFixtureRag() {
+            return new RAG(embedder, ragDb, null, conf.ragConfig);
+        }
+
+        OwnedRagAccess openAccess() {
+            return new OwnedRagAccess(openFixtureRag());
+        }
+
+        auto sources() {
+            auto rag = openFixtureRag();
+            scope (exit)
+                rag.destroy();
+            return rag.db.getSources();
+        }
+
+        bool isPrimaryInMemory() {
+            auto rag = openFixtureRag();
+            scope (exit)
+                rag.destroy();
+            return rag.isPrimaryInMemory;
+        }
+
+        void add(Document doc, RagConfig ragCfg) {
+            auto rag = openFixtureRag();
+            scope (exit)
+                rag.destroy();
+            rag.add(doc, ragCfg);
+        }
+
+        void removeSource(Origin origin) {
+            auto rag = openFixtureRag();
+            scope (exit)
+                rag.destroy();
+            rag.removeSource(origin);
         }
 
         /// Write a memory file into the `tier` subdir (short/long/archive).
@@ -400,7 +531,7 @@ unittest {
     assert(!fx.memFile("short", "alpha").exists, "source file must be renamed away");
     assert(readText(fx.memFile("long", "alpha")) == content, "content must survive");
     // The RAG entry's origin is the long/ DESTINATION path.
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
         assert(p == AbsolutePath(fx.memFile("long", "alpha")),
@@ -429,9 +560,9 @@ unittest {
     assert(readText(fx.memFile("archive", "beta")) == content, "content must survive");
     // The demoted content is unreachable - no RAG entry remains, and
     // the archive is never re-indexed by the next pass.
-    assert(fx.rag.db.getSources.length == 0, "the demoted RAG source must be gone");
+    assert(fx.sources().length == 0, "the demoted RAG source must be gone");
     fx.actor.runPass(); // a rerun never resurrects it
-    assert(fx.rag.db.getSources.length == 0);
+    assert(fx.sources().length == 0);
 }
 
 @("reconcile: re-adds every long/ file; same-state re-add is a no-op")
@@ -444,9 +575,9 @@ unittest {
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
 
     fx.actor.runPass();
-    assert(fx.rag.db.getSources.length == 1, "missing long/ file must get indexed");
+    assert(fx.sources().length == 1, "missing long/ file must get indexed");
     fx.actor.runPass(); // same-state re-add: per-origin dedup makes this a no-op
-    assert(fx.rag.db.getSources.length == 1, "same-state re-add must not add a source");
+    assert(fx.sources().length == 1, "same-state re-add must not add a source");
 }
 
 @("reconcile: removes RAG memory entries whose topic is not in long/, incl. after a simulated demotion crash; non-memory origins untouched")
@@ -461,7 +592,7 @@ unittest {
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
 
     fx.actor.runPass();
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
 
     // Simulate a demotion crash after removeSource, before rename: the long/
     // file moves to archive/ while the RAG entry stays.
@@ -470,12 +601,12 @@ unittest {
     // A non-memory origin (a project file outside the memory areas) must
     // stay untouched.
     immutable foreignOrigin = Origin(Path("/etc/llmfun/foreign.md"));
-    fx.rag.add(Document(foreignOrigin, "project content that is long enough " ~ "to chunk: a b c d e f g h",
+    fx.add(Document(foreignOrigin, "project content that is long enough " ~ "to chunk: a b c d e f g h",
             Offset.init), fx.conf.ragConfig);
 
     fx.actor.runPass();
 
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1,
             "the stale memory entry must be removed, " ~ "got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
@@ -494,7 +625,7 @@ unittest {
     fx.writeMem("long", "eps", "OLD long-term content that is long enough to chunk "
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
     fx.actor.runPass(); // index the long-term copy first
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
 
     fx.writeMem("short", "eps", "FRESH short-term content that is long enough to chunk "
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
@@ -503,7 +634,7 @@ unittest {
 
     assert(!fx.memFile("long", "eps").exists, "the stale long/ file must be removed");
     assert(fx.memFile("short", "eps").exists, "the fresh short/ copy wins");
-    assert(fx.rag.db.getSources.length == 0, "the stale long-term RAG source must be removed");
+    assert(fx.sources().length == 0, "the stale long-term RAG source must be removed");
 }
 
 @("gating: the pass is a no-op when rag is null, isPrimaryInMemory, or noMemory")
@@ -521,7 +652,7 @@ unittest {
     assert(fxNull.memFile("short", "omega").exists, "a null RAG must change nothing");
 
     // isPrimaryInMemory: the gating fixture's RAG is in-memory primary.
-    assert(fxNull.rag.isPrimaryInMemory, "fixture RAG must be in-memory primary");
+    assert(fxNull.isPrimaryInMemory, "fixture RAG must be in-memory primary");
     fxNull.actor.runPass();
     assert(fxNull.memFile("short", "omega").exists, "an in-memory primary RAG must change nothing");
 
@@ -534,14 +665,14 @@ unittest {
     // the copy handed to a dedicated actor (the fixture's actor is ungated).
     LlmConfig noMemConf = fxNoMem.conf;
     noMemConf.noMemory = true;
-    auto actorNoMem = new MemoryTierActor(noMemConf, fxNoMem.rag);
+    auto actorNoMem = new MemoryTierActor(noMemConf, fxNoMem.access);
     scope (exit)
         actorNoMem.destroy;
     fxNoMem.writeMem("short", "sigma", content);
     makeOld(fxNoMem.memFile("short", "sigma"), fxNoMem.conf.shortTermDays + 1);
     actorNoMem.runPass();
     assert(fxNoMem.memFile("short", "sigma").exists, "noMemory must gate the whole pass");
-    assert(fxNoMem.rag.db.getSources.length == 0, "nothing may be indexed");
+    assert(fxNoMem.sources().length == 0, "nothing may be indexed");
 }
 
 @("runPass never throws when a tier dir is unreadable")
@@ -579,7 +710,7 @@ unittest {
 
     LlmConfig sixHours = fx.conf;
     sixHours.tierPassIntervalHours = 6;
-    auto actor6 = new MemoryTierActor(sixHours, fx.rag);
+    auto actor6 = new MemoryTierActor(sixHours, fx.access);
     scope (exit)
         actor6.destroy;
     assert(actor6.passInterval == dur!"hours"(6),
@@ -605,9 +736,8 @@ unittest {
 
     // Crash state: the RAG entry was added with the long/ DESTINATION
     // origin, the rename never happened.
-    fx.rag.add(Document(Origin(fx.memFile("long", "zeta")), content,
-            Offset.init), fx.conf.ragConfig);
-    assert(fx.rag.db.getSources.length == 1);
+    fx.add(Document(Origin(fx.memFile("long", "zeta")), content, Offset.init), fx.conf.ragConfig);
+    assert(fx.sources().length == 1);
 
     fx.actor.runPass();
 
@@ -616,7 +746,7 @@ unittest {
     // permanently stale entry survives.
     assert(fx.memFile("long", "zeta").exists, "the promoted file must exist");
     assert(!fx.memFile("short", "zeta").exists, "the source file must be renamed away");
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
         assert(p == AbsolutePath(fx.memFile("long", "zeta")),
@@ -653,12 +783,12 @@ unittest {
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
 
     fx.actor.runPass(); // index the long-term copy first (file is still fresh)
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
 
     // Crash state: the RAG source was removed, the rename to
     // archive/ never happened - the long/ file is unindexed.
-    fx.rag.db.removeSource(Origin(fx.memFile("long", "theta")));
-    assert(fx.rag.db.getSources.length == 0);
+    fx.removeSource(Origin(fx.memFile("long", "theta")));
+    assert(fx.sources().length == 0);
 
     // Now age it: the heal rerun must both re-add and re-demote.
     makeOld(fx.memFile("long", "theta"), fx.conf.longTermDays + 1);
@@ -667,7 +797,7 @@ unittest {
     // The re-add heals the long/ file; the rerun re-demotes it.
     assert(!fx.memFile("long", "theta").exists, "the rerun re-demoted the long/ file");
     assert(fx.memFile("archive", "theta").exists, "demotion must rename, never delete");
-    assert(fx.rag.db.getSources.length == 0, "the re-added source is demoted again");
+    assert(fx.sources().length == 0, "the re-added source is demoted again");
 }
 
 @("crash_row4_demotion_after_rename_heals_via_i2")
@@ -679,21 +809,21 @@ unittest {
     fx.writeMem("long", "iota", "long-term memory content that is long enough to chunk "
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
     fx.actor.runPass(); // index the long-term copy first (file is still fresh)
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
     makeOld(fx.memFile("long", "iota"), fx.conf.longTermDays + 1);
 
     // Crash state: the rename happened, the long/ file lives in
     // archive/ while the RAG entry still points at the long/ path.
     rename(fx.memFile("long", "iota"), fx.memFile("archive", "iota"));
-    assert(fx.rag.db.getSources.length == 1, "the stale entry survives the crash window");
+    assert(fx.sources().length == 1, "the stale entry survives the crash window");
 
     fx.actor.runPass();
 
     // The purge: the predicate is "topic not in long/".
-    assert(fx.rag.db.getSources.length == 0, "the stale entry must be removed");
+    assert(fx.sources().length == 0, "the stale entry must be removed");
     assert(fx.memFile("archive", "iota").exists, "the archive file is untouched");
     fx.actor.runPass(); // the heal is idempotent
-    assert(fx.rag.db.getSources.length == 0);
+    assert(fx.sources().length == 0);
 }
 
 @("crash_row7_actor_death_mid_pass_rerun_completes")
@@ -713,27 +843,26 @@ unittest {
     // the long/ destination origin, rename not done.
     fx.writeMem("short", "kappa", content);
     makeOld(fx.memFile("short", "kappa"), fx.conf.shortTermDays + 1);
-    fx.rag.add(Document(Origin(fx.memFile("long", "kappa")), content,
-            Offset.init), fx.conf.ragConfig);
+    fx.add(Document(Origin(fx.memFile("long", "kappa")), content, Offset.init), fx.conf.ragConfig);
 
     // Demote-side partial state: an indexed long/ file whose
     // RAG source is already gone (removeSource done, rename not).
     fx.writeMem("long", "lambda", "long-term memory content that is long enough to chunk "
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
     makeOld(fx.memFile("long", "lambda"), fx.conf.longTermDays + 1);
-    fx.rag.add(Document(Origin(fx.memFile("long", "lambda")),
+    fx.add(Document(Origin(fx.memFile("long", "lambda")),
             readText(fx.memFile("long", "lambda")), Offset.init), fx.conf.ragConfig);
-    fx.rag.db.removeSource(Origin(fx.memFile("long", "lambda")));
-    assert(fx.rag.db.getSources.length == 1, "only kappa's entry remains");
+    fx.removeSource(Origin(fx.memFile("long", "lambda")));
+    assert(fx.sources().length == 1, "only kappa's entry remains");
 
     // Reconcile-side partial state: a stale RAG entry whose
     // topic file already lives in archive/.
     fx.writeMem("long", "mu", "long-term memory content that is long enough to chunk "
             ~ "into several pieces for the RAG indexer: a b c d e f g h");
-    fx.rag.add(Document(Origin(fx.memFile("long", "mu")),
+    fx.add(Document(Origin(fx.memFile("long", "mu")),
             readText(fx.memFile("long", "mu")), Offset.init), fx.conf.ragConfig);
     rename(fx.memFile("long", "mu"), fx.memFile("archive", "mu"));
-    assert(fx.rag.db.getSources.length == 2, "kappa + lambda + mu entries expected");
+    assert(fx.sources().length == 2, "kappa + lambda + mu entries expected");
 
     fx.actor.runPass();
 
@@ -745,9 +874,9 @@ unittest {
     assert(fx.memFile("archive", "lambda").exists, "lambda must land in archive/");
     assert(!fx.memFile("long", "mu").exists, "mu's long/ file was renamed away");
     assert(fx.memFile("archive", "mu").exists, "mu's archive file is untouched");
-    assert(fx.rag.db.getSources.length == 1, "only kappa's long/ entry remains");
+    assert(fx.sources().length == 1, "only kappa's long/ entry remains");
     fx.actor.runPass(); // the healed state is stable under rerun
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
 }
 
 @("periodic_pass_promotes_after_startup_write")
@@ -765,7 +894,7 @@ unittest {
     // The startup pass: a freshly written memory is too young to promote.
     fx.actor.runPass();
     assert(fx.memFile("short", "nu").exists, "too young: still short-term");
-    assert(fx.rag.db.getSources.length == 0, "too young: not indexed yet");
+    assert(fx.sources().length == 0, "too young: not indexed yet");
 
     // A later periodic pass: the same actor object, no process restart.
     makeOld(fx.memFile("short", "nu"), fx.conf.shortTermDays + 1);
@@ -774,7 +903,7 @@ unittest {
     assert(!fx.memFile("short", "nu").exists, "the aged file must be renamed away");
     assert(fx.memFile("long", "nu").exists, "the memory must be promoted");
     assert(readText(fx.memFile("long", "nu")) == content, "content must survive");
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
         assert(p == AbsolutePath(fx.memFile("long", "nu")),
@@ -796,7 +925,7 @@ unittest {
 
     LlmConfig sixHours = fx.conf;
     sixHours.tierPassIntervalHours = 6;
-    auto actor6 = new MemoryTierActor(sixHours, fx.rag);
+    auto actor6 = new MemoryTierActor(sixHours, fx.access);
     scope (exit)
         actor6.destroy;
     assert(actor6.armsRepeatingTick(actor6.passInterval()), "an interval > 0 must arm the tick");
@@ -807,16 +936,13 @@ unittest {
 
 @("no_tui_messages_during_pass: the actor carries no TUI send hook")
 unittest {
-    // Structural: the ctor takes only the config and the RAG, and no TUI
-    // channel or send delegate exists anywhere on the type. A delegate param
-    // would not accept RAG.init (a null class reference), and the negative
-    // case pins the exact arity - no extra defaulted params.
+    // Null handles prove construction performs no resource access: a raw RAG is
+    // not an actor constructor argument.
     static assert(!__traits(hasMember, MemoryTierActor, "sendChatMessage"),
             "the actor must not carry a TUI send hook");
-    static assert(is(typeof(new MemoryTierActor(LlmConfig(), RAG.init))),
-            "the ctor must take only the config and the RAG");
-    static assert(!is(typeof(new MemoryTierActor(LlmConfig(), RAG.init, 0))),
-            "no ctor params beyond the config and the RAG");
+    static assert(is(typeof(new MemoryTierActor(LlmConfig()))));
+    static assert(is(typeof(new MemoryTierActor(LlmConfig(), cast(RagAccess) null))));
+    static assert(!is(typeof(new MemoryTierActor(LlmConfig(), RAG.init))));
 
     // Deliberate smoke test: a full pass with nothing TUI-wired completes -
     // everything it emits goes to the logger only.
@@ -842,7 +968,7 @@ unittest {
     assert(!fx.flatFile("omega").exists, "the flat file must be moved away");
     assert(fx.memFile("short", "omega").exists, "a fresh flat file must land in short/");
     assert(readText(fx.memFile("short", "omega")) == content, "content must survive");
-    assert(fx.rag.db.getSources.length == 0, "a fresh adoption stays disk-only");
+    assert(fx.sources().length == 0, "a fresh adoption stays disk-only");
 }
 
 @(
@@ -864,7 +990,7 @@ unittest {
     assert(!fx.flatFile("theta").exists, "the flat file must be moved away");
     assert(fx.memFile("long", "theta").exists, "an aged flat file must land in long/");
     assert(readText(fx.memFile("long", "theta")) == content, "content must survive");
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
         assert(p == AbsolutePath(fx.memFile("long", "theta")),
@@ -886,8 +1012,8 @@ unittest {
     makeOld(fx.flatFile("kappa"), fx.conf.shortTermDays + 1);
     // Pre-tier state: the flat file was indexed at write time under its flat
     // path.
-    fx.rag.add(Document(Origin(fx.flatFile("kappa")), content, Offset.init), fx.conf.ragConfig);
-    assert(fx.rag.db.getSources.length == 1);
+    fx.add(Document(Origin(fx.flatFile("kappa")), content, Offset.init), fx.conf.ragConfig);
+    assert(fx.sources().length == 1);
 
     fx.actor.runPass(); // ONE pass: upgrade -> reconcile -> promote -> demote
 
@@ -896,7 +1022,7 @@ unittest {
     // had nothing stale to purge - the upgrade ran FIRST.
     assert(fx.memFile("long", "kappa").exists, "the flat file must be adopted");
     assert(!fx.flatFile("kappa").exists, "the flat path must be renamed away");
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1,
             "the superseded pre-tier entry must be retired, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
@@ -905,7 +1031,7 @@ unittest {
     }, (_) { assert(false, "origin must be a Path"); });
     assert(!fx.memFile("archive", "kappa").exists, "archive must be untouched");
     fx.actor.runPass(); // the healed state is stable under rerun (idempotent)
-    assert(fx.rag.db.getSources.length == 1);
+    assert(fx.sources().length == 1);
     assert(fx.memFile("long", "kappa").exists);
 }
 
@@ -929,7 +1055,7 @@ unittest {
 
     assert(fx.memFile("short", "moves").exists, "the other flat file must still adopt");
     assert(fx.flatFile("stuck").exists, "the failed file stays flat for the next pass to retry");
-    assert(fx.rag.db.getSources.length == 0, "nothing may be indexed");
+    assert(fx.sources().length == 0, "nothing may be indexed");
 }
 
 @("runPass never throws when the flat-layout upgrade scan fails (unreadable area dir)")
@@ -968,7 +1094,7 @@ unittest {
 
     LlmConfig conf = fx.conf;
     conf.memoryArea = [fx.area, secondArea];
-    auto actor = new MemoryTierActor(conf, fx.rag);
+    auto actor = new MemoryTierActor(conf, fx.access);
     scope (exit)
         actor.destroy;
 
@@ -989,10 +1115,199 @@ unittest {
     assert(!exists(fx.flatFile("omega")), "the adopted flat file must be renamed away");
     assert(exists(secondArea ~ "long" ~ "theta.md"), "an aged flat memory adopts into long/");
     assert(readText(secondArea ~ "long" ~ "theta.md") == agedContent, "content must survive");
-    auto sources = fx.rag.db.getSources;
+    auto sources = fx.sources();
     assert(sources.length == 1, "exactly one RAG source expected, got " ~ sources.length.to!string);
     sources[0].origin.match!((Path p) {
         assert(p == AbsolutePath(secondArea ~ "long" ~ "theta.md"),
             "the indexed origin must be the long/ destination, got " ~ p.toString);
     }, (_) { assert(false, "origin must be a Path"); });
+}
+
+@("owner-local file-backed RAGs observe committed long-term indexing changes")
+unittest {
+    auto testDir = testArea("fresh_rag_paths");
+    scope (exit)
+        testDir.cleanup();
+    auto fx = TierFixture(testDir);
+    immutable content = "long-term content that is long enough to chunk into several RAG pieces: a b c d e f g";
+    fx.writeMem("long", "persistent", content);
+
+    fx.actor.runPass();
+    assert(fx.sources().length == 1);
+    auto secondAccess = fx.openAccess();
+    auto second = new MemoryTierActor(fx.conf, secondAccess);
+    second.runPass(); // a foreign in-memory reset cannot erase the longer record
+    secondAccess.close();
+    assert(readText(fx.memFile("long", "persistent")) == content);
+    assert(fx.sources().length == 1);
+
+    fx.removeSource(Origin(fx.memFile("long", "persistent")));
+    assert(fx.sources().length == 0);
+    auto thirdAccess = fx.openAccess();
+    auto third = new MemoryTierActor(fx.conf, thirdAccess);
+    third.runPass(); // one TestEmbedder still serves three sequential owners
+    thirdAccess.close();
+    assert(fx.sources().length == 1);
+}
+
+@("null execution handles and deeply owned configuration are safe")
+unittest {
+    auto testDir = testArea("tier_null_config");
+    scope (exit)
+        testDir.cleanup();
+    auto area = testDir ~ "memory";
+    auto originalArea = area.toString;
+    auto description = "isolated RAG".idup;
+    LlmConfig conf;
+    conf.memoryArea = [area];
+    conf.tierPassIntervalHours = 6;
+    conf.ragPrimary = RagDatabaseConfig(testDir ~ "memory.sqlite3", description);
+    auto actor = new MemoryTierActor(conf);
+    auto isolated = actor;
+    assert(isolated.llmConf_.memoryArea[0].toString == originalArea);
+    assert(isolated.llmConf_.memoryArea[0].toString.ptr != originalArea.ptr);
+    assert(isolated.llmConf_.ragPrimary.description == description);
+    assert(isolated.llmConf_.ragPrimary.description.ptr != description.ptr);
+    assert(isolated.passInterval == dur!"hours"(6));
+
+    auto noResource = new MemoryTierActor(conf);
+    noResource.runPass();
+    assert(exists(memoryShortDir(area)));
+}
+
+version (unittest) {
+    import my.actor : ExitReason, WeakAddress, dynSend, makeSystem, monitor,
+        scopedActor, sendExit;
+    import my.actor.system_msg : DownMsg;
+
+    private struct TierLifecycleEvent {
+        string phase;
+        int ownerId;
+        size_t sourceCount;
+    }
+
+    private final class TierTerminationObserver {
+        private int ownerId_;
+        private WeakAddress output_;
+
+        this(int ownerId, WeakAddress output) {
+            ownerId_ = ownerId;
+            output_ = output;
+        }
+
+        void onDownMessage(DownMsg _) {
+            dynSend(output_, "tierLifecycle", TierLifecycleEvent("terminated", ownerId_));
+        }
+
+        void ping() {
+        }
+    }
+
+    private final class TierObservedRag : RAG {
+        private int ownerId_;
+        private bool closed_;
+        private WeakAddress output_;
+
+        this(int ownerId, WeakAddress output, RagDatabaseConfig primary, TestEmbedder embedder) {
+            super(embedder, primary, null);
+            ownerId_ = ownerId;
+            output_ = output;
+        }
+
+        override void destroy() @trusted {
+            if (closed_)
+                return;
+            size_t sourceCount;
+            foreach (database; getSources())
+                if (database.isPrimary)
+                    sourceCount += database.sources.length;
+            super.destroy();
+            closed_ = true;
+            dynSend(output_, "tierLifecycle", TierLifecycleEvent("closed", ownerId_, sourceCount));
+        }
+    }
+
+    private final class TierOwnerFactory {
+        private WeakAddress output_;
+        private int nextOwnerId_;
+        private TestEmbedder[] createdEmbedders;
+
+        this(WeakAddress output) {
+            output_ = output;
+        }
+
+        size_t ownerCount() {
+            return nextOwnerId_;
+        }
+
+        OwnedRagAccess open(LlmConfig conf) {
+            const ownerId = ++nextOwnerId_;
+            auto embedder = new TestEmbedder;
+            createdEmbedders ~= embedder;
+            dynSend(output_, "tierLifecycle", TierLifecycleEvent("opened", ownerId));
+            return new OwnedRagAccess(new TierObservedRag(ownerId, output_,
+                    conf.ragPrimary, embedder));
+        }
+    }
+}
+
+@("real MemoryTierActor shutdown closes independently created execution owners")
+unittest {
+    auto testDir = testArea("tier_actor_lifecycle");
+    scope (exit)
+        testDir.cleanup();
+    auto area = testDir ~ "memory";
+    LlmConfig conf;
+    conf.memoryArea = [area];
+    conf.ragPrimary = RagDatabaseConfig(testDir ~ "tier_shared.sqlite3", "actor lifecycle primary");
+    conf.tierPassIntervalHours = 0;
+    ensureMemoryTierDirs(conf.memoryArea);
+    write((memoryLongDir(area) ~ "persistent.md").toString,
+            "long-term memory content substantial enough for several chunks: a b c d e f g h i");
+
+    auto sys = makeSystem();
+    scope (exit)
+        sys.shutdown();
+    auto supervisor = scopedActor;
+    auto factory = new TierOwnerFactory(supervisor.address());
+
+    TierLifecycleEvent event;
+    auto observer = sys.spawn!TierTerminationObserver(1, supervisor.address());
+    auto first = sys.spawn!MemoryTierActor(conf, &factory.open);
+    monitor(observer.weakRef, first.weakRef);
+    sendExit(first, ExitReason.userShutdown);
+    bool received = supervisor.receiveTimeout(5.dur!"seconds", (TierLifecycleEvent value) {
+        event = value;
+    });
+    assert(received && event.phase == "opened" && event.ownerId == 1);
+    received = supervisor.receiveTimeout(5.dur!"seconds", (TierLifecycleEvent value) {
+        event = value;
+    });
+    assert(received && event.phase == "closed" && event.ownerId == 1,
+            "the real onExit hook must close the actor-owned RAG");
+    assert(event.sourceCount == 1,
+            "the first execution owner must index the shared file-backed corpus");
+    received = supervisor.receiveTimeout(5.dur!"seconds", (TierLifecycleEvent value) {
+        event = value;
+    });
+    assert(received && event.phase == "terminated" && event.ownerId == 1,
+            "userShutdown must terminate the actor after onExit cleanup");
+
+    auto second = sys.spawn!MemoryTierActor(conf, &factory.open);
+    received = supervisor.receiveTimeout(5.dur!"seconds", (TierLifecycleEvent value) {
+        event = value;
+    });
+    assert(received && event.phase == "opened" && event.ownerId == 2);
+    sendExit(second, ExitReason.kill);
+    received = supervisor.receiveTimeout(5.dur!"seconds", (TierLifecycleEvent value) {
+        event = value;
+    });
+    assert(received && event.phase == "closed" && event.ownerId == 2,
+            "each actor must close its own owner exactly once");
+    assert(event.sourceCount == 1,
+            "a second complete owner must observe the first owner's committed indexing");
+    assert(factory.ownerCount == 2);
+    assert(factory.createdEmbedders.length == 2);
+    assert(factory.createdEmbedders[0]!is factory.createdEmbedders[1],
+            "distinct actor owners must never reuse one embedder");
 }

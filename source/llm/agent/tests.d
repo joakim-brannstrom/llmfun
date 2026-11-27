@@ -453,6 +453,213 @@ version (unittest) {
     }
 }
 
+version (unittest) {
+    import llm.agent.run_driver : AgentRunDriver;
+    import llm.summary_agent : SummaryAgent;
+
+    private final class TranscriptRunAgent : Agent {
+        ProcessResult[] canned;
+        size_t served;
+        size_t taskDoneAt = size_t.max;
+        size_t compressionRequestAt = size_t.max;
+        size_t compressionCalls;
+        string[] events;
+
+        this(string name, LlmConfig conf) {
+            super(name, conf, null, null);
+        }
+
+        override ProcessResult process(bool delegate() interrupt) @trusted nothrow {
+            import std.conv : text;
+
+            assert(served < canned.length, "the driver requested an unconfigured result");
+            auto next = canned[served++];
+            try {
+                events ~= "process:" ~ next.status.text;
+                if (served == taskDoneAt)
+                    toolContext.taskDone("finished");
+                if (served == compressionRequestAt) {
+                    toolContext.agentRequestCompression("remember");
+                    events ~= "request-compression";
+                }
+            } catch (Exception e) {
+                assert(0, e.msg);
+            }
+            return next;
+        }
+
+        override SummaryAgent.CompressResult compress(double threshold = 0.9,
+                bool force = false, SummaryAgent.ProgressCallback callback = null) {
+            compressionCalls++;
+            events ~= force ? "compress:force" : "compress:auto";
+            if (callback !is null)
+                callback(1, 1, "fixture");
+            return SummaryAgent.CompressResult.init;
+        }
+    }
+
+    private struct RunScenario {
+        string name;
+        ProcessResult[] canned;
+        ProcessResult.Status expectedStatus;
+        size_t expectedServed;
+        size_t expectedCompressions;
+        size_t taskDoneAt = size_t.max;
+        size_t compressionRequestAt = size_t.max;
+        bool interruptAfterObservation;
+        bool disableRecovery;
+        bool pendingVision;
+    }
+
+    private ProcessResult cannedResult(ProcessResult.Status status, bool hasToolCall = false) {
+        return ProcessResult(status: status, hasToolCall: hasToolCall);
+    }
+
+    private ProcessResult[] repeatedResults(ProcessResult.Status status,
+            size_t count, bool hasToolCall = false) {
+        ProcessResult[] results;
+        foreach (_; 0 .. count)
+            results ~= cannedResult(status, hasToolCall);
+        return results;
+    }
+
+    private struct RunTranscript {
+        ProcessResult.Status finalStatus;
+        bool finalHasToolCall;
+        long finalTokens;
+        size_t served;
+        size_t compressionCalls;
+        int keepReasoningStrikes;
+        int continueStrikes;
+        bool waitingForVision;
+        string taskDoneMessage;
+        string history;
+        string[] events;
+    }
+
+    private RunTranscript captureTranscript(RunScenario scenario, bool resumable) {
+        import std.conv : text;
+
+        auto conf = makeAgentTestConfig("llmfun/config/prompt");
+        conf.nudges.recovery.enabled = !scenario.disableRecovery;
+        auto agent = new TranscriptRunAgent("transcript", conf);
+        agent.canned = scenario.canned;
+        agent.taskDoneAt = scenario.taskDoneAt;
+        agent.compressionRequestAt = scenario.compressionRequestAt;
+        agent.waitingForVisionResponse = scenario.pendingVision;
+        agent.addUserQuery("question");
+
+        void delegate(ProcessResult) observer = (observed) {
+            agent.events ~= "observe:" ~ observed.status.text;
+        };
+        SummaryAgent.ProgressCallback progress = (current, total, status) {
+            agent.events ~= "progress:" ~ status;
+        };
+        bool delegate() interrupt;
+        if (scenario.interruptAfterObservation) {
+            interrupt = () { agent.events ~= "interrupt"; return true; };
+        }
+
+        ProcessResult finalResult;
+        if (resumable) {
+            auto driver = new AgentRunDriver(agent);
+            driver.beginRun();
+            bool keepRunning;
+            do {
+                finalResult = driver.advance(keepRunning, observer, progress, interrupt);
+            }
+            while (keepRunning);
+        } else {
+            finalResult = agent.runToCompletion(observer, progress, interrupt);
+        }
+
+        return RunTranscript(finalResult.status, finalResult.hasToolCall,
+                finalResult.totalTokens, agent.served, agent.compressionCalls,
+                agent.keepReasoningStrikes, agent.continueStrikes, agent.waitingForVisionResponse,
+                agent.takeTaskDoneMessage(), agent.chat.toSaveJson.toString, agent.events);
+    }
+
+    @("resumable advances and the synchronous facade produce identical run transcripts")
+    @system unittest {
+        RunScenario[] scenarios;
+        scenarios ~= RunScenario("normal recovery then network", [
+            cannedResult(ProcessResult.Status.ok),
+            cannedResult(ProcessResult.Status.networkFailure)
+        ], ProcessResult.Status.networkFailure, 2);
+        scenarios ~= RunScenario("tool call then unknown failure", [
+            cannedResult(ProcessResult.Status.ok, true),
+            cannedResult(ProcessResult.Status.unknownFailure)
+        ], ProcessResult.Status.unknownFailure, 2);
+        scenarios ~= RunScenario("retry safety limit", repeatedResults(ProcessResult.Status.retryLater,
+                4), ProcessResult.Status.agentStuckInLoop, 4);
+        scenarios ~= RunScenario("network failure",
+                [cannedResult(ProcessResult.Status.networkFailure)],
+                ProcessResult.Status.networkFailure, 1);
+        scenarios ~= RunScenario("unknown failure",
+                [cannedResult(ProcessResult.Status.unknownFailure)],
+                ProcessResult.Status.unknownFailure, 1);
+        scenarios ~= RunScenario("forced compression", [
+            cannedResult(ProcessResult.Status.needCompression),
+            cannedResult(ProcessResult.Status.unknownFailure)
+        ], ProcessResult.Status.unknownFailure, 2, 1);
+        scenarios ~= RunScenario("requested compression after a terminal result",
+                [cannedResult(ProcessResult.Status.networkFailure)],
+                ProcessResult.Status.networkFailure, 1, 1);
+        scenarios[$ - 1].compressionRequestAt = 1;
+        scenarios ~= RunScenario("keep reasoning then network failure",
+                [
+                    cannedResult(ProcessResult.Status.needMoreThinking),
+                    cannedResult(ProcessResult.Status.networkFailure)
+        ], ProcessResult.Status.networkFailure, 2);
+        scenarios ~= RunScenario("no-tool safety limit",
+                repeatedResults(ProcessResult.Status.ok, 6),
+                ProcessResult.Status.agentStuckInLoop, 6);
+        scenarios[$ - 1].disableRecovery = true;
+        scenarios ~= RunScenario("vision continuation then network failure", [
+            cannedResult(ProcessResult.Status.ok),
+            cannedResult(ProcessResult.Status.networkFailure)
+        ], ProcessResult.Status.networkFailure, 2);
+        scenarios[$ - 1].pendingVision = true;
+        scenarios ~= RunScenario("task completion after result observation",
+                [
+                    cannedResult(ProcessResult.Status.ok, true),
+                    cannedResult(ProcessResult.Status.unknownFailure)
+        ], ProcessResult.Status.ok, 1);
+        scenarios[$ - 1].taskDoneAt = 1;
+        scenarios ~= RunScenario("interrupt before status processing",
+                [
+                    cannedResult(ProcessResult.Status.needCompression),
+                    cannedResult(ProcessResult.Status.unknownFailure)
+        ], ProcessResult.Status.needCompression, 1);
+        scenarios[$ - 1].interruptAfterObservation = true;
+
+        foreach (scenario; scenarios) {
+            auto synchronous = captureTranscript(scenario, false);
+            auto resumable = captureTranscript(scenario, true);
+            assert(resumable == synchronous, scenario.name);
+            assert(synchronous.finalStatus == scenario.expectedStatus, scenario.name);
+            assert(synchronous.served == scenario.expectedServed, scenario.name);
+            assert(synchronous.compressionCalls == scenario.expectedCompressions, scenario.name);
+        }
+
+        auto forced = captureTranscript(scenarios[5], false);
+        assert(forced.events[0 .. 4] == [
+            "process:needCompression", "observe:needCompression",
+            "compress:force", "progress:fixture"
+        ]);
+        auto requested = captureTranscript(scenarios[6], false);
+        assert(requested.events == [
+            "process:networkFailure", "request-compression",
+            "observe:networkFailure", "compress:auto", "progress:fixture"
+        ]);
+        auto interrupted = captureTranscript(scenarios[11], false);
+        assert(interrupted.events == [
+            "process:needCompression", "observe:needCompression", "interrupt"
+        ]);
+        auto taskCompleted = captureTranscript(scenarios[10], false);
+        assert(taskCompleted.taskDoneMessage == "finished");
+    }
+}
 // The default ladder through the real runToCompletion loop: strikes 1-2 emit the shipped
 // soft keep-reasoning nudge (repeat-last), strike 3 the hard one, strike 4
 // exhausts the default 2+1 ladder and fails the turn with
@@ -2814,4 +3021,29 @@ unittest {
     assert(observed == [
         ProcessResult.Status.needCompression, ProcessResult.Status.ok
     ], "the observed statuses must be the overflow request followed by the real success");
+}
+
+@("Agent passes an injected owner-local RagAccess to its tool context unchanged")
+unittest {
+    import std.file : write;
+
+    import llm.config : RagDatabaseConfig;
+    import llm.rag.access : OwnedRagAccess, RagAccess;
+    import llm.rag.rag : RAG;
+    import llm.test_util : TestEmbedder;
+
+    auto tmpDir = testArea("agent_rag_access_constructor");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto owner = new OwnedRagAccess(new RAG(new TestEmbedder,
+            RagDatabaseConfig(tmpDir ~ "agent-rag.sqlite3", "agent rag"), null));
+    scope (exit)
+        owner.close();
+    RagAccess access = owner;
+
+    auto agent = new Agent("actor-rag", llmConf, null, null, access, llmConf.toolFilter.to());
+    assert(agent.toolContext.getRagAccess() is access);
 }

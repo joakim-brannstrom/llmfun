@@ -28,13 +28,15 @@ import std.path : buildNormalizedPath, buildPath, dirName, pathSplitter, relativ
 
 import my.actor.behavior : ActorRef;
 import my.actor.channel : dynDelayedSend;
-import my.actor.msg : delay;
+import my.actor.mailbox : WeakAddress;
+import my.actor.msg : delay, monitor;
 import my.actor.system_msg : ExitMsg;
 import my.path : AbsolutePath, Path;
 
 import llm.common.embedder : Embedder;
 import llm.config : RagConfig, RagDatabaseConfig;
 import llm.dragdrop : DropReport;
+import llm.rag.access : ExternalResourceOwner;
 import llm.rag.drop_reconcile : cadenceMinMax, cadenceNext, FileRecord, FileStamp, Outcome,
     nextWindow, originReconcileKey, originUnderDestination, reconcileKey, reconcileWindow;
 import llm.rag.rag : Document, Origin, RAG, add;
@@ -228,6 +230,8 @@ final class DropRagActor {
         uint retryCap_;
         ActorRef self_;
         RAG rag_;
+        ExternalResourceOwner externalOwner_;
+        WeakAddress lifetimeObserver_;
 
         // per-file indexing outcome, keyed by the absolute reconcile key
         FileRecord[AbsolutePath] seen_;
@@ -291,8 +295,9 @@ final class DropRagActor {
     ///   sweepBatchFiles = maximum file entries pulled per tick.
     ///   tickBudget = wall-clock budget per tick's scan pull.
     this(AbsolutePath destination, Path destinationRel, Embedder embedder, AbsolutePath dbPath, long maxFileBytes,
-            RagConfig ragConfig = RagConfig.init, uint sweepBatchFiles = 256,
-            Duration tickBudget = 500.msecs) {
+            RagConfig ragConfig = RagConfig.init, uint sweepBatchFiles = 256, Duration tickBudget = 500.msecs,
+            ExternalResourceOwner externalOwner = null,
+            WeakAddress lifetimeObserver = WeakAddress.init) {
         destAbs_ = destination;
         destRel_ = reconcileKey(destinationRel);
         // The stored origins are relative to the workarea root (the parent
@@ -313,26 +318,62 @@ final class DropRagActor {
         sweepBatchFiles_ = sweepBatchFiles;
         tickBudget_ = tickBudget;
         retryCap_ = retryCapDefault;
+        externalOwner_ = externalOwner;
+        lifetimeObserver_ = lifetimeObserver;
     }
 
     /// Arm the startup heal pass: an immediate self-send sweeps whatever
     /// accumulated in the destination while the process was down.
-    void onSpawn(ActorRef self) @safe {
+    void onSpawn(ActorRef self) {
         self_ = self;
-        logger.tracef("DropRagSync actor started (destination=%s)", destRel_);
-        armSweep(0.msecs);
+        if (externalOwner_ !is null && !lifetimeObserver_.empty)
+            monitor(lifetimeObserver_, self.address);
+        try {
+            if (externalOwner_ !is null)
+                externalOwner_.markOpen();
+            logger.tracef("DropRagSync actor started (destination=%s)", destRel_);
+            armSweep(0.msecs);
+        } catch (Exception e) {
+            if (externalOwner_ is null)
+                throw e;
+            settleExternalOwner("DropRagSync startup failed: " ~ e.msg);
+            self_.forceShutdown();
+        }
+    }
+
+    private void closeResources() {
+        if (rag_ !is null) {
+            rag_.destroy;
+            rag_ = null;
+            embedder_ = null;
+        } else if (embedder_ !is null) {
+            embedder_.destroy();
+            embedder_ = null;
+        }
+    }
+
+    private void settleExternalOwner(string operationError = null) {
+        try {
+            const error = externalOwner_.close(&closeResources, operationError);
+            if (error.length)
+                logger.errorf("DropRagSync cleanup failed: %s", error).collectException;
+        } catch (Exception e)
+            logger.errorf("DropRagSync cleanup accounting failed: %s", e.msg).collectException;
     }
 
     void onExit(ExitMsg _) {
-        if (rag_ !is null) {
-            try {
-                rag_.destroy;
-            } catch (Exception e) {
-                logger.errorf("DropRagSync: closing the database failed: %s",
-                        e.msg).collectException;
-            }
-            rag_ = null;
+        scope (exit) {
+            if (!self_.address.empty)
+                self_.forceShutdown();
         }
+        if (externalOwner_ !is null) {
+            settleExternalOwner();
+            return;
+        }
+        try
+            closeResources();
+        catch (Exception e)
+            logger.errorf("DropRagSync: closing the database failed: %s", e.msg).collectException;
     }
 
     /// DropWorker report relay entry point. Never throws: a failure here

@@ -17,7 +17,7 @@ environments:
       image: llmfun/app:latest
       options:
         02_security: ["--read-only"]
-        04_tmpfs: ["--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"]
+        04_tmpfs: ["--tmpfs", "/tmp:rw,noexec,nosuid,size=128m"]
         05_mounts: ["-v", "@{llmfun_workarea}:/workarea"]
         06_network: ["--network", "none"]
   - tag: alpine

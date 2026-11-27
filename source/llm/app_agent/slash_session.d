@@ -14,7 +14,6 @@ import my.optional : hasValue, orElse;
 import llm.app_agent; // AgentApp (cyclic package import, same pattern as slash.d)
 import llm.app_agent.slash;
 import llm.session : SessionId, resolveSessionRef;
-import llm.types : ServerStat;
 
 /// Result of deciding a `/delete` command against the pending confirmation
 /// state. Package-visible: the dispatcher-level pending-delete rule and the
@@ -153,18 +152,9 @@ private AgentStatus deleteHandler(ref AgentApp app, string arg) {
 }
 
 /// `/clear`: explicit in-session history wipe.
+/// The agent performs the mutation and publishes the view/stats results and notice, and the shell only submits ClearChat.
 private AgentStatus clearHandler(ref AgentApp app, string arg) {
-    // Old /new behavior: explicit in-session wipe. Order matters:
-    // clearHistory -> UI clear -> context reset -> pipelineClear -> save.
-    app.agent_.clearHistory(); // keeps system prompt at history[0]
-    app.uiMsg.threadClear();
-    app.lastServerStat = ServerStat(startContext: 0); // context resets to 0
-    app.uiMsg.pipelineClear();
-    // The wipe changed the chat: the commit below must actually write.
-    app.chatDirty = true;
-    app.commitActiveSession();
-    app.sendChatMessage("Cleared chat history in session '%s'.",
-            app.shortSessionId(app.activeSession.id));
+    app.clearActorChat();
     return AgentStatus.active;
 }
 
@@ -180,7 +170,7 @@ unittest {
     SlashCommandRegistry reg;
     registerSessionCommands(reg);
 
-    // SlashArgMode.none: exact match only — any arg takes the unknown path
+    // SlashArgMode.none: exact match only - any arg takes the unknown path
     assert(reg.execute(app, "/sessions now") == AgentStatus.active);
     assert(reg.execute(app, "/new please") == AgentStatus.active);
     assert(reg.execute(app, "/clear please") == AgentStatus.active);
@@ -190,11 +180,10 @@ unittest {
     assert(reg.execute(app, "/rename") == AgentStatus.active);
 
     // SlashArgMode.optional: bare /delete dispatches to the handler, which
-    // emits its usage error (no agent_/sessionStore dereference).
+    // emits its usage error (no session store dereference).
     assert(reg.execute(app, "/delete") == AgentStatus.active);
 
-    // The handlers with side effects are not dispatched here: they
-    // dereference agent_ / sessionStore (only created in run()).
+    // The handlers with side effects are not dispatched here: the session store they reach is created during startup.
 
     // Help lines are the verbatim strings
     auto help = reg.helpText();
