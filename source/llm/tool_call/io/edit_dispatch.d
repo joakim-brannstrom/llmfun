@@ -7,7 +7,7 @@ import std.conv : text;
 import std.exception : enforce;
 import std.string : chomp, splitLines, strip;
 
-import llm.tool_call.io : EditMode;
+import llm.tool_call.io : EditErrorKind, EditException, EditMode;
 import llm.tool_call.io.diagnostic : appendScope, invisibleCharMismatchNote;
 import llm.tool_call.io.edit_engine : EditTarget, EditFileOutcome,
     editContentLines, editFileInMemory, isNoOpEdit;
@@ -27,39 +27,60 @@ private string[] normalizeSearchLines(const(string) block) @safe {
 
 /// byLine targeting: validate startLine/count and apply the edit to the
 /// resolved 1-based line range.
+///
+/// Throws:
+///     EditException for expected public parameter, stale-verification, and range failures.
+///     Exception for resolved-target engine backstops.
 package EditFileOutcome executeByLine(string[] fileLines, EditMode mode, string content,
         long startLine, long count, bool replaceAll, string verifyContent = null) @safe {
-    enforce(!replaceAll,
-            "replaceAll is not supported with byLine targeting (there is no search pattern)");
-    enforce(startLine >= 1, i"parameter startLine $(startLine) must be > 0".text);
-    const isRangeMode = mode == EditMode.replace || mode == EditMode.remove;
-    if (isRangeMode)
-        enforce(count >= 1, i"parameter count must be >= 1 for byLine $(mode) mode. Specify how many lines to replace starting at startLine. Alternatively, use marker (byMarker) or searchContent (byContent) targeting to auto-detect the target range."
+    if (replaceAll)
+        throw new EditException(EditErrorKind.invalidParameter,
+                "replaceAll is not supported with byLine targeting (there is no search pattern)");
+    if (startLine < 1)
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter startLine $(startLine) must be > 0"
                 .text);
+    const isRangeMode = mode == EditMode.replace || mode == EditMode.remove;
+    if (isRangeMode && count < 1)
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter count must be >= 1 for byLine $(
+                mode) mode. Specify how many lines to replace starting at startLine. Alternatively, use marker (byMarker) or searchContent (byContent) targeting to auto-detect the target range."
+                .text);
+
+    const L = cast(long) fileLines.length;
+    const startIdx = startLine - 1;
 
     if (isRangeMode && verifyContent.length > 0) {
         string actualContent;
-        if (startLine - 1 >= cast(long) fileLines.length) {
+        if (startIdx >= L) {
             // startLine is past end of file — the mismatch error below
             // will produce a clear diagnostic instead of an inverted range.
             actualContent = i"(line $(startLine) is beyond end of file at line $(fileLines.length))"
                 .text;
         } else {
-            const endIdxCheck = startLine - 1 + count > cast(long) fileLines.length
-                ? cast(long) fileLines.length : startLine - 1 + count;
-            if (startLine - 1 < endIdxCheck)
-                actualContent = fileLines[startLine - 1 .. endIdxCheck].join("\n");
+            // Clip verification to the file end without overflowing startIdx + count.
+            const remaining = L - startIdx;
+            const endIdxCheck = count > remaining ? L : startIdx + count;
+            if (startIdx < endIdxCheck)
+                actualContent = fileLines[startIdx .. endIdxCheck].join("\n");
         }
         if (actualContent.strip != verifyContent.strip) {
             auto msg = i"byLine verifyContent mismatch: expected target lines to match verifyContent, but found different content. Actual content:\n$(
                     actualContent)\n\nExpected verifyContent:\n$(verifyContent)\n\nSuggestion: re-read the file to get current line numbers, or use byMarker/byContent targeting which searches for content rather than relying on line numbers."
                 .text;
             msg ~= invisibleCharMismatchNote(verifyContent, actualContent);
-            throw new Exception(msg);
+            throw new EditException(EditErrorKind.staleBylineTarget, msg);
         }
     }
 
-    const startIdx = startLine - 1;
+    if (isRangeMode) {
+        // Validate against the remaining line count so startIdx + count cannot overflow.
+        if (startIdx > L || count > L - startIdx)
+            throwByLineRangeFailure(startLine, count, startIdx, L);
+    } else if (startIdx > L) {
+        // Insert modes allow startLine == L + 1, ignore count, and reject larger starts.
+        throw new EditException(EditErrorKind.rangeOutOfBounds, i"startLine $(startIdx) exceeds file length $(
+                L)".text);
+    }
+
     const endIdx = isRangeMode ? startIdx + count : startIdx;
     const matchedLines = isRangeMode ? count : 1;
     auto res = editFileInMemory(fileLines, mode, content, EditTarget(startIdx,
@@ -68,6 +89,18 @@ package EditFileOutcome executeByLine(string[] fileLines, EditMode mode, string 
     return EditFileOutcome(res.lines, res.matched, res.linesChanged, 1, false,
             "", 0, replaced, cast(long) replaced.length, isRangeMode
             && isNoOpEdit(fileLines, res.lines));
+}
+
+/// Throw the endLine range failure when startIdx + count is representable.
+/// Use the overflow-safety message otherwise, naming the public 1-based startLine.
+private void throwByLineRangeFailure(long startLine, long count, long startIdx, long L) @safe {
+    if (count > long.max - startIdx)
+        throw new EditException(EditErrorKind.rangeOutOfBounds, i"byLine range overflow: startLine $(
+                startLine) with count $(count) exceeds the representable range for file length $(L)"
+                .text);
+    const endIdx = startIdx + count;
+    throw new EditException(EditErrorKind.rangeOutOfBounds, i"endLine $(endIdx) exceeds file length $(
+            L)".text);
 }
 
 /// One fragment match: a file line verified to contain a marker line yet
@@ -119,7 +152,7 @@ package string fragmentGuardError(string markerDisplay, const(FragmentLine)[] fr
         .text;
 }
 
-/// Task 1 fragment guard shared by the replaceAll loop and the
+/// Fragment guard shared by the replaceAll loop and the
 /// single-occurrence path: refuse replace-mode edits whose matched line(s) are
 /// strictly longer than the marker lines they were verified to contain (a
 /// whole-line replace would destroy the text outside the marker match), before
@@ -128,11 +161,16 @@ package string fragmentGuardError(string markerDisplay, const(FragmentLine)[] fr
 /// to the lines actually being replaced; firstLineNum is the 1-based number of
 /// the match's first line. Returns the fragment count for the outcome echo (0
 /// when refused).
+///
+/// Throws:
+///     EditException for a public fragment-guard refusal.
+///     Exception when internal match/marker arrays violate their length invariant.
 package long checkFragmentGuard(string[] matchLines, string[] verifiedLines,
         long firstLineNum, string markerDisplay, bool fragmentOk) @safe {
     const frags = findFragmentLines(matchLines, verifiedLines, firstLineNum);
     if (frags.length > 0 && !fragmentOk)
-        throw new Exception(fragmentGuardError(markerDisplay, frags));
+        throw new EditException(EditErrorKind.fragmentGuard,
+                fragmentGuardError(markerDisplay, frags));
     return cast(long) frags.length;
 }
 
@@ -140,6 +178,10 @@ package long checkFragmentGuard(string[] matchLines, string[] verifiedLines,
 /// single-line markers (substring match on one line) and multi-line markers
 /// (first line as anchor, subsequent lines verified as substrings of
 /// consecutive file lines).
+///
+/// Throws:
+///     EditException for expected public marker-validation, search, range, and fragment-guard failures.
+///     Exception for internal marker/edit invariants.
 package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, string content, string[] contentLines,
         long contentLineCount, string marker, long count, bool replaceAll, long matchIndex, size_t scopeBegin,
         size_t scopeEndExclusive, long scopeStart, long scopeEnd, bool fragmentOk = false) @safe {
@@ -147,8 +189,10 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
     string[] markerLines;
     if (isMultiLine) {
         markerLines = normalizeSearchLines(marker);
-        enforce(markerLines.length <= maxMarkerLines, i"marker must not exceed $(maxMarkerLines) lines (got $(
-                markerLines.length))".text);
+        if (markerLines.length > maxMarkerLines)
+            throw new EditException(EditErrorKind.invalidParameter,
+                    i"marker must not exceed $(maxMarkerLines) lines (got $(markerLines.length))"
+                        .text);
     }
     const isRangeMode = mode == EditMode.replace || mode == EditMode.remove;
     long targetCount = count;
@@ -158,9 +202,10 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
             targetCount = cast(long) markerLines.length;
             autoCount = true;
         } else if (mode == EditMode.replace && contentLineCount > 1) {
-            enforce(false, i"marker matches 1 line but content has $(contentLineCount) lines; pass count=$(
-                    contentLineCount) to replace $(contentLineCount) lines starting at the marker, or use a multi-line marker to auto-size the target"
-                    .text);
+            throw new EditException(EditErrorKind.autoCountRequired,
+                    i"marker matches 1 line but content has $(contentLineCount) lines; pass count=$(
+                        contentLineCount) to replace $(contentLineCount) lines starting at the marker, or use a multi-line marker to auto-size the target"
+                        .text);
         } else {
             targetCount = 1;
         }
@@ -201,8 +246,9 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
             if (idx < 0)
                 break;
             const absEnd = idx + targetCount;
-            enforce(absEnd <= cast(long) fileLines.length, i"marker at line $(idx + 1) with count $(
-                    targetCount) exceeds file length".text);
+            if (absEnd > cast(long) fileLines.length)
+                throw new EditException(EditErrorKind.rangeOutOfBounds, i"marker at line $(idx + 1) with count $(
+                        targetCount) exceeds file length".text);
             // A marker line matching as a strict substring inside a longer
             // file line replaces the WHOLE line, refuse the whole edit on the
             // first offending match, before any mutation, unless the caller
@@ -226,7 +272,7 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
             ops++;
         }
         if (ops == 0)
-            throw new Exception(markerNotFound);
+            throw new EditException(EditErrorKind.searchNotFound, markerNotFound);
         app.put(fileLines[pos .. $]);
         return EditFileOutcome(app[], firstMatch,
                 cast(long) app[].length - cast(long) fileLines.length, ops,
@@ -249,8 +295,9 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
                     marker, scopeBegin, scopeEndExclusive);
             const occWord = occ == 1 ? "occurrence" : "occurrences";
             const verbWord = occ == 1 ? "was" : "were";
-            throw new Exception(appendScope(i"matchIndex=$(matchIndex) but only $(occ) $(occWord) of marker $(
-                    markerDisplay) $(verbWord) found".text, scopeStart, scopeEnd));
+            throw new EditException(EditErrorKind.matchIndexOutOfBounds,
+                    appendScope(i"matchIndex=$(matchIndex) but only $(occ) $(occWord) of marker $(
+                        markerDisplay) $(verbWord) found".text, scopeStart, scopeEnd));
         }
     } else {
         if (isMultiLine) {
@@ -260,11 +307,12 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
             markerIdx = findMarkerLine(fileLines, marker, scopeBegin, scopeEndExclusive);
         }
         if (markerIdx < 0)
-            throw new Exception(markerNotFound);
+            throw new EditException(EditErrorKind.searchNotFound, markerNotFound);
     }
     const absEnd = markerIdx + targetCount;
-    enforce(absEnd <= cast(long) fileLines.length, i"marker at line $(markerIdx + 1) with count $(
-            targetCount) exceeds file length".text);
+    if (absEnd > cast(long) fileLines.length)
+        throw new EditException(EditErrorKind.rangeOutOfBounds, i"marker at line $(markerIdx + 1) with count $(
+                targetCount) exceeds file length".text);
     // fragment guard, single-occurrence path (shared with the
     // replaceAll loop via checkFragmentGuard above): refuse replace-mode edits
     // whose matched line(s) are strictly longer than their marker lines,
@@ -298,14 +346,19 @@ package EditFileOutcome executeByMarker(string[] fileLines, EditMode mode, strin
 }
 
 /// byContent targeting: block search, replaceAll loop, matchIndex, insert anchor.
+///
+/// Throws:
+///     EditException for expected public block-validation, search, and range failures.
+///     Exception for internal block/edit invariants.
 package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, string content,
         const(string[]) contentLines, string searchContent, long count, bool replaceAll, long matchIndex,
         size_t scopeBegin, size_t scopeEndExclusive, long scopeStart, long scopeEnd) @safe {
     // Reaching here means searchContent was non-empty (required by targeting
     // resolution above), so no empty-check is needed.
     auto searchLines = normalizeSearchLines(searchContent);
-    enforce(searchLines.any!(l => l.strip.length > 0),
-            "searchContent must contain at least one non-empty line (all lines are empty or whitespace)");
+    if (!searchLines.any!(l => l.strip.length > 0))
+        throw new EditException(EditErrorKind.invalidParameter,
+                "searchContent must contain at least one non-empty line (all lines are empty or whitespace)");
 
     const isRangeMode = mode == EditMode.replace || mode == EditMode.remove;
     long targetCount = count;
@@ -319,7 +372,8 @@ package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, stri
 
     if (replaceAll) {
         // Explicit count would silently change nothing, so reject it instead.
-        enforce(count < 1, "explicit count is not supported with replaceAll and byContent; each occurrence replaces the full matched block (omit count, or use byMarker with count for fixed-size blocks)");
+        if (count >= 1)
+            throw new EditException(EditErrorKind.invalidParameter, "explicit count is not supported with replaceAll and byContent; each occurrence replaces the full matched block (omit count, or use byMarker with count for fixed-size blocks)");
         auto app = appender!(string[])();
         if (scopeBegin < fileLines.length)
             app.put(fileLines[0 .. scopeBegin]);
@@ -347,7 +401,7 @@ package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, stri
             ops++;
         }
         if (ops == 0)
-            throw new Exception(blockNotFound);
+            throw new EditException(EditErrorKind.searchNotFound, blockNotFound);
         app.put(fileLines[pos .. $]);
         return EditFileOutcome(app[], firstMatch, cast(long) app[].length - cast(long) fileLines.length,
                 ops, true, "count auto-derived from matched block size (replaceAll)", 0, repl[],
@@ -363,13 +417,14 @@ package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, stri
                     scopeBegin, scopeEndExclusive);
             const occWord = occ == 1 ? "occurrence" : "occurrences";
             const verbWord = occ == 1 ? "was" : "were";
-            throw new Exception(appendScope(i"matchIndex=$(matchIndex) but only $(occ) $(occWord) of the search block $(verbWord) found".text,
-                    scopeStart, scopeEnd));
+            throw new EditException(EditErrorKind.matchIndexOutOfBounds,
+                    appendScope(i"matchIndex=$(matchIndex) but only $(occ) $(occWord) of the search block $(
+                        verbWord) found".text, scopeStart, scopeEnd));
         }
     } else {
         range = findCodeBlock(fileLines, searchLines, scopeBegin, scopeEndExclusive);
         if (!range.found)
-            throw new Exception(blockNotFound);
+            throw new EditException(EditErrorKind.searchNotFound, blockNotFound);
     }
     if (targetCount < 1) {
         targetCount = cast(long) range.end - cast(long) range.start;
@@ -383,8 +438,9 @@ package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, stri
     long absEnd;
     if (isRangeMode) {
         absEnd = absStart + targetCount;
-        enforce(absEnd <= cast(long) fileLines.length, i"byContent target at line $(range.start + 1) with count $(
-                targetCount) exceeds file length".text);
+        if (absEnd > cast(long) fileLines.length)
+            throw new EditException(EditErrorKind.rangeOutOfBounds, i"byContent target at line $(
+                    range.start + 1) with count $(targetCount) exceeds file length".text);
     } else {
         // Insert modes ignore count: anchor comes from the matched block only.
         absEnd = cast(long) range.end;
@@ -417,6 +473,9 @@ package EditFileOutcome executeByContent(string[] fileLines, EditMode mode, stri
 /// Validate the targeting method combination and the replaceAll/matchIndex
 /// combos. Zero targeting parameters are allowed only for mode=append (pure
 /// insertion at the end of the file); every other mode requires exactly one.
+///
+/// Throws:
+///     EditException for expected public targeting-combination failures.
 package void resolveTargeting(long startLine, string marker, string searchContent,
         bool replaceAll, long matchIndex, EditMode mode, bool fragmentOk = false) @safe {
     // -1 is the "not provided" sentinel (the params struct defaults to it);
@@ -424,7 +483,7 @@ package void resolveTargeting(long startLine, string marker, string searchConten
     // The replace-mode-only check comes first: fragmentOk with a pure EOF
     // append (zero targeting) would otherwise slip past all later checks.
     if (fragmentOk && mode != EditMode.replace)
-        throw new Exception("fragmentOk is only valid with replace mode (replace or replaceAll); it has no effect with remove (whole lines are deleted) or insert modes (the marker line is kept)");
+        throw new EditException(EditErrorKind.invalidParameter, "fragmentOk is only valid with replace mode (replace or replaceAll); it has no effect with remove (whole lines are deleted) or insert modes (the marker line is kept)");
     const hasStartLine = startLine != -1;
     const hasMarker = marker.length > 0;
     const hasSearch = searchContent.length > 0;
@@ -434,7 +493,7 @@ package void resolveTargeting(long startLine, string marker, string searchConten
         // last line; the caller anchors the EditTarget at fileLines.length.
         // Every other mode has nothing to target without a targeting method.
         if (mode != EditMode.append)
-            throw new Exception("no targeting method specified. Provide exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent), or use mode=append with no targeting to append at the end of the file");
+            throw new EditException(EditErrorKind.missingTargeting, "no targeting method specified. Provide exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent), or use mode=append with no targeting to append at the end of the file");
         return;
     }
     if (provided > 1) {
@@ -445,7 +504,7 @@ package void resolveTargeting(long startLine, string marker, string searchConten
             names ~= "marker";
         if (hasSearch)
             names ~= "searchContent";
-        throw new Exception(i"ambiguous targeting: multiple targeting parameters provided ($(
+        throw new EditException(EditErrorKind.ambiguousTargeting, i"ambiguous targeting: multiple targeting parameters provided ($(
                 names.join(", "))). Use exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent)."
                 .text);
     }
@@ -453,15 +512,15 @@ package void resolveTargeting(long startLine, string marker, string searchConten
     // (e.g. "replaceAll is not supported with byLine targeting") take
     // precedence; matchIndex is documented as ignored by byLine.
     if (replaceAll && hasStartLine)
-        throw new Exception(
+        throw new EditException(EditErrorKind.invalidParameter,
                 "replaceAll is not supported with byLine targeting (there is no search pattern)");
     if (replaceAll && matchIndex > 1 && !hasStartLine)
-        throw new Exception("matchIndex > 1 cannot be combined with replaceAll; replaceAll already targets every occurrence (omit matchIndex to replace all, or use matchIndex=N to target a single occurrence)");
+        throw new EditException(EditErrorKind.invalidParameter, "matchIndex > 1 cannot be combined with replaceAll; replaceAll already targets every occurrence (omit matchIndex to replace all, or use matchIndex=N to target a single occurrence)");
     // fragmentOk guard last: it acknowledges a byMarker replace-only hazard,
     // so targeting-specific contradictions (replaceAll with byLine,
     // matchIndex > 1 with replaceAll) take precedence over it.
     if (fragmentOk && !hasMarker)
-        throw new Exception("fragmentOk is only valid with marker (byMarker) targeting; it has no effect with startLine (byLine) or searchContent (byContent) targeting");
+        throw new EditException(EditErrorKind.invalidParameter, "fragmentOk is only valid with marker (byMarker) targeting; it has no effect with startLine (byLine) or searchContent (byContent) targeting");
 }
 
 /// Resolve the target and apply the edit entirely in memory. Single entry
@@ -471,18 +530,23 @@ package void resolveTargeting(long startLine, string marker, string searchConten
 /// otherwise an error).
 ///
 /// Throws:
-///     Exception on invalid targeting, failed searches, or invalid ranges;
-///     the unified editFile tool converts exceptions into diagnostic JSON.
+///     EditException for expected public parameter, targeting, search, range, stale-verification, and fragment-guard failures.
+///     Exception for programmer-contract, internal-invariant, and engine-backstop failures.
+/// The public editFile boundary renders both failure classes.
 package EditFileOutcome editFileUnifiedMemory(string[] fileLines, EditMode mode, string content,
         long startLine = -1, long count = 0, string marker = null, string searchContent = null,
         bool replaceAll = false, long matchIndex = 1, long scopeStart = -1,
         long scopeEnd = -1, string verifyContent = null, bool fragmentOk = false) @safe {
-    enforce(matchIndex >= 1, i"parameter matchIndex $(matchIndex) must be >= 1".text);
-    enforce(!(mode == EditMode.remove && content.length > 0),
-            "parameter mode is 'remove' but content is not empty");
+    if (matchIndex < 1)
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter matchIndex $(matchIndex) must be >= 1"
+                .text);
+    if (mode == EditMode.remove && content.length > 0)
+        throw new EditException(EditErrorKind.invalidParameter,
+                "parameter mode is 'remove' but content is not empty");
     if (replaceAll && (mode == EditMode.append || mode == EditMode.insert_after
             || mode == EditMode.insert_before))
-        throw new Exception("replaceAll cannot be used with insert modes; use replace or remove");
+        throw new EditException(EditErrorKind.invalidParameter,
+                "replaceAll cannot be used with insert modes; use replace or remove");
     // Scope is validated even when byLine would ignore it, so bad
     // parameters are always rejected.
     const scopeWindow = resolveScope(scopeStart, scopeEnd, fileLines.length);

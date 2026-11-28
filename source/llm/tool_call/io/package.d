@@ -1,7 +1,7 @@
 module llm.tool_call.io;
 
 import logger = std.logger;
-import std.algorithm : map, filter, startsWith, count, joiner, endsWith, splitter, canFind, min;
+import std.algorithm : map, filter, startsWith, count, joiner, endsWith, splitter, min;
 import std.array : empty, appender, array, join;
 import std.conv : to, text;
 import std.exception : enforce;
@@ -128,36 +128,6 @@ string sanitizeLogPath(string path) @safe {
     return norm.empty ? "(workarea)" : norm;
 }
 
-/// Classify a tool error message into a stable category for structured logs.
-/// Order matters: more specific patterns are checked first.
-// TODO: this is very bad design how classifyEditError. It should instead be a
-// custom Exception with an enum. A change to the error message will lead to
-// "other".
-string classifyEditError(string msg) @safe {
-    if (msg.canFind("the edit was refused before any change"))
-        return "fragment_guard";
-    if (msg.canFind("pass count="))
-        return "auto_count_required";
-    if (msg.canFind("ambiguous targeting"))
-        return "ambiguous_targeting";
-    if (msg.canFind("no targeting method specified"))
-        return "missing_targeting";
-    if (msg.canFind("line numbers may be stale"))
-        return "stale_byline_target";
-    if (msg.canFind("not found"))
-        return "search_not_found";
-    if (msg.canFind("matchIndex="))
-        return "match_index_oob";
-    if (msg.canFind("exceeds file length"))
-        return "range_oob";
-    if (msg.canFind("must be") || msg.canFind("may NOT")
-            || msg.canFind("cannot be used") || msg.canFind("cannot be combined")
-            || msg.canFind("not supported")
-            || msg.canFind("must not be empty") || msg.canFind("must contain"))
-        return "invalid_parameter";
-    return "other";
-}
-
 /// True when the file's last byte is '\n'. Used to preserve trailing-newline
 /// state across edits and to make dryRun previews byte-accurate.
 bool fileEndsWithNewline(string path) {
@@ -185,6 +155,60 @@ enum EditMode {
     append,
     insert_before,
     insert_after
+}
+
+/// Expected failure categories for the file-editing tools.
+/// Invalid path/mode failures have separate pre-dispatch results.
+/// Generic exceptions use "other".
+enum EditErrorKind {
+    fragmentGuard,
+    autoCountRequired,
+    ambiguousTargeting,
+    missingTargeting,
+    staleBylineTarget,
+    searchNotFound,
+    matchIndexOutOfBounds,
+    rangeOutOfBounds,
+    invalidParameter
+}
+
+/// Expected user-facing edit failure with a stable category fixed at the throw origin.
+/// Programmer-contract, I/O, and runtime failures retain plain Exception.
+final class EditException : Exception {
+    const EditErrorKind kind;
+
+    /// Params:
+    ///     kind = stable failure category.
+    ///     msg = message forwarded unchanged to Exception.
+    this(EditErrorKind kind, string msg, string file = __FILE__, size_t line = __LINE__) @safe {
+        super(msg, file, line);
+        this.kind = kind;
+    }
+}
+
+/// Map a failure kind to its stable structured-log token.
+/// The final switch requires every enum member to have an explicit mapping.
+string editErrorKindToken(EditErrorKind kind) @safe pure {
+    final switch (kind) {
+    case EditErrorKind.fragmentGuard:
+        return "fragment_guard";
+    case EditErrorKind.autoCountRequired:
+        return "auto_count_required";
+    case EditErrorKind.ambiguousTargeting:
+        return "ambiguous_targeting";
+    case EditErrorKind.missingTargeting:
+        return "missing_targeting";
+    case EditErrorKind.staleBylineTarget:
+        return "stale_byline_target";
+    case EditErrorKind.searchNotFound:
+        return "search_not_found";
+    case EditErrorKind.matchIndexOutOfBounds:
+        return "match_index_oob";
+    case EditErrorKind.rangeOutOfBounds:
+        return "range_oob";
+    case EditErrorKind.invalidParameter:
+        return "invalid_parameter";
+    }
 }
 
 /**

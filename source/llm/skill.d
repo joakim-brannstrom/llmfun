@@ -643,14 +643,14 @@ class SkillManager {
         throw new Exception(ap[]);
     }
 
-    /// Copy skill dir to destDir (idempotent). Returns skill body.
-    /// The skill's frontmatter version is available to the caller via
-    /// skillVersion().
-    /// Throws: SkillNotFoundException, Exception (empty destDir, wrong skill,
-    /// malformed SKILL.md, copy verification mismatch).
-    /// Error taxonomy: copy/verification failures here surface to the agent as
-    /// errorType "copy_verification_mismatch" (loadSkill does NOT route
-    /// through classifyEditError).
+    /// Copy a registered skill into destDir.
+    /// Existing copies are refreshed when the source version is newer or overwrite is true.
+    /// Params:
+    ///     name = registered skill name
+    ///     destDir = non-empty path to the skill's destination directory
+    ///     overwrite = refresh the copy regardless of version
+    /// Returns: the skill's SKILL.md body without frontmatter.
+    /// Throws: SkillNotFoundException for an unknown skill; Exception for an invalid destination, malformed SKILL.md, or copy/verification failure.
     string loadSkill(string name, Path destDir, bool overwrite) {
         if (name !in skills) {
             throw new SkillNotFoundException(i"Skill not found: $(name)".text);

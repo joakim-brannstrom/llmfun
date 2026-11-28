@@ -3,7 +3,6 @@
 module llm.tool_call.io.edit_tool;
 
 import logger = std.logger;
-import std.algorithm : canFind;
 import std.array : array, empty, join;
 import std.conv : to, text;
 import std.json : JSONValue, JSONOptions;
@@ -11,8 +10,8 @@ import std.stdio : File;
 
 import llm.tool_call;
 import llm.tool_call.utility;
-import llm.tool_call.io : classifyEditError, FileContext, sanitizeLogPath,
-    fileEndsWithNewline, writeLines, EditMode, parseEditMode;
+import llm.tool_call.io : EditErrorKind, EditException, editErrorKindToken, FileContext,
+    sanitizeLogPath, fileEndsWithNewline, writeLines, EditMode, parseEditMode;
 import llm.tool_call.io.diagnostic : buildMarkerDiagnostic, buildBlockDiagnostic;
 import llm.tool_call.io.edit_dispatch : editFileUnifiedMemory;
 import llm.tool_call.io.diff : unifiedDiffLines;
@@ -117,6 +116,91 @@ package string scopeLogValue(long scopeStart, long scopeEnd) @safe {
     return "none";
 }
 
+/// Failure body and stable log token produced by a render helper.
+package struct EditFailureRender {
+    JSONValue body;
+    string errorType;
+}
+
+/// Build a closest-match diagnostic for marker or content targeting.
+package alias EditDiagnosticBuilder = JSONValue delegate(string[] fileLines,
+        string target, long scopeStart, long scopeEnd);
+
+/// Diagnostic builders selected by targeting method.
+package struct EditDiagnosticOps {
+    EditDiagnosticBuilder marker;
+    EditDiagnosticBuilder block;
+}
+
+/// Serializes a failure body into the boundary's single result string.
+package alias EditFailureSerializer = string delegate(JSONValue body, JSONOptions options);
+
+/// Emits the boundary's single failure warning with the rendered token.
+package alias EditFailureLog = void delegate(string errorType);
+
+/// Reads the current on-disk content hash for the byLine stale check.
+package alias EditHashProbe = long delegate(string path);
+
+/// Per-call failure side effects and content-hash probe for editFileWithOps.
+/// Null side-effect delegates select production behavior.
+package struct EditToolOps {
+    EditFailureSerializer serializeFailure;
+    EditFailureLog logFailure;
+    EditHashProbe currentHash;
+}
+
+/// Return the production marker and content diagnostic builders.
+package EditDiagnosticOps defaultEditDiagnosticOps() {
+    return EditDiagnosticOps((string[] fileLines, string target, long scopeStart,
+            long scopeEnd) => buildMarkerDiagnostic(fileLines, target, scopeStart, scopeEnd),
+            (string[] fileLines, string target,
+                long scopeStart, long scopeEnd) => buildBlockDiagnostic(fileLines,
+                target, scopeStart, scopeEnd));
+}
+
+/// Use production failure handling and the real on-disk hash probe.
+package EditToolOps defaultEditToolOps() @safe {
+    EditToolOps ops;
+    ops.currentHash = (string path) {
+        import std.file : readText;
+
+        return computeContentHash(readText(path));
+    };
+    return ops;
+}
+
+/// Render a typed failure with its stable log token.
+/// Select marker/content diagnostics from the error kind, never message text.
+package EditFailureRender renderExpectedEditFailure(EditException error,
+        string[] fileLines, UnifiedEditFileParams params, EditDiagnosticOps diagnostics) {
+    auto json = JSONValue.emptyObject;
+    json["ok"] = false;
+    json["error"] = error.msg;
+    const isSearchKind = error.kind == EditErrorKind.searchNotFound
+        || error.kind == EditErrorKind.matchIndexOutOfBounds;
+    if (isSearchKind) {
+        const byMarker = params.marker.length > 0;
+        const byContent = params.searchContent.length > 0;
+        if (byMarker || byContent) {
+            json["diagnostic"] = byMarker ? diagnostics.marker(fileLines, params.marker, params.scopeStart,
+                    params.scopeEnd) : diagnostics.block(fileLines,
+                    params.searchContent, params.scopeStart, params.scopeEnd);
+            json["suggestion"] = error.kind == EditErrorKind.searchNotFound ? (byMarker
+                    ? "re-read the file to find the exact marker text, then retry with a marker that exists in the file"
+                    : "re-read the file to verify exact content, then adjust your search block") : "lower matchIndex to the reported occurrence count, or use replaceAll=true (with default matchIndex=1) to target every occurrence";
+        }
+    }
+    return EditFailureRender(json, editErrorKindToken(error.kind));
+}
+
+/// Render a generic failure with the unaugmented body and the "other" token.
+package EditFailureRender renderUnexpectedEditFailure(Exception error) {
+    auto json = JSONValue.emptyObject;
+    json["ok"] = false;
+    json["error"] = error.msg;
+    return EditFailureRender(json, "other");
+}
+
 /// The byLine stale-target error: one message for both the
 /// dirty-path case (a successful edit earlier in this session) and the
 /// best-effort mismatch case (changed on disk since the last readFile).
@@ -127,6 +211,12 @@ package string staleBylineTargetError(string path) @safe {
 
 @Function("Edit a file by applying a change to a target. " ~ "Target the file with exactly one method: startLine+count (byLine, 1-based), " ~ "marker (byMarker, substring to find), or searchContent (byContent, code block matched by trimmed equality). " ~ "The file's trailing-newline state is preserved, and the dryRun preview matches the exact bytes that would be written. " ~ "Returns a JSON object with fields: ok (bool), matchedAt (1-based line; for a mode=append call with no targeting, the line where the new content starts, which is one past the last line for a non-empty file), matchedLines (int), linesChanged (int, signed: new total line count minus old total line count), operations (int). " ~ "When a fragment marker replaced whole line(s) with fragmentOk, also includes: fragmentLinesReplaced (int). " ~ "Replace/remove edits that consume lines also include: replaced (the consumed lines; elided when more than 10: first 5 + last 5 + an ellipsis marker), replacedTotal (int), replacedTruncated (bool). " ~ "When the edit produces no change (new content identical to the replaced text), also includes: noOp (true) and note. " ~ "When an insert-mode edit (insert_after, its alias append, or insert_before) has a content boundary line duplicating the kept anchor line/block, also includes: anchorDuplicate (true) and note. " ~ "When includeDiff is true, also includes: diff (string, the unified diff between the pre-edit and post-edit lines). " ~ "When auto-count is used, also includes: autoCountUsed (true) and note (string). " ~ "When dryRun is true, also includes: preview (string). " ~ "On failure returns JSON with ok=false, an error string, and a diagnostic field with closest-match details. " ~ "byLine edits on a path modified by a successful edit earlier in this session are rejected until the file is re-read with read_file; files modified by other processes between turns are caught only by a best-effort content-hash cross-check.") ExecuteFuncResult editFile(
         Context baseCtx, UnifiedEditFileParams params) {
+    return editFileWithOps(baseCtx, params, defaultEditToolOps());
+}
+
+/// Run the stale-target guard and edit with injectable failure side effects.
+package ExecuteFuncResult editFileWithOps(Context baseCtx,
+        UnifiedEditFileParams params, EditToolOps ops) {
     mixin(baseContextToSpecific!FileContext);
 
     const logPath = sanitizeLogPath(params.path);
@@ -150,40 +240,37 @@ package string staleBylineTargetError(string path) @safe {
                 success: false);
     }
 
-    // byLine targeting on a path modified since its last readFile: line
-    // numbers may be stale - fail loudly, forcing a re-read first.
-    if (params.startLine != -1) {
-        string staleError;
-        if (ctx.isDirty(path_)) {
-            staleError = staleBylineTargetError(params.path);
-        } else {
-            const snapHash = ctx.observedHash(path_);
-            if (snapHash >= 0) {
-                try {
-                    import std.file : readText;
-
-                    if (computeContentHash(readText(path_)) != snapHash) {
-                        staleError = staleBylineTargetError(params.path);
+    string[] fileLines;
+    EditFailureRender failure;
+    try {
+        // External modification can make byLine positions stale.
+        // Evaluate both stale sources inside the common try for typed failure rendering.
+        if (params.startLine != -1) {
+            string staleError;
+            if (ctx.isDirty(path_)) {
+                staleError = staleBylineTargetError(params.path);
+            } else {
+                const snapHash = ctx.observedHash(path_);
+                if (snapHash >= 0) {
+                    bool hashProbeFailed = false;
+                    bool hashMismatch = false;
+                    try {
+                        hashMismatch = ops.currentHash(path_.toString) != snapHash;
+                    } catch (Exception probeError) {
+                        // A failed probe must not block editing. Keep hashMismatch outside
+                        // this try so the typed throw below is not caught here.
+                        hashProbeFailed = true;
+                        logger.tracef("tool=editFile event=stale_check_skip path=%s reason=%s",
+                                logPath, probeError.msg);
                     }
-                } catch (Exception e) {
-                    logger.tracef("tool=editFile event=stale_check_skip path=%s reason=%s",
-                            logPath, e.msg);
+                    if (!hashProbeFailed && hashMismatch)
+                        staleError = staleBylineTargetError(params.path);
                 }
             }
+            if (!staleError.empty)
+                throw new EditException(EditErrorKind.staleBylineTarget, staleError);
         }
-        if (!staleError.empty) {
-            auto json = JSONValue.emptyObject;
-            json["ok"] = false;
-            json["error"] = staleError;
-            logger.warningf("tool=editFile event=failure mode=%s targeting=%s path=%s errorType=stale_byline_target dryRun=%s scope=%s",
-                    params.mode, targeting, logPath, dryRun,
-                    scopeLogValue(params.scopeStart, params.scopeEnd));
-            return ExecuteFuncResult(json.toString(JSONOptions.doNotEscapeSlashes), success: false);
-        }
-    }
 
-    string[] fileLines;
-    try {
         fileLines = File(path_.toString).byLineCopy.array;
         auto outcome = editFileUnifiedMemory(fileLines, mode_, params.content, params.startLine, params.count,
                 params.marker, params.searchContent, params.replaceAll, params.matchIndex,
@@ -265,35 +352,28 @@ package string staleBylineTargetError(string path) @safe {
                 mode_.to!string, targeting, logPath, netLineCountChange, outcome.autoCountUsed
                 ? "true" : "false", dryRun, scopeLogValue(params.scopeStart, params.scopeEnd));
         return ExecuteFuncResult(json.toString(JSONOptions.doNotEscapeSlashes), success: true);
-    } catch (Exception e) {
-        auto json = JSONValue.emptyObject;
-        json["ok"] = false;
-        json["error"] = e.msg;
-        if (e.msg.canFind("not found")) {
-            if (!params.marker.empty) {
-                json["diagnostic"] = buildMarkerDiagnostic(fileLines,
-                        params.marker, params.scopeStart, params.scopeEnd);
-                json["suggestion"] = "re-read the file to find the exact marker text, then retry with a marker that exists in the file";
-            } else if (!params.searchContent.empty) {
-                json["diagnostic"] = buildBlockDiagnostic(fileLines,
-                        params.searchContent, params.scopeStart, params.scopeEnd);
-                json["suggestion"] = "re-read the file to verify exact content, then adjust your search block";
-            }
-        } else if (e.msg.canFind("matchIndex=")) {
-            // Nth-occurrence out of bounds: the error already reports the
-            // actual match count; attach the closest-match diagnostic too.
-            if (!params.marker.empty)
-                json["diagnostic"] = buildMarkerDiagnostic(fileLines,
-                        params.marker, params.scopeStart, params.scopeEnd);
-            else if (!params.searchContent.empty)
-                json["diagnostic"] = buildBlockDiagnostic(fileLines,
-                        params.searchContent, params.scopeStart, params.scopeEnd);
-            json["suggestion"] = "lower matchIndex to the reported occurrence count, or use replaceAll=true (with default matchIndex=1) to target every occurrence";
+    } catch (EditException e) {
+        try {
+            failure = renderExpectedEditFailure(e, fileLines, params, defaultEditDiagnosticOps());
+        } catch (Exception renderError) {
+            failure = renderUnexpectedEditFailure(renderError);
         }
-        logger.warningf("tool=editFile event=failure mode=%s targeting=%s path=%s errorType=%s dryRun=%s scope=%s",
-                mode_.to!string, targeting,
-                logPath, classifyEditError(e.msg), dryRun,
-                scopeLogValue(params.scopeStart, params.scopeEnd));
-        return ExecuteFuncResult(json.toString(JSONOptions.doNotEscapeSlashes), success: false);
+    } catch (Exception e) {
+        failure = renderUnexpectedEditFailure(e);
     }
+
+    // Resolve null delegates here so each failure has exactly one
+    // serialization, warning, and unsuccessful result.
+    auto serializeFailure = ops.serializeFailure;
+    if (serializeFailure is null)
+        serializeFailure = (JSONValue body, JSONOptions options) => body.toString(options);
+    auto logFailure = ops.logFailure;
+    if (logFailure is null)
+        logFailure = (string errorType) => logger.warningf(
+                "tool=editFile event=failure mode=%s targeting=%s path=%s errorType=%s dryRun=%s scope=%s",
+                mode_.to!string, targeting, logPath, errorType, dryRun,
+                scopeLogValue(params.scopeStart, params.scopeEnd));
+    const serialized = serializeFailure(failure.body, JSONOptions.doNotEscapeSlashes);
+    logFailure(failure.errorType);
+    return ExecuteFuncResult(serialized, success: false);
 }
