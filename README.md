@@ -4,10 +4,10 @@ An interactive AI agent with tool calling, RAG (Retrieval-Augmented Generation),
 
 ## Table of Contents
 
-- [Installation](#installation)
+- [Build and Installation](#build-and-installation)
 - [CLI Commands](#cli-commands)
 - [Examples](#examples)
-- [CLI Parameters](#cli-parameters)
+- [Global CLI Parameters](#global-cli-parameters)
 - [Slash Commands](#slash-commands)
 - [Chat Sessions](#chat-sessions)
 - [Configuration](#configuration)
@@ -15,36 +15,217 @@ An interactive AI agent with tool calling, RAG (Retrieval-Augmented Generation),
 - [Security & Configuration](#security--configuration)
 - [Tools](#tools)
 
-## Installation
+## Build and Installation
 
-### Prerequisites
+### Quick Start on Ubuntu/Debian (x86_64)
 
-- D compiler (DMD or LDC)
-- Dub package manager
-- GLFW ≥ 3.0 development package for the GUI backend (Ubuntu/Debian:
-  `libglfw3-dev`; EL7/EL9: `glfw-devel` from EPEL, to be confirmed by the
-  EL7/EL9 evidence run) — the CMake build fails with an install hint if it
-  is missing
-
-### Build
+Install the native build tools, then [download LDC 1.43+](https://github.com/ldc-developers/ldc) from the official LDC
+release. The official archive includes both `ldc2` and Dub; do not substitute
+the distribution's `ldc` and `dub` packages.
 
 ```bash
+sudo apt update
+sudo apt install -y \
+  git build-essential cmake pkg-config \
+  libncurses-dev libglfw3-dev \
+  curl ca-certificates xz-utils
+
+ldc_version=1.43.0
+ldc_archive="$(mktemp)"
+curl -fL \
+  "https://github.com/ldc-developers/ldc/releases/download/v${ldc_version}/ldc2-${ldc_version}-linux-x86_64.tar.xz" \
+  -o "$ldc_archive"
+mkdir -p "$HOME/.local/opt"
+tar -xJf "$ldc_archive" -C "$HOME/.local/opt"
+rm "$ldc_archive"
+export PATH="$HOME/.local/opt/ldc2-${ldc_version}/bin:$PATH"
+export DC=ldc2
+
+git clone https://github.com/joakim-brannstrom/llmfun.git
 cd llmfun
-dub build
+dub build --config=application
 ```
 
-The binary links GLFW normally, so the `libglfw3` runtime library (together
-with its client-library closure) must be present on the target machine. It is
-needed even for `--tui` runs — without it the process does not start. See
-`doc/tui_design.md` ("Graphical backend (GLFW + OpenGL3)") for the build and
-packaging details.
+To make the toolchain available in later sessions, add these lines to your
+shell startup file:
 
-sqlite-vec's SIMD kernels are enabled at build time per architecture:
-`-DSQLITE_VEC_ENABLE_AVX` on x86_64/amd64 and `-DSQLITE_VEC_ENABLE_NEON` on
-aarch64/arm64 (NEON is mandatory in the ARMv8-A baseline, so there is no
-pre-feature host to protect). The kernels themselves are selected at run
-time inside sqlite-vec from the one compiled object, so the binary stays
-safe on pre-AVX x86_64 hosts.
+```bash
+export PATH="$HOME/.local/opt/ldc2-1.43.0/bin:$PATH"
+export DC=ldc2
+```
+
+The executable is written to `./build/llmfun`. The `application` configuration
+is the default, so plain `dub build` is equivalent. Dub also builds the bundled
+SQLite, sqlite-vec, and C++ TUI components automatically; their makefiles do
+not need to be run separately.
+
+### Initial Configuration and First Run
+
+Before starting the agent, create a user configuration from the supplied
+example. The following commands do not overwrite an existing configuration:
+
+```bash
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$config_home/llmfun"
+cp -n config/example.yaml "$config_home/llmfun/config.yaml"
+```
+
+Edit `$config_home/llmfun/config.yaml` in your editor. At minimum, configure
+`codeModels` with a reachable chat model. Also adjust `summaryModel`,
+`visionModel`, and `embedConfig` when you use those features. The example
+points these services at `http://127.0.0.1:1234`; change the URLs, model names,
+and credential settings to match your environment. See [Configuration](#configuration)
+for the complete format.
+
+Start the agent from the source checkout root:
+
+```bash
+./build/llmfun agent --local-setup
+```
+
+`--local-setup` creates local data, chat, memory, dialogue, and workarea
+directories under the current directory; it does not install the binary or
+create a configuration file. Omit `--tui` to select the UI automatically, or
+use `--gui` to require the graphical interface. See [CLI Commands](#cli-commands)
+for UI behavior.
+
+### Supported Platforms and Build Prerequisites
+
+The quick start covers Ubuntu/Debian on Linux x86_64. On another distribution,
+install the equivalent native packages. For another architecture, choose the
+matching archive from the [official LDC releases](https://github.com/ldc-developers/ldc/releases).
+The build prerequisites are:
+
+- LDC 1.43.0 or newer and Dub, installed from an official LDC release archive
+  rather than the distribution's compiler packages.
+- Git, make, and C/C++ compilers. The C++ TUI requires C++17 support.
+- CMake 3.20 or newer.
+- The wide-character ncurses development library (`libncurses-dev` on
+  Ubuntu/Debian).
+- The GLFW 3.0 or newer development library (`libglfw3-dev` on
+  Ubuntu/Debian).
+- `pkg-config`, which is recommended to help CMake locate GLFW. CMake can also
+  discover GLFW through its package configuration or a direct library search.
+
+Other operating systems are not covered by this guide.
+
+### Build Configurations
+
+Use `application` for the normal application with remote model support. For an
+optimized build, run:
+
+```bash
+dub build --config=application --build=release
+```
+
+For in-process llama.cpp inference, use the
+`application-with-local-model` configuration instead:
+
+```bash
+git submodule update --init --recursive vendor/llama.cpp
+dub build --config=application-with-local-model
+```
+
+The llama.cpp submodule is needed only for this configuration, not for the
+default remote-model build. The local-model build places llama shared libraries
+in `./build` alongside the executable; keep those files together if you move
+the build. Additional native outputs and architecture details are documented
+in `doc/build.md`.
+
+### Install Outside the Build Directory
+
+After building, run the installation script from the source checkout root:
+
+```bash
+./install.sh
+export PATH="$HOME/local/llmfun/bin:$PATH"
+```
+
+The default prefix is `$HOME/local/llmfun`. Add the `PATH` export to your shell
+startup file to make it persistent. To choose another prefix, pass it as the
+first argument:
+
+```bash
+./install.sh "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The installer requires `rsync`, which can be installed on Ubuntu/Debian with
+`sudo apt install rsync`. It locates the source files relative to the script,
+so invoking the script by its absolute path also works from another directory.
+It installs the following layout:
+
+```text
+<prefix>/bin/llmfun
+<prefix>/bin/*.so*                 # when built with the local model
+<prefix>/llmfun/config/            # prompts and other configuration resources
+<prefix>/llmfun/data/skills/
+```
+
+The shared libraries must stay beside the executable because the local-model
+build uses an executable-relative runtime search path. The config and skills
+directories are managed copies synchronized with `rsync --delete`: reinstalling
+removes local edits there. Keep user configuration in
+`$XDG_CONFIG_HOME/llmfun/config.yaml` (normally `~/.config/llmfun/config.yaml`)
+instead of editing the installed resources.
+
+Leave `promptDir` unset or empty (`[]`) to discover the installed prompts.
+Configure `skillPathsSystem` explicitly with the executable-relative magic path
+so an existing XDG user skill directory cannot hide the packaged skills:
+
+```yaml
+skillPathsSystem:
+  - '@{llmfun}/../llmfun/data/skills'
+```
+
+Other relative paths in your configuration, such as `dataDir` and `workArea`,
+still depend on the invocation directory; use `--local-setup` for a per-project
+layout or change those paths to absolute paths.
+
+### Runtime Libraries
+
+The executable links GLFW dynamically. Install the `libglfw3` runtime library
+and its dependencies on the target machine even if you only use `--tui`;
+without them, the process does not start. On Ubuntu/Debian, installing
+`libglfw3-dev` for the build also installs the runtime package. See
+`doc/tui_design.md` for the GLFW discovery and packaging details.
+
+### Tests and Clean Rebuilds
+
+Run the unit test suite with:
+
+```bash
+dub test
+```
+
+To force a clean rebuild of the application and its native prerequisites:
+
+```bash
+dub clean
+make -f sqlite3.mak clean
+make -f tui.mak clean
+dub build --config=application
+```
+
+If you built the embedded local model, also clean its native build with
+`make -C local_model -f llamacpp.mak clean` before rebuilding.
+
+### Troubleshooting
+
+- If CMake reports `GLFW not found`, install the GLFW development package and
+  rerun `dub build`. On Ubuntu/Debian this is `libglfw3-dev`.
+- If linking fails for `ncursesw`, install the ncurses development package
+  (`libncurses-dev` on Ubuntu/Debian).
+- If the executable cannot load `libglfw` at startup, install the GLFW runtime
+  package (`libglfw3` on Ubuntu/Debian). A display is not needed merely to load
+  the library; use `--tui` when you do not want a graphical window.
+- If the local-model build cannot find llama.cpp sources, initialize the
+  submodule with `git submodule update --init --recursive vendor/llama.cpp`.
+- To bypass automatic configuration discovery, pass the file explicitly:
+
+```bash
+./build/llmfun --config /path/to/config.yaml agent --tui
+```
 
 ## CLI Commands
 
