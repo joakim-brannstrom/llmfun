@@ -7,6 +7,8 @@ import std.conv : text;
 import std.exception : enforce;
 import std.string : strip;
 
+import llm.tool_call.io : EditErrorKind, EditException;
+
 /// Maximum number of lines allowed in a multi-line marker.
 package enum size_t maxMarkerLines = 20;
 
@@ -23,12 +25,14 @@ package ScopeWindow resolveScope(long scopeStart, long scopeEnd, size_t fileLeng
     const hasScopeStart = scopeStart != -1;
     const hasScopeEnd = scopeEnd != -1;
     if (hasScopeStart && scopeStart < 1)
-        throw new Exception(i"parameter scopeStart $(scopeStart) must be >= 1".text);
-    if (hasScopeEnd && scopeEnd < 1)
-        throw new Exception(i"parameter scopeEnd $(scopeEnd) must be >= 1".text);
-    if (hasScopeStart && hasScopeEnd && scopeStart > scopeEnd)
-        throw new Exception(i"parameter scopeStart ($(scopeStart)) must be <= scopeEnd ($(scopeEnd))"
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter scopeStart $(scopeStart) must be >= 1"
                 .text);
+    if (hasScopeEnd && scopeEnd < 1)
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter scopeEnd $(scopeEnd) must be >= 1"
+                .text);
+    if (hasScopeStart && hasScopeEnd && scopeStart > scopeEnd)
+        throw new EditException(EditErrorKind.invalidParameter, i"parameter scopeStart ($(
+                scopeStart)) must be <= scopeEnd ($(scopeEnd))".text);
     size_t begin = 0;
     size_t endExclusive = fileLength;
     if (hasScopeStart || hasScopeEnd) {

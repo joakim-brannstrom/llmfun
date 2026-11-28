@@ -17,8 +17,7 @@ import std.sumtype : match;
 import my.path : AbsolutePath;
 
 import llm.config : PathCategory;
-import llm.tool_call.io : classifyEditError, FileContext, sanitizeLogPath,
-    fileEndsWithNewline, writeLines;
+import llm.tool_call.io : FileContext, sanitizeLogPath, fileEndsWithNewline, writeLines;
 import llm.tool_call.io.grep : NativeGrepRequest, compileNativeGrepRequest, runNativeGrep;
 import llm.tool_call.utility;
 import llm.tool_call;

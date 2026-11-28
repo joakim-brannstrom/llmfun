@@ -83,7 +83,7 @@ package struct EditResult {
  *     line count change (contentLineCount - removedLineCount).
  *
  * Throws:
- *     Exception on invalid target ranges or remove mode with non-empty content.
+ *     Exception for resolved-target range and remove-content backstops.
  */
 package EditResult editFileInMemory(string[] fileLines, EditMode mode,
         string content, EditTarget target) @safe {

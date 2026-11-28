@@ -6,7 +6,7 @@ version (unittest) {
     import std.conv : to;
     import std.algorithm : canFind, startsWith;
     import std.array : empty, join;
-    import std.json : parseJSON, JSONType;
+    import std.json : parseJSON, JSONType, JSONValue, JSONOptions;
     import std.string : splitLines;
     import std.typecons : Nullable;
 
@@ -786,7 +786,854 @@ unittest {
     }
 }
 
-@("log helpers sanitize paths, classify edit error strings, and format scope text")
+@("EditException keeps kind and message and editErrorKindToken maps every kind to its exact token")
+unittest {
+    struct KindToken {
+        EditErrorKind kind;
+        string token;
+    }
+
+    foreach (pair; [
+        KindToken(EditErrorKind.fragmentGuard, "fragment_guard"),
+        KindToken(EditErrorKind.autoCountRequired, "auto_count_required"),
+        KindToken(EditErrorKind.ambiguousTargeting, "ambiguous_targeting"),
+        KindToken(EditErrorKind.missingTargeting, "missing_targeting"),
+        KindToken(EditErrorKind.staleBylineTarget, "stale_byline_target"),
+        KindToken(EditErrorKind.searchNotFound, "search_not_found"),
+        KindToken(EditErrorKind.matchIndexOutOfBounds, "match_index_oob"),
+        KindToken(EditErrorKind.rangeOutOfBounds, "range_oob"),
+        KindToken(EditErrorKind.invalidParameter, "invalid_parameter"),
+    ]) {
+        auto wording = "completely unrelated wording (" ~ pair.token ~ ")";
+        auto e = new EditException(pair.kind, wording);
+        assert(e.kind == pair.kind, pair.token);
+        assert(e.msg == wording, pair.token);
+        assert(editErrorKindToken(pair.kind) == pair.token, pair.token);
+    }
+}
+
+@(
+        "selected expected edit failures preserve their kind and token pairs without message classification")
+unittest {
+    struct Correction {
+        string origin;
+        EditErrorKind kind;
+        string token;
+    }
+
+    foreach (c; [
+        Correction("remove with non-empty content", EditErrorKind.invalidParameter,
+                "invalid_parameter"),
+        Correction("fragmentOk with a non-replace mode",
+                EditErrorKind.invalidParameter, "invalid_parameter"),
+        Correction("fragmentOk without marker targeting",
+                EditErrorKind.invalidParameter, "invalid_parameter"),
+        Correction("multi-line marker exceeding maxMarkerLines",
+                EditErrorKind.invalidParameter, "invalid_parameter"),
+        Correction("byLine verifyContent mismatch",
+                EditErrorKind.staleBylineTarget, "stale_byline_target"),
+    ]) {
+        auto e = new EditException(c.kind, "unrelated wording");
+        assert(e.kind == c.kind, c.origin);
+        assert(editErrorKindToken(e.kind) == c.token, c.origin);
+    }
+}
+
+@("zero and negative matchIndex reject with invalidParameter")
+unittest {
+    foreach (badIndex; [0L, -3L]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a", matchIndex: badIndex);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, badIndex.to!string);
+    }
+}
+
+@("remove with non-empty content rejects with invalidParameter and its exact message")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.remove, "x", marker: "a");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "parameter mode is 'remove' but content is not empty", e.msg);
+    }
+    assert(threw);
+}
+
+@("replaceAll with append, insert_after, or insert_before rejects with invalidParameter")
+unittest {
+    foreach (mode; [
+        EditMode.append, EditMode.insert_after, EditMode.insert_before
+    ]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a"], mode, "x", marker: "a", replaceAll: true);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, mode.to!string);
+    }
+}
+
+@(
+        "supplied scopeStart of zero or below -1 rejects with invalidParameter while -1 leaves the bound omitted")
+unittest {
+    foreach (badStart; [0L, -2L]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a", scopeStart: badStart);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, badStart.to!string);
+
+        threw = false;
+        try {
+            resolveScope(badStart, -1, 1);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, badStart.to!string);
+    }
+    auto res = editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a", scopeStart: -1);
+    assert(res.lines == ["x"], res.lines.to!string);
+}
+
+@(
+        "supplied scopeEnd of zero or below -1 rejects with invalidParameter while -1 leaves the bound omitted")
+unittest {
+    foreach (badEnd; [0L, -2L]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a", "b"], EditMode.replace, "x", marker: "b", scopeEnd: badEnd);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, badEnd.to!string);
+
+        threw = false;
+        try {
+            resolveScope(-1, badEnd, 2);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, badEnd.to!string);
+    }
+    auto res = editFileUnifiedMemory(["a", "b"], EditMode.replace, "x",
+            marker: "b", scopeEnd: -1);
+    assert(res.lines == ["a", "x"], res.lines.to!string);
+}
+
+@("reversed supplied scope bounds reject with invalidParameter and its exact message")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a",
+                scopeStart: 10, scopeEnd: 5);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "parameter scopeStart (10) must be <= scopeEnd (5)", e.msg);
+    }
+    assert(threw);
+}
+
+@("fragmentOk with a non-replace mode rejects with invalidParameter before zero-targeting handling")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.append, "x", fragmentOk: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+    }
+    assert(threw);
+
+    struct ModeContent {
+        EditMode mode;
+        string content;
+    }
+
+    foreach (mc; [
+        ModeContent(EditMode.remove, ""), ModeContent(EditMode.insert_after,
+                "x"), ModeContent(EditMode.insert_before, "x"),
+    ]) {
+        threw = false;
+        try {
+            editFileUnifiedMemory(["a"], mc.mode, mc.content, marker: "a", fragmentOk: true);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        }
+        assert(threw, mc.mode.to!string);
+    }
+}
+
+@("every non-append mode without targeting rejects with missingTargeting while append succeeds")
+unittest {
+    struct ModeContent {
+        EditMode mode;
+        string content;
+    }
+
+    foreach (mc; [
+        ModeContent(EditMode.replace, "x"),
+        ModeContent(EditMode.insert_after, "x"),
+        ModeContent(EditMode.insert_before, "x"), ModeContent(EditMode.remove, ""),
+    ]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a"], mc.mode, mc.content);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.missingTargeting, e.msg);
+        }
+        assert(threw, mc.mode.to!string);
+    }
+    auto res = editFileUnifiedMemory(["a"], EditMode.append, "x");
+    assert(res.lines == ["a", "x"], res.lines.to!string);
+}
+
+@("multiple targeting parameters reject with ambiguousTargeting and name every provided method")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1, marker: "a");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.ambiguousTargeting, e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a", searchContent: "a");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.ambiguousTargeting, e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1,
+                marker: "a", searchContent: "a");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.ambiguousTargeting, e.msg);
+        assert(e.msg.canFind("startLine, marker, searchContent"), e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "replaceAll with byLine targeting rejects with invalidParameter and its exact message before matchIndex validation")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1, replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "replaceAll is not supported with byLine targeting (there is no search pattern)",
+                e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1,
+                replaceAll: true, matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg.canFind("replaceAll is not supported with byLine"), e.msg);
+    }
+    assert(threw);
+}
+
+@("matchIndex above one with replaceAll rejects with invalidParameter")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", marker: "a",
+                replaceAll: true, matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+    }
+    assert(threw);
+}
+
+@("fragmentOk without marker targeting rejects with invalidParameter for byLine and byContent")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1, fragmentOk: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "x", searchContent: "b",
+                fragmentOk: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "expected render: non-search kinds keep exactly error/ok, their token, and never call a diagnostic builder")
+unittest {
+    string[] fileLines = ["a", "b"];
+    auto params = UnifiedEditFileParams(path: "f.txt", content: "x", mode: "replace",
+            marker: "a", searchContent: "a");
+
+    size_t builderCalls = 0;
+    EditDiagnosticOps diagnostics;
+    diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+        ++builderCalls;
+        return JSONValue.emptyObject;
+    };
+    diagnostics.block = diagnostics.marker;
+
+    const triggers = [
+        EditErrorKind.fragmentGuard: "the edit was refused before any change (use fragmentOk=true to edit inside a larger code block)",
+        EditErrorKind.autoCountRequired: "pass count=N (with a startLine inside a larger code block) to replace only the block's lines",
+        EditErrorKind.ambiguousTargeting: "ambiguous targeting: multiple targeting parameters provided (startLine, marker)",
+        EditErrorKind.missingTargeting: "no targeting method specified. Provide exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent)",
+        EditErrorKind.staleBylineTarget: "Path 'f.txt' was modified by a successful edit earlier in this session; line numbers may be stale — re-read it with readFile, then retry with fresh startLine/count, or switch to byMarker/byContent targeting.",
+        EditErrorKind.rangeOutOfBounds: "byContent target at line 1 with count 5 exceeds file length",
+        EditErrorKind.invalidParameter: "explicit count is not supported with replaceAll and byContent; each occurrence replaces the full matched block (omit count, or use byMarker with count for fixed-size blocks)",
+    ];
+    foreach (kind, trigger; triggers) {
+        auto rendered = renderExpectedEditFailure(new EditException(kind,
+                trigger), fileLines, params, diagnostics);
+        assert(rendered.body.object.length == 2, trigger);
+        assert(rendered.body["ok"].boolean == false, trigger);
+        assert(rendered.body["error"].str == trigger, trigger);
+        assert(!("errorType" in rendered.body), trigger);
+        assert(!("diagnostic" in rendered.body) && !("suggestion" in rendered.body), trigger);
+        assert(rendered.errorType == editErrorKindToken(kind), trigger);
+    }
+    assert(builderCalls == 0);
+}
+
+@(
+        "unexpected render: generic failures keep exactly error/ok with the other token regardless of message wording")
+unittest {
+    const phrases = [
+        "marker 'a' not found in file",
+        "marker 'a' not found in file within scope up to line 1",
+        "search block not found in file",
+        "search block not found in file within scope [1, 2]",
+        "matchIndex=2 but only 1 occurrence of marker 'a' was found",
+        "matchIndex=3 but only 2 occurrences of the search block were found",
+        "marker at line 3 with count 5 exceeds file length",
+        "byContent target at line 2 with count 5 exceeds file length",
+        "endLine 6 exceeds file length 5", "startLine 4 exceeds file length 3",
+        "searchContent must contain at least one non-empty line (all lines are empty or whitespace)",
+        "explicit count is not supported with replaceAll and byContent; each occurrence replaces the full matched block (omit count, or use byMarker with count for fixed-size blocks)",
+        "parameter mode is 'remove' but content is not empty",
+        "the edit was refused before any change (use fragmentOk=true to edit inside a larger code block)",
+        "pass count=N (with a startLine inside a larger code block) to replace only the block's lines",
+        "ambiguous targeting: multiple targeting parameters provided (startLine, marker)",
+        "no targeting method specified. Provide exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent)",
+        "Path 'a.md' was modified by a successful edit earlier in this session; line numbers may be stale — re-read it with readFile, then retry with fresh startLine/count, or switch to byMarker/byContent targeting.",
+        "findCodeBlock returned zero-length match",
+    ];
+    foreach (phrase; phrases) {
+        auto rendered = renderUnexpectedEditFailure(new Exception(phrase));
+        assert(rendered.body.object.length == 2, phrase);
+        assert(rendered.body["ok"].boolean == false, phrase);
+        assert(rendered.body["error"].str == phrase, phrase);
+        assert(rendered.errorType == "other", phrase);
+        assert(!("errorType" in rendered.body), phrase);
+        assert(!("diagnostic" in rendered.body) && !("suggestion" in rendered.body), phrase);
+    }
+}
+
+@(
+        "expected render: marker and block targeting select their diagnostic and suggestion for both search kinds")
+unittest {
+    string[] fileLines = ["a", "b"];
+
+    foreach (kind; [
+        EditErrorKind.searchNotFound, EditErrorKind.matchIndexOutOfBounds
+    ]) {
+        // Marker targeting: the marker spy is the only builder invoked and
+        // receives the marker plus the params scope untouched.
+        {
+            size_t markerCalls = 0;
+            size_t blockCalls = 0;
+            string markerTarget;
+            long markerScopeStart;
+            long markerScopeEnd;
+            EditDiagnosticOps diagnostics;
+            diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+                ++markerCalls;
+                markerTarget = target;
+                markerScopeStart = scopeStart;
+                markerScopeEnd = scopeEnd;
+                auto d = JSONValue.emptyObject;
+                d["which"] = "marker-spy";
+                return d;
+            };
+            diagnostics.block = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+                ++blockCalls;
+                auto d = JSONValue.emptyObject;
+                d["which"] = "block-spy";
+                return d;
+            };
+            auto params = UnifiedEditFileParams(path: "f.txt", content: "x",
+                    mode: "replace", marker: "a", scopeStart: 2, scopeEnd: 3);
+            auto rendered = renderExpectedEditFailure(new EditException(kind,
+                    "miss"), fileLines, params, diagnostics);
+            assert(rendered.body.object.length == 4, rendered.body.toString);
+            assert(rendered.body["diagnostic"]["which"].str == "marker-spy");
+            assert(rendered.body["suggestion"].str == (kind == EditErrorKind.searchNotFound ? "re-read the file to find the exact marker text, then retry with a marker that exists in the file" : "lower matchIndex to the reported occurrence count, or use replaceAll=true (with default matchIndex=1) to target every occurrence"));
+            assert(rendered.body["error"].str == "miss");
+            assert(rendered.body["ok"].boolean == false);
+            assert(rendered.errorType == editErrorKindToken(kind));
+            assert(!("errorType" in rendered.body));
+            assert(markerCalls == 1 && blockCalls == 0);
+            assert(markerTarget == "a");
+            assert(markerScopeStart == 2 && markerScopeEnd == 3);
+        }
+
+        // Block targeting invokes only the block spy and selects the block suggestion.
+        {
+            size_t markerCalls = 0;
+            size_t blockCalls = 0;
+            string blockTarget;
+            EditDiagnosticOps diagnostics;
+            diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+                ++markerCalls;
+                auto d = JSONValue.emptyObject;
+                d["which"] = "marker-spy";
+                return d;
+            };
+            diagnostics.block = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+                ++blockCalls;
+                blockTarget = target;
+                auto d = JSONValue.emptyObject;
+                d["which"] = "block-spy";
+                return d;
+            };
+            auto params = UnifiedEditFileParams(path: "f.txt", content: "x",
+                    mode: "replace", searchContent: "a\nb", scopeStart: 2, scopeEnd: 3);
+            auto rendered = renderExpectedEditFailure(new EditException(kind,
+                    "miss"), fileLines, params, diagnostics);
+            assert(rendered.body.object.length == 4, rendered.body.toString);
+            assert(rendered.body["diagnostic"]["which"].str == "block-spy");
+            assert(rendered.body["suggestion"].str == (kind == EditErrorKind.searchNotFound ? "re-read the file to verify exact content, then adjust your search block" : "lower matchIndex to the reported occurrence count, or use replaceAll=true (with default matchIndex=1) to target every occurrence"));
+            assert(rendered.body["error"].str == "miss");
+            assert(rendered.body["ok"].boolean == false);
+            assert(rendered.errorType == editErrorKindToken(kind));
+            assert(!("errorType" in rendered.body));
+            assert(markerCalls == 0 && blockCalls == 1);
+            assert(blockTarget == "a\nb");
+        }
+    }
+}
+
+@(
+        "expected render: a throwing diagnostic builder propagates and the exception renders as other with two keys")
+unittest {
+    EditDiagnosticOps diagnostics;
+    diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+        throw new Exception("marker spy exploded ('not found', matchIndex=2)");
+    };
+    diagnostics.block = diagnostics.marker;
+    auto params = UnifiedEditFileParams(path: "f.txt", content: "x", mode: "replace", marker: "a");
+
+    // Builder failures propagate to the boundary, which reroutes them
+    // before serialization or logging.
+    bool threw = false;
+    try {
+        renderExpectedEditFailure(new EditException(EditErrorKind.searchNotFound,
+                "search block not found in file"), ["a"], params, diagnostics);
+    } catch (Exception e) {
+        threw = true;
+        assert(e.msg.canFind("exploded"), e.msg);
+
+        // Error-like builder messages still render through the generic path without diagnostics.
+        auto rerouted = renderUnexpectedEditFailure(e);
+        assert(rerouted.body.object.length == 2);
+        assert(rerouted.body["ok"].boolean == false);
+        assert(rerouted.body["error"].str == "marker spy exploded ('not found', matchIndex=2)");
+        assert(rerouted.errorType == "other");
+        assert(!("errorType" in rerouted.body));
+        assert(!("diagnostic" in rerouted.body) && !("suggestion" in rerouted.body));
+    }
+    assert(threw);
+}
+
+@("boundary: typed failures serialize and log exactly once with the rendered token while success and non-search kinds stay minimal")
+unittest {
+    auto ctx = makeTestContext("edit_render_boundary");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\nb\n");
+
+    size_t serializeCalls = 0;
+    JSONOptions lastOptions;
+    size_t logCalls = 0;
+    string[] loggedTokens;
+    EditToolOps ops;
+    ops.serializeFailure = (JSONValue body, JSONOptions options) {
+        ++serializeCalls;
+        lastOptions = options;
+        return
+        body.toString(options);
+    };
+    ops.logFailure = (string errorType) { ++logCalls; loggedTokens ~= errorType; };
+
+    // A real byContent miss: kind-driven search rendering at the boundary.
+    auto result = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", searchContent: "zzz"), ops);
+    assert(!result.success);
+    auto json = parseJSON(result.msg);
+    assert(!json["ok"].boolean);
+    assert(json["error"].str == "search block not found in file");
+    assert(json["diagnostic"].type == JSONType.object);
+    assert(json["suggestion"].str
+            == "re-read the file to verify exact content, then adjust your search block");
+    assert(!("errorType" in json));
+    assert(serializeCalls == 1);
+    assert(lastOptions == JSONOptions.doNotEscapeSlashes);
+    assert(logCalls == 1);
+    assert(loggedTokens == ["search_not_found"]);
+
+    auto okResult = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", marker: "a"), ops);
+    assert(okResult.success);
+    assert(serializeCalls == 1);
+    assert(logCalls == 1);
+
+    auto invalid = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", searchContent: "a", matchIndex: 0), ops);
+    assert(!invalid.success);
+    auto invalidJson = parseJSON(invalid.msg);
+    assert(invalidJson["ok"].boolean == false);
+    assert(invalidJson.object.length == 2, invalid.msg);
+    assert(invalidJson["error"].str.canFind("matchIndex"), invalid.msg);
+    assert(!("diagnostic" in invalidJson) && !("suggestion" in invalidJson));
+    assert(loggedTokens == ["search_not_found", "invalid_parameter"]);
+}
+
+@("unexpected render: error-like wording keeps other with exactly error/ok")
+unittest {
+    // Error-like wording must not trigger structured diagnostics or expose
+    // the internal error token in the response body.
+    const messages = [
+        "the edit was refused before any change", "pass count=",
+        "ambiguous targeting", "no targeting method specified",
+        "line numbers may be stale", "not found", "matchIndex=",
+        "exceeds file length", "must be", "may NOT", "cannot be used",
+        "cannot be combined", "not supported", "must not be empty", "must contain",
+    ];
+    foreach (msg; messages) {
+        auto rendered = renderUnexpectedEditFailure(new Exception(msg));
+        assert(rendered.errorType == "other", msg);
+        assert(rendered.body.object.length == 2, msg);
+        assert(rendered.body["ok"].boolean == false, msg);
+        assert(rendered.body["error"].str == msg, msg);
+        assert(!("errorType" in rendered.body), msg);
+        assert(!("diagnostic" in rendered.body) && !("suggestion" in rendered.body), msg);
+    }
+}
+
+@(
+        "expected render: every kind keeps its token with unrelated wording; only search kinds augment diagnostics")
+unittest {
+    string[] fileLines = ["a", "b"];
+    size_t markerCalls;
+    size_t blockCalls;
+    EditDiagnosticOps diagnostics;
+    diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+        ++markerCalls;
+        auto d = JSONValue.emptyObject;
+        d["which"] = "marker-spy";
+        return d;
+    };
+    diagnostics.block = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+        ++blockCalls;
+        auto d = JSONValue.emptyObject;
+        d["which"] = "block-spy";
+        return d;
+    };
+
+    // Unrelated messages ensure classification does not inspect error text.
+    const unrelated = [
+        EditErrorKind.fragmentGuard: "granite petals linger 41",
+        EditErrorKind.autoCountRequired: "amber ferrets wander 12",
+        EditErrorKind.ambiguousTargeting: "cobalt meadows drift 7",
+        EditErrorKind.missingTargeting: "tundra lanterns hum 9",
+        EditErrorKind.staleBylineTarget: "vellum cranes tilt 3",
+        EditErrorKind.searchNotFound: "peppermint satellites gleam 6",
+        EditErrorKind.matchIndexOutOfBounds: "orchard anchors mumble 8",
+        EditErrorKind.rangeOutOfBounds: "basalt compasses simmer 5",
+        EditErrorKind.invalidParameter: "cedar kettles sparkle 2",
+    ];
+
+    // Search kinds: kind/parameter-driven diagnostics survive unrelated
+    // wording - marker targeting selects the marker diagnostic, block
+    // targeting the block diagnostic.
+    foreach (kind; [
+        EditErrorKind.searchNotFound, EditErrorKind.matchIndexOutOfBounds
+    ]) {
+        auto markerParams = UnifiedEditFileParams(path: "f.txt", content: "x",
+                mode: "replace", marker: "a", scopeStart: 2, scopeEnd: 3);
+        auto rendered = renderExpectedEditFailure(new EditException(kind,
+                unrelated[kind]), fileLines, markerParams, diagnostics);
+        assert(rendered.body.object.length == 4, kind.to!string);
+        assert(rendered.body["ok"].boolean == false, kind.to!string);
+        assert(rendered.body["error"].str == unrelated[kind], kind.to!string);
+        assert(rendered.body["diagnostic"]["which"].str == "marker-spy", kind.to!string);
+        assert(rendered.errorType == editErrorKindToken(kind), kind.to!string);
+        assert(!("errorType" in rendered.body), kind.to!string);
+
+        auto blockParams = UnifiedEditFileParams(path: "f.txt", content: "x",
+                mode: "replace", searchContent: "a\nb");
+        auto blockRendered = renderExpectedEditFailure(new EditException(kind,
+                unrelated[kind]), fileLines, blockParams, diagnostics);
+        assert(blockRendered.body.object.length == 4, kind.to!string);
+        assert(blockRendered.body["diagnostic"]["which"].str == "block-spy", kind.to!string);
+        assert(blockRendered.errorType == editErrorKindToken(kind), kind.to!string);
+        assert(!("errorType" in blockRendered.body), kind.to!string);
+    }
+
+    foreach (kind; [
+        EditErrorKind.fragmentGuard, EditErrorKind.autoCountRequired,
+        EditErrorKind.ambiguousTargeting, EditErrorKind.missingTargeting,
+        EditErrorKind.staleBylineTarget, EditErrorKind.rangeOutOfBounds,
+        EditErrorKind.invalidParameter
+    ]) {
+        auto params = UnifiedEditFileParams(path: "f.txt", content: "x", mode: "replace",
+                marker: "a", searchContent: "a");
+        auto rendered = renderExpectedEditFailure(new EditException(kind,
+                unrelated[kind]), fileLines, params, diagnostics);
+        assert(rendered.body.object.length == 2, kind.to!string);
+        assert(rendered.body["ok"].boolean == false, kind.to!string);
+        assert(rendered.body["error"].str == unrelated[kind], kind.to!string);
+        assert(rendered.errorType == editErrorKindToken(kind), kind.to!string);
+        assert(!("errorType" in rendered.body), kind.to!string);
+        assert(!("diagnostic" in rendered.body) && !("suggestion" in rendered.body),
+                kind.to!string);
+    }
+    assert(markerCalls == 2 && blockCalls == 2);
+}
+
+@("expected render: non-search kinds ignore message wording and never build diagnostics")
+unittest {
+    string[] fileLines = ["a", "b"];
+    size_t markerCalls;
+    size_t blockCalls;
+    EditDiagnosticOps diagnostics;
+    diagnostics.marker = (string[] fileLines, string target, long scopeStart, long scopeEnd) {
+        ++markerCalls;
+        return JSONValue.emptyObject;
+    };
+    diagnostics.block = diagnostics.marker;
+
+    auto params = UnifiedEditFileParams(path: "f.txt", content: "x", mode: "replace",
+            marker: "a", searchContent: "a");
+    const triggers = [
+        "marker 'zzz' not found in file",
+        "matchIndex=3 but only 2 occurrences of marker 'a' were found",
+        "pass count=3 to replace 3 lines starting at the marker",
+        "parameter matchIndex 0 must be >= 1",
+        "matchIndex > 1 cannot be combined with replaceAll",
+        "replaceAll is not supported with byLine targeting",
+        "parameter mode is 'remove' but content is not empty",
+        "marker must not exceed 20 lines (got 21)",
+    ];
+    foreach (kind; [
+        EditErrorKind.fragmentGuard, EditErrorKind.autoCountRequired,
+        EditErrorKind.ambiguousTargeting, EditErrorKind.missingTargeting,
+        EditErrorKind.staleBylineTarget, EditErrorKind.rangeOutOfBounds,
+        EditErrorKind.invalidParameter
+    ]) {
+        foreach (trigger; triggers) {
+            auto rendered = renderExpectedEditFailure(new EditException(kind,
+                    trigger), fileLines, params, diagnostics);
+            assert(rendered.body.object.length == 2, kind.to!string ~ ": " ~ trigger);
+            assert(rendered.body["error"].str == trigger, kind.to!string ~ ": " ~ trigger);
+            assert(rendered.errorType == editErrorKindToken(kind), kind.to!string ~ ": " ~ trigger);
+            assert(!("errorType" in rendered.body), kind.to!string ~ ": " ~ trigger);
+            assert(!("diagnostic" in rendered.body)
+                    && !("suggestion" in rendered.body), kind.to!string ~ ": " ~ trigger);
+        }
+    }
+    assert(markerCalls == 0 && blockCalls == 0);
+}
+
+@("boundary: remove with non-empty content logs invalid_parameter")
+unittest {
+    auto ctx = makeTestContext("remove_nonempty_content_token");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\n");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    auto result = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "remove", marker: "a"), ops);
+    assert(!result.success, result.msg);
+    auto json = parseJSON(result.msg);
+    assert(json.object.length == 2, result.msg);
+    assert(json["ok"].boolean == false, result.msg);
+    assert(json["error"].str == "parameter mode is 'remove' but content is not empty", result.msg);
+    assert(!("errorType" in json), result.msg);
+    assert(!("diagnostic" in json) && !("suggestion" in json), result.msg);
+    assert(loggedTokens == ["invalid_parameter"], loggedTokens.to!string);
+}
+
+@("boundary: fragmentOk with a non-replace mode logs invalid_parameter")
+unittest {
+    auto ctx = makeTestContext("fragment_mode_token");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\n");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    const message = "fragmentOk is only valid with replace mode (replace or replaceAll); it has no effect with remove (whole lines are deleted) or insert modes (the marker line is kept)";
+
+    // Zero-target append: the valid no-targeting append shape, refused only
+    // because fragmentOk is set - the fragmentOk check precedes it.
+    auto append = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "append", fragmentOk: true), ops);
+    assert(!append.success, append.msg);
+    auto appendJson = parseJSON(append.msg);
+    assert(appendJson.object.length == 2, append.msg);
+    assert(appendJson["ok"].boolean == false, append.msg);
+    assert(appendJson["error"].str == message, append.msg);
+    assert(!("errorType" in appendJson), append.msg);
+    assert(!("diagnostic" in appendJson) && !("suggestion" in appendJson), append.msg);
+    assert(loggedTokens == ["invalid_parameter"], loggedTokens.to!string);
+
+    auto insert = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "insert_after", marker: "a", fragmentOk: true), ops);
+    assert(!insert.success, insert.msg);
+    auto insertJson = parseJSON(insert.msg);
+    assert(insertJson.object.length == 2, insert.msg);
+    assert(insertJson["error"].str == message, insert.msg);
+    assert(!("errorType" in insertJson), insert.msg);
+    assert(loggedTokens == ["invalid_parameter", "invalid_parameter"], loggedTokens.to!string);
+}
+
+@("boundary: fragmentOk without marker targeting logs invalid_parameter")
+unittest {
+    auto ctx = makeTestContext("fragment_target_token");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\nb\n");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    const message = "fragmentOk is only valid with marker (byMarker) targeting; it has no effect with startLine (byLine) or searchContent (byContent) targeting";
+
+    auto byLine = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", startLine: 1, count: 1, fragmentOk: true), ops);
+    assert(!byLine.success, byLine.msg);
+    auto byLineJson = parseJSON(byLine.msg);
+    assert(byLineJson.object.length == 2, byLine.msg);
+    assert(byLineJson["error"].str == message, byLine.msg);
+    assert(!("errorType" in byLineJson), byLine.msg);
+    assert(loggedTokens == ["invalid_parameter"], loggedTokens.to!string);
+
+    auto byContent = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", searchContent: "b", fragmentOk: true), ops);
+    assert(!byContent.success, byContent.msg);
+    auto byContentJson = parseJSON(byContent.msg);
+    assert(byContentJson.object.length == 2, byContent.msg);
+    assert(byContentJson["error"].str == message, byContent.msg);
+    assert(!("errorType" in byContentJson), byContent.msg);
+    assert(loggedTokens == ["invalid_parameter", "invalid_parameter"], loggedTokens.to!string);
+}
+
+@("boundary: an oversized multi-line marker logs invalid_parameter")
+unittest {
+    auto ctx = makeTestContext("oversized_marker_token");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\n");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    string[] tooLong;
+    foreach (i; 0 .. 21)
+        tooLong ~= "m" ~ i.to!string;
+
+    auto result = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", marker: tooLong.join("\n")), ops);
+    assert(!result.success, result.msg);
+    auto json = parseJSON(result.msg);
+    assert(json.object.length == 2, result.msg);
+    assert(json["ok"].boolean == false, result.msg);
+    assert(json["error"].str == "marker must not exceed 20 lines (got 21)", result.msg);
+    assert(!("errorType" in json), result.msg);
+    assert(!("diagnostic" in json) && !("suggestion" in json), result.msg);
+    assert(loggedTokens == ["invalid_parameter"], loggedTokens.to!string);
+}
+
+@("boundary: a byLine verifyContent mismatch logs stale_byline_target")
+unittest {
+    auto ctx = makeTestContext("stale_target_token");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\nb\n");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    auto result = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "x", mode: "replace", startLine: 1, count: 1, verifyContent: "b"), ops);
+    assert(!result.success, result.msg);
+    auto json = parseJSON(result.msg);
+    assert(json.object.length == 2, result.msg);
+    assert(json["ok"].boolean == false, result.msg);
+    assert(json["error"].str == "byLine verifyContent mismatch: expected target lines to match verifyContent, but found different content. Actual content:\na\n\nExpected verifyContent:\nb\n\nSuggestion: re-read the file to get current line numbers, or use byMarker/byContent targeting which searches for content rather than relying on line numbers.",
+            result.msg);
+    assert(!("errorType" in json), result.msg);
+    assert(!("diagnostic" in json) && !("suggestion" in json), result.msg);
+    assert(loggedTokens == ["stale_byline_target"], loggedTokens.to!string);
+}
+
+@("log helpers sanitize paths, resolve targeting methods, and format scope text")
 unittest {
     // Structured logging helpers.
     assert(sanitizeLogPath("a/b/c.txt") == "a/b/c.txt");
@@ -795,36 +1642,6 @@ unittest {
     assert(sanitizeLogPath("/etc/passwd") == "etc/passwd");
     assert(sanitizeLogPath("") == "(workarea)");
     assert(sanitizeLogPath("../..") == "(workarea)");
-
-    assert(classifyEditError("marker 'zzz' not found in file") == "search_not_found");
-    assert(classifyEditError("search block not found in file") == "search_not_found");
-    assert(classifyEditError(
-            "ambiguous targeting: multiple targeting parameters provided (startLine, marker)") == "ambiguous_targeting");
-    assert(classifyEditError(
-            "no targeting method specified. Provide exactly one of: startLine, marker, searchContent") == "missing_targeting");
-    assert(classifyEditError("no targeting method specified. Provide exactly one of: startLine (byLine), marker (byMarker), or searchContent (byContent), or use mode=append with no targeting to append at the end of the file") == "missing_targeting");
-    assert(classifyEditError("marker at line 3 with count 5 exceeds file length") == "range_oob");
-    assert(classifyEditError("parameter matchIndex 0 must be >= 1") == "invalid_parameter");
-    assert(classifyEditError(
-            "replaceAll is not supported with byLine targeting") == "invalid_parameter");
-    assert(classifyEditError(
-            "matchIndex=3 but only 2 occurrences of marker 'a' were found") == "match_index_oob");
-    assert(classifyEditError(
-            "matchIndex=2 but only 1 occurrence of the search block was found") == "match_index_oob");
-    assert(classifyEditError(
-            "matchIndex > 1 cannot be combined with replaceAll") == "invalid_parameter");
-    assert(classifyEditError("some unknown failure") == "other");
-
-    assert(classifyEditError(
-            "marker 'zzz' not found in file within scope [10, 20]") == "search_not_found");
-    assert(classifyEditError(
-            "search block not found in file within scope from line 10") == "search_not_found");
-    assert(classifyEditError("parameter scopeStart 0 must be >= 1") == "invalid_parameter");
-    assert(classifyEditError(
-            "parameter scopeStart (20) must be <= scopeEnd (10)") == "invalid_parameter");
-
-    assert(classifyEditError("marker 'm' matched as a strict substring inside longer line(s); the edit was refused before any change. Matched lines longer than the marker: line 2: 'target'. Pass a longer marker that covers the full line(s), or pass fragmentOk=true to replace whole lines deliberately.") == "fragment_guard");
-    assert(classifyEditError("marker matches 1 line but content has 3 lines; pass count=3 to replace 3 lines starting at the marker, or use a multi-line marker to auto-size the target") == "auto_count_required");
 
     assert(targetingMethodOf(UnifiedEditFileParams("p.txt", "x", "replace",
             startLine: 1, count: 1)) == "byLine");
@@ -1077,9 +1894,6 @@ unittest {
 
 @("byMarker replace with multi-line content and explicit count replaces that many lines")
 unittest {
-    // === byMarker + replace + multi-line content + explicit count: the
-    // content-line-count auto-derive was removed (over-consumption hole), so
-    // multi-line-content shapes now require an explicit count. ===
     string[] fileLines = ["a", "marker", "b", "c", "d"];
     auto res = editFileUnifiedMemory(fileLines, EditMode.replace, "X\nY\nZ",
             marker: "marker", count: 3);
@@ -1124,9 +1938,7 @@ unittest {
 
 @("byMarker replace with multi-line content and no count errors with auto-count guidance")
 unittest {
-    // === The over-consumption shape (single-line marker + multi-line
-    // content + count<1) used to auto-derive count from the CONTENT line
-    // count; it now hard-errors with guidance before any EOF check. ===
+    // The missing-count error takes precedence over a potential EOF range failure.
     bool threw = false;
     try {
         editFileUnifiedMemory(["a", "marker", "b"], EditMode.replace, "X\nY\nZ", marker: "marker");
@@ -1135,7 +1947,425 @@ unittest {
         assert(e.msg.canFind("marker matches 1 line but content has 3 lines"), e.msg);
         assert(e.msg.canFind("pass count=3"), e.msg);
     }
-    assert(threw, "over-consumption shape must hard-error");
+    assert(threw, "multi-line replacement without count must throw");
+}
+
+@(
+        "a marker of exactly maxMarkerLines succeeds while max+1 lines reject with invalidParameter and its exact message")
+unittest {
+    string[] markerLines;
+    foreach (i; 0 .. 20)
+        markerLines ~= "m" ~ i.to!string;
+    string[] fileLines = ["head"] ~ markerLines ~ ["tail"];
+    auto res = editFileUnifiedMemory(fileLines, EditMode.replace, "X", marker: markerLines.join(
+            "\n"));
+    assert(res.lines == ["head", "X", "tail"], res.lines.to!string);
+    assert(res.autoCountUsed, res.note);
+
+    string[] tooLong;
+    foreach (i; 0 .. 21)
+        tooLong ~= "m" ~ i.to!string;
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(fileLines, EditMode.replace, "X", marker: tooLong.join("\n"));
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "marker must not exceed 20 lines (got 21)", e.msg);
+    }
+    assert(threw);
+}
+
+@("single-line marker with multi-line replace content and omitted count rejects with autoCountRequired and its exact guidance")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "marker", "b"], EditMode.replace, "X\nY\nZ", marker: "marker");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.autoCountRequired, e.msg);
+        assert(e.msg == "marker matches 1 line but content has 3 lines; pass count=3 to replace 3 lines starting at the marker, or use a multi-line marker to auto-size the target",
+                e.msg);
+    }
+    assert(threw);
+}
+
+@("byMarker replaceAll misses reject with searchNotFound with and without scope text")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", marker: "zzz", replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "marker 'zzz' not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "marker", "b"], EditMode.replace, "X",
+                marker: "marker", replaceAll: true, scopeStart: 1, scopeEnd: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "marker 'marker' not found in file within scope [1, 1]", e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byMarker single and multi-line default-path misses reject with searchNotFound including scope text")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", marker: "zzz");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "marker 'zzz' not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "bar", "b"], EditMode.replace,
+                "X", marker: "foo\nnope");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "marker 'foo' (+1 more lines) not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "m", "b"], EditMode.replace, "X", marker: "m", scopeEnd: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "marker 'm' not found in file within scope up to line 1", e.msg);
+    }
+    assert(threw);
+}
+
+@("byMarker matchIndex beyond the available occurrences rejects with matchIndexOutOfBounds for zero and some occurrences")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", marker: "zzz", matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=2 but only 0 occurrences of marker 'zzz' were found", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "m", "m"], EditMode.replace, "X", marker: "m", matchIndex: 3);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=3 but only 2 occurrences of marker 'm' were found", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "bar", "b"], EditMode.replace, "X",
+                marker: "foo\nbar", matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=2 but only 1 occurrence of marker 'foo' (+1 more lines) was found",
+                e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byMarker replaceAll with a real match whose target count exceeds the file rejects with rangeOutOfBounds")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "m"], EditMode.replace, "X", marker: "m",
+                count: 5, replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "marker at line 2 with count 5 exceeds file length", e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byMarker default and nth-occurrence target counts that exceed the file reject with rangeOutOfBounds")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "m"], EditMode.replace, "X", marker: "m", count: 5);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "marker at line 2 with count 5 exceeds file length", e.msg);
+    }
+    assert(threw);
+
+    // nth-occurrence path (matchIndex=2): the marker at line 3 with count 4
+    // would reach past the 3-line file.
+    threw = false;
+    try {
+        editFileUnifiedMemory(["m", "x", "m"], EditMode.replace, "X", marker: "m",
+                count: 4, matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "marker at line 3 with count 4 exceeds file length", e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byMarker fragment-guard refusals reject with fragmentGuard for single and replaceAll while fragmentOk succeeds")
+unittest {
+    string[] fileLines = ["int config = compute(a, b, c, d);", "end"];
+
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(fileLines, EditMode.replace,
+                "int config = compute(x, y);", marker: "compute(a, b, c, d)");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.fragmentGuard, e.msg);
+        assert(e.msg.canFind("matched as a strict substring inside longer line(s)"), e.msg);
+        assert(e.msg.canFind("line 1: 'int config = compute(a, b, c, d);'"), e.msg);
+    }
+    assert(threw);
+
+    string[] multiFrag = ["x compute1 y", "compute1", "end"];
+    threw = false;
+    try {
+        editFileUnifiedMemory(multiFrag, EditMode.replace, "Z", marker: "compute1",
+                replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.fragmentGuard, e.msg);
+        assert(e.msg.canFind("line 1: 'x compute1 y'"), e.msg);
+    }
+    assert(threw);
+
+    auto res = editFileUnifiedMemory(fileLines, EditMode.replace,
+            "int config = compute(x, y);", marker: "compute(a, b, c, d)", fragmentOk: true);
+    assert(res.lines == ["int config = compute(x, y);", "end"], res.lines.to!string);
+    assert(res.fragmentLinesReplaced == 1, res.fragmentLinesReplaced.to!string);
+
+    auto resAll = editFileUnifiedMemory(multiFrag, EditMode.replace, "Z",
+            marker: "compute1", replaceAll: true, fragmentOk: true);
+    assert(resAll.lines == ["Z", "Z", "end"], resAll.lines.to!string);
+    // Only the first occurrence is a fragment: the second match IS the whole
+    // line, so it contributes no fragment line.
+    assert(resAll.fragmentLinesReplaced == 1, resAll.fragmentLinesReplaced.to!string);
+}
+
+@("findFragmentLines internal array mismatch raises a generic exception")
+unittest {
+    bool threw = false;
+    bool typed = false;
+    try {
+        findFragmentLines(["a"], [], 1);
+    } catch (EditException e) {
+        typed = true;
+    } catch (Exception e) {
+        threw = true;
+        assert(e.msg == "findFragmentLines: 1 match lines but 0 verified marker lines", e.msg);
+    }
+    assert(threw && !typed);
+}
+
+@(
+        "whitespace-only byContent blocks reject with invalidParameter while empty searchContent stays missingTargeting")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: " \n\t ");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "searchContent must contain at least one non-empty line (all lines are empty or whitespace)",
+                e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: "   ");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "searchContent must contain at least one non-empty line (all lines are empty or whitespace)",
+                e.msg);
+    }
+    assert(threw);
+
+    // An empty string remains a missing-target failure.
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: "");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.missingTargeting, e.msg);
+        assert(e.msg.canFind("no targeting method specified"), e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byContent replaceAll with a positive explicit count rejects with invalidParameter while an omitted count succeeds")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b", "foo"], EditMode.replace, "X",
+                searchContent: "foo", replaceAll: true, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "explicit count is not supported with replaceAll and byContent; each occurrence replaces the full matched block (omit count, or use byMarker with count for fixed-size blocks)",
+                e.msg);
+    }
+    assert(threw);
+
+    auto res = editFileUnifiedMemory(["a", "foo", "b", "foo"],
+            EditMode.replace, "X", searchContent: "foo", replaceAll: true);
+    assert(res.lines == ["a", "X", "b", "X"], res.lines.to!string);
+    assert(res.operations == 2, res.operations.to!string);
+}
+
+@("byContent replaceAll misses reject with searchNotFound with and without scope text")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: "zzz",
+                replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "search block not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b"], EditMode.replace, "X",
+                searchContent: "zzz", replaceAll: true, scopeStart: 2, scopeEnd: 3);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "search block not found in file within scope [2, 3]", e.msg);
+    }
+    assert(threw);
+}
+
+@("byContent single and default-path misses reject with searchNotFound including scope text")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: "zzz");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "search block not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "bar", "b"], EditMode.replace, "X",
+                searchContent: "foo\nnope");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "search block not found in file", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b"], EditMode.replace, "X",
+                searchContent: "zzz", scopeEnd: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.searchNotFound, e.msg);
+        assert(e.msg == "search block not found in file within scope up to line 1", e.msg);
+    }
+    assert(threw);
+}
+
+@("byContent matchIndex beyond the available occurrences rejects with matchIndexOutOfBounds for zero and some occurrences")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.replace, "X", searchContent: "zzz",
+                matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=2 but only 0 occurrences of the search block were found", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b", "foo"], EditMode.replace, "X",
+                searchContent: "foo", matchIndex: 3);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=3 but only 2 occurrences of the search block were found", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b"], EditMode.replace, "X",
+                searchContent: "foo", matchIndex: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=2 but only 1 occurrence of the search block was found", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["foo", "b", "foo"], EditMode.replace, "X",
+                searchContent: "foo", matchIndex: 2, scopeStart: 2, scopeEnd: 3);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.matchIndexOutOfBounds, e.msg);
+        assert(e.msg == "matchIndex=2 but only 1 occurrence of the search block was found within scope [2, 3]",
+                e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byContent replace with an explicit count beyond the file rejects with rangeOutOfBounds and the exact message")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "foo", "b"], EditMode.replace, "X",
+                searchContent: "foo", count: 5);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "byContent target at line 2 with count 5 exceeds file length", e.msg);
+    }
+    assert(threw);
+
+    auto res = editFileUnifiedMemory(["a", "foo", "b"], EditMode.replace, "X",
+            searchContent: "foo", count: 2);
+    assert(res.lines == ["a", "X"], res.lines.to!string);
 }
 
 @("byContent replace finds the block by trimmed equality")
@@ -1925,11 +3155,7 @@ unittest {
 
 @("byMarker with explicit count greater than 1 may extend past scopeEnd per the anchor rule")
 unittest {
-    // The marker is at line 2 (in scope [2,2]) but targetCount=3 replaces
-    // lines 2-4, which reach beyond the scope end. The content-line-count
-    // auto-derive was removed (over-consumption hole), so multi-line-content
-    // shapes pass an explicit count; the anchor rule (count extends past the
-    // scope end) is unchanged. ===
+    // Scoping constrains the marker anchor, not the explicit replacement range.
     string[] fileLines = ["a", "target", "c", "d", "e"];
     auto res = editFileUnifiedMemory(fileLines, EditMode.replace, "x\ny\nz",
             marker: "target", scopeStart: 2, scopeEnd: 2, count: 3);
@@ -2506,9 +3732,6 @@ unittest {
 
 @("integration: editFile byMarker with multi-line content requires an explicit count")
 unittest {
-    // === The content-line-count auto-derive was removed (over-consumption
-    // hole): a single-line marker with multi-line replace content and no
-    // count now errors at the tool level with auto-count guidance. ===
     auto ctx = makeTestContext("edit_marker_autocount");
     scope (exit)
         ctx.teardown;
@@ -2572,11 +3795,18 @@ unittest {
     auto result = editFile(ctx, UnifiedEditFileParams(path: "test.txt",
             content: "x", mode: "replace", marker: "notfound"));
     assert(!result.success);
-    assert(result.msg.canFind("not found"), result.msg);
 
     auto json = parseJSON(result.msg);
-    assert(!json["ok"].boolean);
+    assert(json.object.length == 4, result.msg);
+    assert(json["ok"].boolean == false, result.msg);
+    assert(json["error"].str == "marker 'notfound' not found in file", result.msg);
+    assert(json["suggestion"].str
+            == "re-read the file to find the exact marker text, then retry with a marker that exists in the file",
+            result.msg);
     assert(json["diagnostic"]["searchedLines"].integer == 2, result.msg);
+    assert(json["diagnostic"]["closestMatch"]["atLine"].integer == 1, result.msg);
+    assert(json["diagnostic"]["closestMatch"]["matchedText"].str == "n", result.msg);
+    assert(!("errorType" in json), result.msg);
 }
 
 @("integration: editFile empty marker is a targeting error")
@@ -2658,11 +3888,17 @@ unittest {
     auto result = editFile(ctx, UnifiedEditFileParams(path: "test.txt",
             content: "replacement", mode: "replace", searchContent: "notfound"));
     assert(!result.success);
-    assert(result.msg.canFind("not found"), result.msg);
 
     auto json = parseJSON(result.msg);
-    assert(!json["ok"].boolean);
+    assert(json.object.length == 4, result.msg);
+    assert(json["ok"].boolean == false, result.msg);
+    assert(json["error"].str == "search block not found in file", result.msg);
+    assert(json["suggestion"].str == "re-read the file to verify exact content, then adjust your search block",
+            result.msg);
     assert(json["diagnostic"]["searchLines"].array.length == 1, result.msg);
+    assert(json["diagnostic"]["searchedLines"].integer == 2, result.msg);
+    assert(!("closestMatch" in json["diagnostic"]), result.msg);
+    assert(!("errorType" in json), result.msg);
 }
 
 @("integration: editFile empty searchContent is a targeting error")
@@ -3469,6 +4705,344 @@ unittest {
     assert(threw);
 }
 
+@("byLine zero and negative startLine reject with invalidParameter and its exact message")
+unittest {
+    foreach (badStart; [0L, -5L]) {
+        bool threw = false;
+        try {
+            editFileUnifiedMemory(["a", "b"], EditMode.replace, "x",
+                    startLine: badStart, count: 1);
+        } catch (EditException e) {
+            threw = true;
+            assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+            assert(e.msg == "parameter startLine " ~ badStart.to!string ~ " must be > 0", e.msg);
+        }
+        assert(threw, badStart.to!string);
+    }
+}
+
+@("byLine replace and remove with count below 1 reject with invalidParameter and the full guidance")
+unittest {
+    foreach (mode; [EditMode.replace, EditMode.remove]) {
+        foreach (badCount; [0L, -2L]) {
+            bool threw = false;
+            try {
+                editFileUnifiedMemory(["a", "b"], mode, mode == EditMode.remove
+                        ? "" : "x", startLine: 1, count: badCount);
+            } catch (EditException e) {
+                threw = true;
+                assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+                assert(e.msg == "parameter count must be >= 1 for byLine " ~ mode.to!string ~ " mode. Specify how many lines to replace starting at startLine. Alternatively, use marker (byMarker) or searchContent (byContent) targeting to auto-detect the target range.",
+                        e.msg);
+            }
+            assert(threw, mode.to!string ~ " " ~ badCount.to!string);
+        }
+    }
+}
+
+@(
+        "direct executeByLine replaceAll call rejects with invalidParameter and the public path keeps the same message")
+unittest {
+    bool threw = false;
+    try {
+        executeByLine(["a"], EditMode.replace, "x", 1, 1, true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "replaceAll is not supported with byLine targeting (there is no search pattern)",
+                e.msg);
+    }
+    assert(threw);
+
+    // The public path applies the same guard before reaching executeByLine.
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a"], EditMode.replace, "x", startLine: 1,
+                count: 1, replaceAll: true);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.invalidParameter, e.msg);
+        assert(e.msg == "replaceAll is not supported with byLine targeting (there is no search pattern)",
+                e.msg);
+    }
+    assert(threw);
+}
+
+@(
+        "byLine verifyContent mismatch rejects with staleBylineTarget for visible and invisible-character variants")
+unittest {
+    string[] fileLines = ["header", "line1", "line2", "line3", "footer"];
+    bool threw = false;
+    try {
+        executeByLine(fileLines, EditMode.replace, "new", 2, 2, false, "wrong content");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+        assert(e.msg.canFind("byLine verifyContent mismatch"), e.msg);
+        assert(e.msg.canFind("Actual content:\nline1\nline2"), e.msg);
+        assert(e.msg.canFind("Expected verifyContent:\nwrong content"), e.msg);
+    }
+    assert(threw);
+
+    string[] nbspLines = ["header", "li\u00a0ne1", "line2", "line3", "footer"];
+    threw = false;
+    try {
+        executeByLine(nbspLines, EditMode.replace, "new", 2, 1, false, "line1");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+        assert(e.msg.canFind("differ only by invisible characters"), e.msg);
+    }
+    assert(threw);
+}
+
+@("byLine replace accepts end-at-EOF ranges and rejects out-of-file ranges with rangeOutOfBounds and the exact endLine message")
+unittest {
+    auto res = editFileUnifiedMemory(["a", "b", "c", "d", "e"],
+            EditMode.replace, "X", startLine: 4, count: 2);
+    assert(res.lines == ["a", "b", "c", "X"], res.lines.to!string);
+    assert(res.matched.matchedLines == 2, res.matched.matchedLines.to!string);
+
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c", "d", "e"], EditMode.replace, "X",
+                startLine: 6, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 6 exceeds file length 5", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c", "d", "e"], EditMode.replace, "X",
+                startLine: 3, count: 10);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 12 exceeds file length 5", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory([], EditMode.replace, "X", startLine: 1, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 1 exceeds file length 0", e.msg);
+    }
+    assert(threw);
+}
+
+@("byLine remove accepts end-at-EOF ranges and rejects out-of-file ranges with rangeOutOfBounds and the exact endLine message")
+unittest {
+    auto res = editFileUnifiedMemory(["a", "b", "c", "d", "e"],
+            EditMode.remove, "", startLine: 4, count: 2);
+    assert(res.lines == ["a", "b", "c"], res.lines.to!string);
+    assert(res.matched.matchedLines == 2, res.matched.matchedLines.to!string);
+
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b"], EditMode.remove, "", startLine: 5, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 5 exceeds file length 2", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c", "d", "e"], EditMode.remove, "",
+                startLine: 2, count: 9);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 10 exceeds file length 5", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        editFileUnifiedMemory([], EditMode.remove, "", startLine: 1, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 1 exceeds file length 0", e.msg);
+    }
+    assert(threw);
+}
+
+@("byLine append and insert_after accept exact EOF and empty files and reject one past EOF with the exact 0-based startLine message")
+unittest {
+    auto res = editFileUnifiedMemory(["a", "b", "c"], EditMode.append, "X",
+            startLine: 4, count: long.max);
+    assert(res.lines == ["a", "b", "c", "X"], res.lines.to!string);
+    auto resAfter = editFileUnifiedMemory(["a", "b", "c"],
+            EditMode.insert_after, "X", startLine: 4, count: long.max);
+    assert(resAfter.lines == ["a", "b", "c", "X"], resAfter.lines.to!string);
+
+    auto resEmpty = editFileUnifiedMemory([], EditMode.append, "X", startLine: 1);
+    assert(resEmpty.lines == ["X"], resEmpty.lines.to!string);
+    auto resEmptyAfter = editFileUnifiedMemory([], EditMode.insert_after, "X", startLine: 1);
+    assert(resEmptyAfter.lines == ["X"], resEmptyAfter.lines.to!string);
+
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c"], EditMode.insert_after, "X",
+                startLine: 5, count: long.max);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "startLine 4 exceeds file length 3", e.msg);
+    }
+    assert(threw);
+}
+
+@("byLine insert_before accepts exact EOF and empty files and rejects one past EOF with the exact 0-based startLine message")
+unittest {
+    auto res = editFileUnifiedMemory(["a", "b", "c"], EditMode.insert_before,
+            "X", startLine: 4, count: long.max);
+    assert(res.lines == ["a", "b", "c", "X"], res.lines.to!string);
+    auto resEmpty = editFileUnifiedMemory([], EditMode.insert_before, "X", startLine: 1);
+    assert(resEmpty.lines == ["X"], resEmpty.lines.to!string);
+
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c"], EditMode.insert_before, "X", startLine: 5);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "startLine 4 exceeds file length 3", e.msg);
+    }
+    assert(threw);
+}
+
+@("byLine verifyContent precedence over range failures, clipped match, and input non-mutation")
+unittest {
+    // Verification mismatches yield staleBylineTarget before range validation.
+    bool threw = false;
+    try {
+        executeByLine(["a", "b", "c"], EditMode.replace, "x", 2, 10, false, "wrong");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        executeByLine(["a", "b", "c"], EditMode.replace, "x", 2, 10, false, "b\nc");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 11 exceeds file length 3", e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        executeByLine(["header", "li\u00a0ne1"], EditMode.replace, "x", 2, 10, false, "line1");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+        assert(e.msg.canFind("differ only by invisible characters"), e.msg);
+    }
+    assert(threw);
+
+    threw = false;
+    try {
+        executeByLine(["header"], EditMode.replace, "x", 100, 1, false, "target");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+        assert(e.msg.canFind("(line 100 is beyond end of file at line 1)"), e.msg);
+    }
+    assert(threw);
+
+    string[] original = ["a", "b", "c"];
+    threw = false;
+    try {
+        executeByLine(original, EditMode.replace, "x", 2, 10, false, "wrong");
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.staleBylineTarget, e.msg);
+    }
+    assert(threw);
+    assert(original == ["a", "b", "c"], original.to!string);
+}
+
+@(
+        "unrepresentable byLine end throws the typed overflow message while the boundary case keeps the endLine message")
+unittest {
+    bool threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c"], EditMode.replace, "X",
+                startLine: long.max, count: 2);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "byLine range overflow: startLine 9223372036854775807 with count 2 exceeds the representable range for file length 3",
+                e.msg);
+    }
+    assert(threw);
+
+    // A representable end uses the endLine error at the overflow boundary.
+    threw = false;
+    try {
+        editFileUnifiedMemory(["a", "b", "c"], EditMode.replace, "X",
+                startLine: long.max, count: 1);
+    } catch (EditException e) {
+        threw = true;
+        assert(e.kind == EditErrorKind.rangeOutOfBounds, e.msg);
+        assert(e.msg == "endLine 9223372036854775807 exceeds file length 3", e.msg);
+    }
+    assert(threw);
+}
+
+@("integration: byLine out-of-file range failure leaves the file unchanged")
+unittest {
+    auto ctx = makeTestContext("edit_byline_range_nofilewrite");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "a\nb\nc\n");
+
+    auto result = editFile(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "X", mode: "replace", startLine: 2, count: 9));
+    assert(!result.success, result.msg);
+    assert(readTestFile(ctx, "test.txt") == "a\nb\nc\n", readTestFile(ctx, "test.txt"));
+}
+
+@("direct malformed EditTarget calls raise generic engine exceptions")
+unittest {
+    bool threw = false;
+    bool typed = false;
+    try {
+        editFileInMemory(["a"], EditMode.replace, "x", EditTarget(0, 5, 1, 1));
+    } catch (EditException e) {
+        typed = true;
+    } catch (Exception e) {
+        threw = true;
+        assert(e.msg == "endLine 5 exceeds file length 1", e.msg);
+    }
+    assert(threw && !typed);
+
+    threw = false;
+    typed = false;
+    try {
+        editFileInMemory(["a", "b", "c"], EditMode.insert_after, "x", EditTarget(4, 4, 5, 1));
+    } catch (EditException e) {
+        typed = true;
+    } catch (Exception e) {
+        threw = true;
+        assert(e.msg == "startLine 4 exceeds file length 3", e.msg);
+    }
+    assert(threw && !typed);
+}
+
 @("linesChanged in editFileUnifiedMemory outcome")
 unittest {
     // Replace: contentLineCount=3, matchedLines=2 -> linesChanged=1
@@ -3638,10 +5212,7 @@ unittest {
 @(
         "byMarker replace with single-line marker and multi-line content without count errors with auto-count guidance")
 unittest {
-    // === The over-consumption shape (single-line marker + multi-line
-    // content + count<1) used to auto-derive count from the CONTENT line
-    // count, consuming lines the agent never targeted; it now hard-errors
-    // with guidance to pass an explicit count or use a multi-line marker. ===
+    // Count is not inferred from replacement content because that could consume untargeted lines.
     string[] fileLines = ["a", "marker", "old1", "old2", "b"];
     bool threw = false;
     try {
@@ -3991,7 +5562,11 @@ unittest {
     auto stale = editFile(ctx, UnifiedEditFileParams(path: "test.txt", content: "Y",
             mode: "replace", startLine: 1, count: 1));
     assert(!stale.success, stale.msg);
-    assert(stale.msg.canFind("line numbers may be stale"), stale.msg);
+    auto staleJson = parseJSON(stale.msg);
+    assert(staleJson.object.length == 2, stale.msg);
+    assert(staleJson["ok"].boolean == false, stale.msg);
+    assert(staleJson["error"].str == staleBylineTargetError("test.txt"), stale.msg);
+    assert(!("errorType" in staleJson), stale.msg);
 
     auto read = readFile(ctx, ReadFileParams(path: "test.txt", startLine: 1, count: 5));
     assert(read.success, read.msg);
@@ -4060,7 +5635,11 @@ unittest {
     auto stale = editFile(ctx, UnifiedEditFileParams(path: "test.txt", content: "X",
             mode: "replace", startLine: 1, count: 1));
     assert(!stale.success, stale.msg);
-    assert(stale.msg.canFind("line numbers may be stale"), stale.msg);
+    auto staleJson = parseJSON(stale.msg);
+    assert(staleJson.object.length == 2, stale.msg);
+    assert(staleJson["ok"].boolean == false, stale.msg);
+    assert(staleJson["error"].str == staleBylineTargetError("test.txt"), stale.msg);
+    assert(!("errorType" in staleJson), stale.msg);
 
     auto read = readFile(ctx, ReadFileParams(path: "test.txt", startLine: 1, count: 5));
     assert(read.success, read.msg);
@@ -4093,9 +5672,124 @@ unittest {
     assert(!result.msg.canFind("stale"), result.msg);
 }
 
-@("classifyEditError maps the stale byLine target message to stale_byline_target")
+@(
+        "dirty path: the typed stale failure keeps its token, body, and message without probing, writing, or state changes")
 unittest {
-    assert(classifyEditError("Path 'a.md' was modified by a successful edit earlier in this session; line numbers may be stale — re-read it with readFile, then retry with fresh startLine/count, or switch to byMarker/byContent targeting.") == "stale_byline_target");
+    import llm.utility : computeContentHash;
+    import llm.tool_call.utility : pathToWorkarea;
+
+    auto ctx = makeTestContext("stale_dirty_path");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "line1\nline2\n");
+    auto p = pathToWorkarea(ctx, "test.txt", PathCategory.read).path;
+    ctx.markDirty(p);
+
+    // The on-disk bytes still match the recorded snapshot: if the boundary
+    // consulted the hash probe instead of trusting the dirty flag, the probe
+    // would report no mismatch and the edit below would wrongly succeed.
+    assert(ctx.observedHash(p) == computeContentHash(readText(p.toString)),
+            "pre-condition: snapshot matches on-disk bytes");
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+
+    const before = readTestFile(ctx, "test.txt");
+    auto stale = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "Y", mode: "replace", startLine: 1, count: 1), ops);
+    assert(!stale.success, stale.msg);
+    auto json = parseJSON(stale.msg);
+    assert(json.object.length == 2, stale.msg);
+    assert(json["ok"].boolean == false, stale.msg);
+    assert(json["error"].str == staleBylineTargetError("test.txt"), stale.msg);
+    assert(!("errorType" in json), stale.msg);
+    assert(!("diagnostic" in json) && !("suggestion" in json), stale.msg);
+    assert(loggedTokens == ["stale_byline_target"], loggedTokens.to!string);
+
+    assert(readTestFile(ctx, "test.txt") == before, "file bytes unchanged");
+    assert(ctx.isDirty(p), "dirty flag survives the refusal");
+    assert(ctx.observedHash(p) == computeContentHash("line1\nline2\n"), "snapshot unchanged");
+
+    // readFile clears the flag; the retry succeeds through the public path.
+    auto read = readFile(ctx, ReadFileParams(path: "test.txt", startLine: 1, count: 5));
+    assert(read.success, read.msg);
+
+    auto retry = editFile(ctx, UnifiedEditFileParams(path: "test.txt", content: "Y",
+            mode: "replace", startLine: 1, count: 1));
+    assert(retry.success, retry.msg);
+}
+
+@(
+        "hash mismatch: a deterministic per-call probe renders the identical stale failure without writing or state changes")
+unittest {
+    import llm.utility : computeContentHash;
+    import llm.tool_call.utility : pathToWorkarea;
+
+    auto ctx = makeTestContext("stale_hash_mismatch");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "line1\nline2\n");
+    auto p = pathToWorkarea(ctx, "test.txt", PathCategory.read).path;
+    ctx.observe(p);
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+    // Deterministic mismatch: the injected probe always reports content
+    // different from the snapshot, with no real external write involved.
+    ops.currentHash = (string path) => computeContentHash("changed externally\n");
+
+    const before = readTestFile(ctx, "test.txt");
+    auto stale = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "X", mode: "replace", startLine: 1, count: 1), ops);
+    assert(!stale.success, stale.msg);
+    auto json = parseJSON(stale.msg);
+    assert(json.object.length == 2, stale.msg);
+    assert(json["ok"].boolean == false, stale.msg);
+    assert(json["error"].str == staleBylineTargetError("test.txt"), stale.msg);
+    assert(!("errorType" in json), stale.msg);
+    assert(!("diagnostic" in json) && !("suggestion" in json), stale.msg);
+    assert(loggedTokens == ["stale_byline_target"], loggedTokens.to!string);
+
+    assert(readTestFile(ctx, "test.txt") == before, "file bytes unchanged");
+    assert(!ctx.isDirty(p), "a refused mismatch must not mark dirty");
+    assert(ctx.observedHash(p) == computeContentHash("line1\nline2\n"), "snapshot unchanged");
+}
+
+@(
+        "throwing probe: the failed cross-check is skipped and the normal edit succeeds with no failure token")
+unittest {
+    import llm.tool_call.utility : pathToWorkarea;
+
+    auto ctx = makeTestContext("stale_hash_probe_throw");
+    scope (exit)
+        ctx.teardown;
+
+    createTestFile(ctx, "test.txt", "line1\nline2\n");
+    auto p = pathToWorkarea(ctx, "test.txt", PathCategory.read).path;
+    ctx.observe(p);
+
+    string[] loggedTokens;
+    auto ops = defaultEditToolOps();
+    ops.logFailure = (string errorType) { loggedTokens ~= errorType; };
+    // Hash-probe failures are skipped even when their messages resemble user errors.
+    ops.currentHash = (string path) {
+        throw new Exception("hash probe exploded: marker dependency 'not found'");
+    };
+
+    auto result = editFileWithOps(ctx, UnifiedEditFileParams(path: "test.txt",
+            content: "X", mode: "replace", startLine: 1, count: 1), ops);
+    assert(result.success, result.msg);
+    auto json = parseJSON(result.msg);
+    assert(json["ok"].boolean == true, result.msg);
+    assert(!("error" in json) && !("diagnostic" in json) && !("suggestion" in json), result.msg);
+    assert(loggedTokens.length == 0, "no failure token may be logged: " ~ loggedTokens.to!string);
+
+    assert(readTestFile(ctx, "test.txt") == "X\nline2\n", "the edit was written");
+    assert(ctx.isDirty(p), "a successful edit marks the path dirty");
 }
 
 @(
