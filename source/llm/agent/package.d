@@ -404,10 +404,15 @@ class Agent : IBasicAgent {
             });
 
             // Non-2xx responses carry provider errors too, so classify the payload before the transport error.
-            const hasContextOverflow = sp.hasError && ((sp.error.codeNr == 400
+            // The primary signal is positive llama.cpp error counts at the inclusive nPromptTokens >= nCtx boundary.
+            // The type/code alternatives are compatibility fallbacks.
+            const sizeBasedOverflow = sp.error.nPromptTokens > 0
+                && sp.error.nCtx > 0 && sp.error.nPromptTokens >= sp.error.nCtx;
+            const errorCodeOverflow = (sp.error.codeNr == 400
                     && sp.error.type == "exceed_context_size_error")
-                    || (sp.error.type == "invalid_request_error"
-                        && sp.error.code == "context_length_exceeded"));
+                || (sp.error.type == "invalid_request_error"
+                        && sp.error.code == "context_length_exceeded");
+            const hasContextOverflow = sp.hasError && (sizeBasedOverflow || errorCodeOverflow);
             if (hasContextOverflow) {
                 logger.trace("Context overflow detected: ", sp.error);
                 rval.status = ProcessResult.Status.needCompression;
@@ -974,10 +979,14 @@ struct StreamResponse {
         string code;
         // only llama-server set this
         long codeNr = -1;
+        // Optional llama.cpp error counts. A value of -1 means absent or unreadable.
+        // The top-level n_prompt_tokens describes the rejected prompt, unlike usage.prompt_tokens in a successful response.
+        long nPromptTokens = -1;
+        long nCtx = -1;
 
         string toString() @safe const {
-            return i"ErrorMessage(type:$(type) message:$(message) code:$(code) codeNr:$(codeNr))"
-                .text;
+            return i"ErrorMessage(type:$(type) message:$(message) code:$(code) codeNr:$(codeNr) nPromptTokens:$(
+                    nPromptTokens) nCtx:$(nCtx))".text;
         }
     }
 
@@ -1204,6 +1213,9 @@ struct StreamResponse {
         hasError = true;
         try {
             auto json = parseJSON(raw);
+            // Parse each optional count independently so a malformed field does not block the other count or the standard error fields.
+            error.nPromptTokens = getValue(json, (v) => v["n_prompt_tokens"].integer, -1L);
+            error.nCtx = getValue(json, (v) => v["n_ctx"].integer, -1L);
             error.type = json["type"].str;
             error.message = json["message"].str;
             error.codeNr = json["code"].integer;
