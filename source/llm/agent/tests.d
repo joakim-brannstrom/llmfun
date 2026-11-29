@@ -263,6 +263,196 @@ version (unittest) {
     }
 }
 
+version (unittest) {
+    import std.conv : text, to;
+
+    /// One canned HTTP response for the test-only loopback transport.
+    struct LoopbackResponse {
+        int status;
+        string reason;
+        string contentType;
+        string body;
+    }
+
+    /// Ordered loopback HTTP transport for Agent.process tests.
+    /// Reads one bounded request per connection and sends each canned response in order.
+    /// `served` records processed connections and is stable after `join()`.
+    /// The worker avoids assertions because an Error escaping a Thread terminates the test binary.
+    /// Tests observe the resulting served count and Agent.process status.
+    class LoopbackServer {
+        import core.thread : Thread;
+        import core.time : MonoTime, dur;
+        import std.socket : InternetAddress, Socket, SocketSet, TcpSocket;
+        import std.string : indexOf, strip;
+
+        /// Fixed cap on the bytes accumulated for a single request.
+        enum maxRequestBytes = 1 << 20;
+
+        ushort port;
+        size_t served;
+
+        LoopbackResponse[] responses;
+        Socket listener;
+        Thread worker;
+
+        this(LoopbackResponse[] responses) {
+            this.responses = responses;
+        }
+
+        void start() {
+            listener = new TcpSocket;
+            listener.bind(new InternetAddress("127.0.0.1", 0));
+            listener.listen(cast(int) responses.length);
+            port = (cast(InternetAddress) listener.localAddress).port;
+
+            worker = new Thread(&serve);
+            worker.start;
+        }
+
+        /// Waits for the worker to finish so `served` is stable.
+        void join() {
+            worker.join;
+        }
+
+        void serve() {
+            scope (exit)
+                listener.close;
+            foreach (response; responses) {
+                auto conn = acceptBounded;
+                if (conn is null)
+                    return;
+                scope (exit)
+                    conn.close;
+                drainRequest(conn);
+                sendResponse(conn, response);
+                served++;
+            }
+        }
+
+        /// Returns the next connection, or null after five seconds so a missing client cannot hang join().
+        Socket acceptBounded() {
+            const deadline = MonoTime.currTime + 5.dur!"seconds";
+            while (MonoTime.currTime < deadline) {
+                auto readSet = new SocketSet;
+                readSet.add(listener);
+                if (Socket.select(readSet, null, null, 250.dur!"msecs") <= 0)
+                    continue;
+                return listener.accept;
+            }
+            return null;
+        }
+
+        /// Reads one request through its declared Content-Length, up to maxRequestBytes.
+        /// Returns early when the request is malformed or exceeds maxRequestBytes.
+        void drainRequest(Socket conn) {
+            char[8192] chunk;
+            char[] request;
+            size_t expectedLength = size_t.max;
+            while (expectedLength == size_t.max || request.length < expectedLength) {
+                const received = conn.receive(chunk);
+                if (received <= 0)
+                    break;
+                request ~= chunk[0 .. received];
+                if (request.length > maxRequestBytes)
+                    return;
+                if (expectedLength == size_t.max) {
+                    auto requestText = cast(string) request;
+                    const headerEnd = requestText.indexOf("\r\n\r\n");
+                    if (headerEnd < 0)
+                        continue;
+                    const lengthMarker = "Content-Length:";
+                    const lengthStart = requestText.indexOf(lengthMarker);
+                    const lengthEnd = lengthStart >= 0 ? requestText.indexOf("\r\n",
+                            lengthStart) : -1;
+                    if (lengthEnd < 0)
+                        return;
+                    const bodyLength = requestText[lengthStart + lengthMarker.length .. lengthEnd]
+                        .strip.to!size_t;
+                    expectedLength = headerEnd + 4 + bodyLength;
+                }
+            }
+        }
+
+        /// Sends the full response and returns early on a write failure.
+        /// The caller retains ownership of the connection and closes it.
+        void sendResponse(Socket conn, LoopbackResponse response) {
+            const wire = i"HTTP/1.1 $(response.status) $(response.reason)\r\nContent-Type: $(
+                    response.contentType)\r\nContent-Length: $(response.body.length)\r\nConnection: close\r\n\r\n$(
+                    response.body)".text;
+            for (size_t sent; sent < wire.length;) {
+                const sentNow = conn.send(wire[sent .. $]);
+                if (sentNow <= 0)
+                    return;
+                sent += sentNow;
+            }
+        }
+    }
+
+    /// Matches neither type/code overflow alternative.
+    immutable nonLegacyErrorPrefix = `error: {"type":"renamed_server_error","message":"wording changed","code":418`;
+    /// Uses a recognized type/code overflow fallback without size counts.
+    immutable legacyErrorPrefix = `error: {"type":"exceed_context_size_error","message":"too large","code":400`;
+
+    /// Returns one newline-terminated llama.cpp error line, including an optional numeric fragment.
+    string llamaErrorBody(string prefix, string fragment) pure {
+        return prefix ~ fragment ~ "}\n";
+    }
+
+    /// Runs Agent.process against one canned loopback response and returns the resulting status.
+    /// ServerConfig does not propagate maxRetries, so 5xx responses stay inside the query layer's retry loop.
+    /// HTTP 429 returns after one response and lets the transport cases test the agent's retry route.
+    ProcessResult.Status runProviderCase(string fixtureName, string serverType,
+            LoopbackResponse response) {
+        import std.file : write;
+
+        auto server = new LoopbackServer([response]);
+        server.start;
+
+        auto tmpDir = testArea(fixtureName);
+        scope (exit)
+            tmpDir.cleanup;
+        write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+        writeDefaultNudgeFiles(tmpDir);
+        auto llmConf = makeAgentTestConfig(tmpDir);
+        llmConf.codeModels[0].server.url = i"http://127.0.0.1:$(server.port)".text;
+        llmConf.codeModels[0].server.type = serverType;
+        // The fixture serves chat responses only.
+        llmConf.codeModels[0].server.slotUrl = "";
+        llmConf.codeModels[0].server.timeoutSeconds = 5;
+        llmConf.codeModels[0].server.warnIfNoApiKey = false;
+
+        auto agent = new Agent("provider-case", llmConf, null, null);
+        agent.addUserQuery("question");
+        const result = agent.process(null);
+        server.join;
+
+        assert(server.served == 1, "the single canned response was consumed exactly once");
+        return result.status;
+    }
+}
+
+version (unittest) {
+    import llm.summary_agent : SummaryAgent;
+
+    /// Agent double that records forced-compression calls while retaining the real process and run loop behavior.
+    /// The no-op compression result lets a recovery test verify exactly one forced call after overflow.
+    class ObservedCompressionAgent : Agent {
+        size_t compressionCalls;
+        bool[] forceValues;
+
+        this(string name, LlmConfig llmConf) {
+            super(name, llmConf, null, null);
+        }
+
+        override SummaryAgent.CompressResult compress(double threshold = 0.9,
+                bool force = false, SummaryAgent.ProgressCallback callback = null) {
+            compressionCalls++;
+            forceValues ~= force;
+            return SummaryAgent.CompressResult.init;
+        }
+    }
+}
+
 // The default ladder through the real runToCompletion loop: strikes 1-2 emit the shipped
 // soft keep-reasoning nudge (repeat-last), strike 3 the hard one, strike 4
 // exhausts the default 2+1 ladder and fails the turn with
@@ -2251,76 +2441,377 @@ unittest {
             "the SSE branch must parse the same error object as the raw-response branch");
 }
 
+@("a successful usage chunk never populates the llama.cpp size counts")
+unittest {
+    auto sp = StreamResponse(ServerStat.init);
+    sp.parse(`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9000}}`);
+    assert(!sp.hasError, "usage is not an error");
+    assert(sp.error.nPromptTokens == -1 && sp.error.nCtx == -1,
+            "successful usage.prompt_tokens must never be mistaken for the error counts");
+}
+
+@("OpenAI nested error objects never populate the llama.cpp size counts")
+unittest {
+    const raw = `{"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded","n_prompt_tokens":9000,"n_ctx":8192}}`;
+
+    auto plain = StreamResponse(ServerStat.init);
+    plain.parse(raw);
+    assert(plain.hasError && plain.error.type == "invalid_request_error");
+    assert(plain.error.code == "context_length_exceeded");
+    assert(plain.error.nPromptTokens == -1 && plain.error.nCtx == -1,
+            "counts nested in an OpenAI error object are not llama.cpp metadata");
+
+    auto streamed = StreamResponse(ServerStat.init);
+    streamed.parse("data: " ~ raw);
+    assert(streamed.hasError);
+    assert(streamed.error.type == "invalid_request_error");
+    assert(streamed.error.code == "context_length_exceeded");
+    assert(streamed.error.nPromptTokens == -1 && streamed.error.nCtx == -1,
+            "the SSE branch keeps the same separation");
+}
+
+version (unittest) {
+    // Parses a fresh llama.cpp response so each matrix case has independent state.
+    StreamResponse parseLlamaCase(string objectJson) {
+        auto sp = StreamResponse(ServerStat.init);
+        sp.parse("error: " ~ objectJson);
+        return sp;
+    }
+}
+
+@("llama.cpp error payloads retain n_prompt_tokens and n_ctx counts")
+unittest {
+    const payload = `{"type":"exceed_context_size_error","message":"too large","code":400,`
+        ~ `"n_prompt_tokens":9000,"n_ctx":8192}`;
+
+    auto sp = parseLlamaCase(payload);
+    assert(sp.hasError, "the llama.cpp error payload marks the response");
+    assert(sp.error.type == "exceed_context_size_error");
+    assert(sp.error.message == "too large");
+    assert(sp.error.codeNr == 400);
+    assert(sp.error.nPromptTokens == 9000, "the prompt count is retained verbatim");
+    assert(sp.error.nCtx == 8192, "the context count is retained verbatim");
+}
+
+@("each llama.cpp size count is parsed independently of its companion")
+unittest {
+    auto withoutPrompt = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":"too large","code":400,"n_ctx":8192}`);
+    assert(withoutPrompt.hasError);
+    assert(withoutPrompt.error.nPromptTokens == -1, "the omitted prompt count keeps its sentinel");
+    assert(withoutPrompt.error.nCtx == 8192, "the context count survives the omitted prompt count");
+    assert(withoutPrompt.error.type == "exceed_context_size_error" && withoutPrompt.error.message == "too large"
+            && withoutPrompt.error.codeNr == 400, "the standard error fields stay valid");
+
+    auto withoutCtx = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":"too large","code":400,"n_prompt_tokens":9000}`);
+    assert(withoutCtx.hasError);
+    assert(withoutCtx.error.nPromptTokens == 9000,
+            "the prompt count survives the omitted context count");
+    assert(withoutCtx.error.nCtx == -1, "the omitted context count keeps its sentinel");
+    assert(withoutCtx.error.type == "exceed_context_size_error" && withoutCtx.error.message == "too large"
+            && withoutCtx.error.codeNr == 400, "the standard error fields stay valid");
+}
+
+@(
+        "a malformed llama.cpp size count becomes its sentinel without changing its companion or the standard error fields")
+unittest {
+    foreach (bad; [`null`, `"bad"`]) {
+        auto noPromptCount = parseLlamaCase(
+                `{"type":"exceed_context_size_error","message":"too large","code":400,"n_prompt_tokens":`
+                ~ bad ~ `,"n_ctx":8192}`);
+        assert(noPromptCount.hasError);
+        assert(noPromptCount.error.nPromptTokens == -1,
+                "the malformed prompt count becomes the sentinel");
+        assert(noPromptCount.error.nCtx == 8192,
+                "the context count is untouched by its companion's failure");
+        assert(noPromptCount.error.type == "exceed_context_size_error" && noPromptCount.error.message == "too large"
+                && noPromptCount.error.codeNr == 400,
+                "the standard error fields keep their original values");
+    }
+    foreach (bad; [`null`, `"bad"`]) {
+        auto noCtxCount = parseLlamaCase(
+                `{"type":"exceed_context_size_error","message":"too large","code":400,"n_prompt_tokens":9000,"n_ctx":`
+                ~ bad ~ `}`);
+        assert(noCtxCount.hasError);
+        assert(noCtxCount.error.nPromptTokens == 9000,
+                "the prompt count is untouched by its companion's failure");
+        assert(noCtxCount.error.nCtx == -1, "the malformed context count becomes the sentinel");
+        assert(noCtxCount.error.type == "exceed_context_size_error" && noCtxCount.error.message == "too large"
+                && noCtxCount.error.codeNr == 400,
+                "the standard error fields keep their original values");
+    }
+}
+
+@("missing or malformed standard llama.cpp error fields cannot erase parsed size counts")
+unittest {
+    // Missing or malformed standard fields must leave both parsed counts intact.
+    auto noType = parseLlamaCase(
+            `{"message":"too large","code":400,"n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(noType.hasError);
+    assert(noType.error.nPromptTokens == 9000 && noType.error.nCtx == 8192,
+            "both counts survive a missing type");
+
+    auto nullType = parseLlamaCase(
+            `{"type":null,"message":"too large","code":400,"n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(nullType.hasError);
+    assert(nullType.error.nPromptTokens == 9000 && nullType.error.nCtx == 8192,
+            "both counts survive a null type");
+
+    auto noMessage = parseLlamaCase(
+            `{"type":"exceed_context_size_error","code":400,"n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(noMessage.hasError);
+    assert(noMessage.error.nPromptTokens == 9000 && noMessage.error.nCtx == 8192,
+            "both counts survive a missing message");
+
+    auto objectMessage = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":{},"code":400,"n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(objectMessage.hasError);
+    assert(objectMessage.error.nPromptTokens == 9000
+            && objectMessage.error.nCtx == 8192, "both counts survive a non-string message");
+
+    auto noCode = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":"too large","n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(noCode.hasError);
+    assert(noCode.error.nPromptTokens == 9000 && noCode.error.nCtx == 8192,
+            "both counts survive a missing code");
+
+    auto stringCode = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":"too large","code":"bad","n_prompt_tokens":9000,"n_ctx":8192}`);
+    assert(stringCode.hasError);
+    assert(stringCode.error.nPromptTokens == 9000
+            && stringCode.error.nCtx == 8192, "both counts survive a non-numeric code");
+}
+
+@("supplied zero, negative, and lower llama.cpp size counts are retained verbatim")
+unittest {
+    import std.conv : text;
+
+    // Parsing retains these pairs without applying the overflow classification.
+    foreach (pair; [
+            [0L, 8192L], [-5L, 8192L], [8192L, 0L], [8192L, -8L], [8000L, 8192L]
+        ]) {
+        const payload = `{"type":"exceed_context_size_error","message":"too large","code":400,"n_prompt_tokens":`
+            ~ pair[0].text ~ `,"n_ctx":` ~ pair[1].text ~ `}`;
+        auto sp = parseLlamaCase(payload);
+        assert(sp.hasError);
+        assert(sp.error.nPromptTokens == pair[0],
+                "the prompt count is not normalized to the sentinel");
+        assert(sp.error.nCtx == pair[1], "the context count is not normalized to the sentinel");
+    }
+}
+
+@("the llama.cpp type/code fallbacks alone leave both size counts at their sentinels")
+unittest {
+    auto sp = parseLlamaCase(
+            `{"type":"exceed_context_size_error","message":"too large","code":400}`);
+    assert(sp.hasError);
+    assert(sp.error.type == "exceed_context_size_error");
+    assert(sp.error.message == "too large");
+    assert(sp.error.codeNr == 400);
+    assert(sp.error.nPromptTokens == -1 && sp.error.nCtx == -1,
+            "counts the server did not send keep their sentinels");
+}
+
+@("a whole-payload llama.cpp error parse failure keeps the error state and sentinel counts")
+unittest {
+    auto sp = StreamResponse(ServerStat.init);
+    sp.parse("error: {not-json");
+    assert(sp.hasError, "the failed parse still marks the response as an error");
+    assert(sp.error.nPromptTokens == -1 && sp.error.nCtx == -1,
+            "no counts are invented when the payload is not JSON");
+}
+
+@("ErrorMessage diagnostics render the size counts beside the standard error fields")
+unittest {
+    const unset = StreamResponse.ErrorMessage(type: "t", message: "m", code: "c", codeNr: 7);
+    assert(unset.toString() == "ErrorMessage(type:t message:m code:c codeNr:7 nPromptTokens:-1 nCtx:-1)",
+            unset.toString());
+
+    const populated = StreamResponse.ErrorMessage(type: "t", message: "m",
+            code: "c", codeNr: 7, nPromptTokens: 9000, nCtx: 8192);
+    assert(populated.toString() == "ErrorMessage(type:t message:m code:c codeNr:7 nPromptTokens:9000 nCtx:8192)",
+            populated.toString());
+}
+
 @("an HTTP 400 OpenAI context_length_exceeded response requests compression")
 unittest {
-    import core.thread : Thread;
-    import std.conv : text, to;
+    const result = runProviderCase("agent_context_overflow_http", "openAiv1", LoopbackResponse(status: 400, reason: "Bad Request",
+            contentType: "application/json", body: `{"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}`));
+
+    assert(result == ProcessResult.Status.needCompression, i"the provider's context overflow must not be masked by generic HTTP 400 handling; got $(
+            result)".text);
+}
+
+@(
+        "an HTTP 400 llama.cpp response with size counts requests compression without matching type/code fallbacks")
+unittest {
+    const result = runProviderCase("agent_context_overflow_numeric", "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request",
+            contentType: "application/json", body: `error: {"type":"renamed_server_error","message":"wording changed","code":418,"n_prompt_tokens":8192,"n_ctx":8192}` ~ "\n"));
+
+    assert(result == ProcessResult.Status.needCompression, i"positive equal size counts alone must reach the overflow route before generic HTTP 400 handling; got $(
+            result)".text);
+}
+
+@("numeric size counts request compression over both the retryable and hard transport classes")
+unittest {
+    import std.conv : text;
+
+    auto overflowFragments = [
+        `,"n_prompt_tokens":9000,"n_ctx":8192`,
+        `,"n_prompt_tokens":8192,"n_ctx":8192`
+    ];
+
+    foreach (fragment; overflowFragments) {
+        const hard = runProviderCase("agent_overflow_matrix_transport",
+                "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request", contentType: "text/event-stream",
+                    body: llamaErrorBody(nonLegacyErrorPrefix, fragment)));
+        assert(hard == ProcessResult.Status.needCompression, i"the $(fragment) row at HTTP 400 must reach compression; got $(
+                hard)".text);
+
+        const soft = runProviderCase("agent_overflow_matrix_transport",
+                "llamaCpp", LoopbackResponse(status: 429, reason: "Too Many Requests", contentType: "text/event-stream", body: llamaErrorBody(
+                    nonLegacyErrorPrefix, fragment)));
+        assert(soft == ProcessResult.Status.needCompression, i"the $(fragment) row at HTTP 429 must reach compression; got $(
+                soft)".text);
+    }
+}
+
+@("non-overflow llama.cpp size counts keep the exact per-transport failure statuses")
+unittest {
+    import std.conv : text;
+
+    auto nonOverflowFragments = [
+        "", `,"n_prompt_tokens":8000,"n_ctx":8192`,
+        `,"n_prompt_tokens":0,"n_ctx":8192`, `,"n_prompt_tokens":8192,"n_ctx":0`,
+        `,"n_prompt_tokens":-5,"n_ctx":8192`, `,"n_prompt_tokens":8192,"n_ctx":-8`,
+        `,"n_prompt_tokens":"bad","n_ctx":8192`,
+        `,"n_prompt_tokens":9000,"n_ctx":null`
+    ];
+
+    foreach (fragment; nonOverflowFragments) {
+        const hard = runProviderCase("agent_overflow_matrix_counts",
+                "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request",
+                    contentType: "text/event-stream", body: llamaErrorBody(nonLegacyErrorPrefix,
+                    fragment)));
+        assert(hard == ProcessResult.Status.unknownFailure, i"the non-overflow row $(fragment) at HTTP 400 must fail hard; got $(
+                hard)".text);
+
+        const soft = runProviderCase("agent_overflow_matrix_counts", "llamaCpp",
+                LoopbackResponse(status: 429, reason: "Too Many Requests",
+                    contentType: "text/event-stream", body: llamaErrorBody(nonLegacyErrorPrefix,
+                    fragment)));
+        assert(soft == ProcessResult.Status.retryLater, i"the non-overflow row $(fragment) at HTTP 429 must ask for a retry; got $(
+                soft)".text);
+    }
+}
+
+@("llama.cpp overflow routing preserves type/code fallbacks and successful responses")
+unittest {
+    import std.conv : text;
+
+    // Recognized type/code fallbacks do not require usable size counts.
+    // Lower or malformed counts never veto a valid fallback.
+    const legacyOnly = runProviderCase("agent_overflow_matrix_canonical",
+            "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request", contentType: "text/event-stream",
+                body: llamaErrorBody(legacyErrorPrefix, "")));
+    assert(legacyOnly == ProcessResult.Status.needCompression, i"the fallback-only row must reach compression on HTTP 400; got $(
+            legacyOnly)".text);
+
+    const legacyLower = runProviderCase("agent_overflow_matrix_canonical",
+            "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request",
+                contentType: "text/event-stream", body: llamaErrorBody(legacyErrorPrefix,
+                `,"n_prompt_tokens":8000,"n_ctx":8192`)));
+    assert(legacyLower == ProcessResult.Status.needCompression, i"the fallback row with lower counts must keep compression; got $(
+            legacyLower)".text);
+
+    const legacyMalformed = runProviderCase("agent_overflow_matrix_canonical",
+            "llamaCpp", LoopbackResponse(status: 400, reason: "Bad Request",
+                contentType: "text/event-stream", body: llamaErrorBody(legacyErrorPrefix,
+                `,"n_prompt_tokens":"bad","n_ctx":null`)));
+    assert(legacyMalformed == ProcessResult.Status.needCompression, i"the fallback row with malformed counts must keep compression; got $(
+            legacyMalformed)".text);
+
+    // Size-based overflow takes precedence over the provider-error route on HTTP 200, while lower counts use that route.
+    const overflowAtOk = runProviderCase("agent_overflow_matrix_canonical",
+            "llamaCpp", LoopbackResponse(status: 200, reason: "OK",
+                contentType: "text/event-stream", body: llamaErrorBody(nonLegacyErrorPrefix,
+                `,"n_prompt_tokens":9000,"n_ctx":8192`)));
+    assert(overflowAtOk == ProcessResult.Status.needCompression, i"the numeric overflow row at HTTP 200 must reach compression; got $(
+            overflowAtOk)".text);
+
+    const lowerAtOk = runProviderCase("agent_overflow_matrix_canonical",
+            "llamaCpp", LoopbackResponse(status: 200, reason: "OK", contentType: "text/event-stream", body: llamaErrorBody(
+                nonLegacyErrorPrefix, `,"n_prompt_tokens":8000,"n_ctx":8192`)));
+    assert(lowerAtOk == ProcessResult.Status.unknownFailure, i"the lower-counts row at HTTP 200 must fail on the provider-error route; got $(
+            lowerAtOk)".text);
+
+    // Successful stop and usage responses leave the error detector inactive.
+    const plainOk = runProviderCase("agent_overflow_matrix_canonical", "llamaCpp", LoopbackResponse(status: 200, reason: "OK",
+            contentType: "text/event-stream", body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    assert(plainOk == ProcessResult.Status.ok, i"the plain success row must stop the loop with status ok; got $(
+            plainOk)".text);
+
+    const usageOk = runProviderCase("agent_overflow_matrix_canonical", "llamaCpp", LoopbackResponse(status: 200, reason: "OK",
+            contentType: "text/event-stream", body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9000}}\n\ndata: [DONE]\n\n"));
+    assert(usageOk == ProcessResult.Status.ok, i"the success row with a usage summary must stay ok; got $(
+            usageOk)".text);
+}
+
+@("size-count overflow forces one compression before the retry succeeds")
+unittest {
+    import std.conv : text;
     import std.file : write;
-    import std.socket : InternetAddress, TcpSocket;
-    import std.string : indexOf, strip;
 
-    auto listener = new TcpSocket;
-    listener.bind(new InternetAddress("127.0.0.1", 0));
-    listener.listen(1);
-    scope (exit)
-        listener.close;
-    const port = (cast(InternetAddress) listener.localAddress).port;
-
-    auto server = new Thread({
-        auto conn = listener.accept;
-        scope (exit)
-            conn.close;
-        char[8192] chunk;
-        char[] request;
-        size_t expectedLength = size_t.max;
-        while (expectedLength == size_t.max || request.length < expectedLength) {
-            const received = conn.receive(chunk);
-            if (received <= 0)
-                break;
-            request ~= chunk[0 .. received];
-            if (expectedLength == size_t.max) {
-                auto requestText = cast(string) request;
-                const headerEnd = requestText.indexOf("\r\n\r\n");
-                if (headerEnd < 0)
-                    continue;
-                const lengthMarker = "Content-Length:";
-                const lengthStart = requestText.indexOf(lengthMarker);
-                assert(lengthStart >= 0, "the model request has an explicit body length");
-                const lengthEnd = requestText.indexOf("\r\n", lengthStart);
-                const bodyLength = requestText[lengthStart + lengthMarker.length .. lengthEnd]
-                    .strip.to!size_t;
-                expectedLength = headerEnd + 4 + bodyLength;
-            }
-        }
-
-        const 
-        body = `{"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}`;
-        auto response = i"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: $(
-            body.length)\r\nConnection: close\r\n\r\n$(body)".text;
-        for (size_t sent; sent < response.length;) {
-            const n = conn.send(response[sent .. $]);
-            assert(n > 0, "the error response must reach the client");
-            sent += n;
-        }
-    });
+    auto server = new LoopbackServer([
+        LoopbackResponse(status: 400, reason: "Bad Request", contentType: "text/event-stream", body: llamaErrorBody(nonLegacyErrorPrefix,
+                `,"n_prompt_tokens":9000,"n_ctx":8192`)),
+        LoopbackResponse(status: 200, reason: "OK", contentType: "text/event-stream", body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    ]);
     server.start;
 
-    auto tmpDir = testArea("agent_context_overflow_http");
+    auto tmpDir = testArea("agent_overflow_recovery");
     scope (exit)
         tmpDir.cleanup;
     write(tmpDir ~ "SUMMARY.md", "Summarize text.");
     writeDefaultNudgeFiles(tmpDir);
     auto llmConf = makeAgentTestConfig(tmpDir);
-    llmConf.codeModels[0].server.url = i"http://127.0.0.1:$(port)".text;
-    llmConf.codeModels[0].server.type = "openAiv1";
+    llmConf.codeModels[0].server.url = i"http://127.0.0.1:$(server.port)".text;
+    llmConf.codeModels[0].server.type = "llamaCpp";
+    // The fixture serves chat responses only.
+    llmConf.codeModels[0].server.slotUrl = "";
     llmConf.codeModels[0].server.timeoutSeconds = 5;
     llmConf.codeModels[0].server.warnIfNoApiKey = false;
 
-    auto agent = new Agent("context-overflow", llmConf, null, null);
+    auto agent = new ObservedCompressionAgent("overflow-recovery", llmConf);
     agent.addUserQuery("question");
-    const result = agent.process(null);
+
+    size_t steps;
+    ProcessResult.Status[] observed;
+    bool stopAfterSecond;
+    const result = agent.runToCompletion((ProcessResult r) {
+        steps++;
+        observed ~= r.status;
+        if (steps == 1) {
+            assert(r.status == ProcessResult.Status.needCompression);
+        }
+        if (steps == 2) {
+            assert(r.status == ProcessResult.Status.ok);
+            stopAfterSecond = true;
+        }
+    }, null, () => stopAfterSecond);
     server.join;
 
-    assert(result.status == ProcessResult.Status.needCompression, i"the provider's context overflow must not be masked by generic HTTP 400 handling; got $(
-            result.status)".text);
+    assert(result.status == ProcessResult.Status.ok,
+            "the recovered second response must complete the loop with status ok");
+    assert(steps == 2, i"exactly two loop steps expected; got $(steps)".text);
+    assert(server.served == 2, i"both canned responses must be consumed; got $(server.served)".text);
+    assert(agent.compressionCalls == 1, i"exactly one forced compression expected; got $(
+            agent.compressionCalls)".text);
+    assert(agent.forceValues == [true], "the single compression must be forced");
+    assert(agent.lastAssistantText() == "recovered", i"the committed assistant reply must be the second response's text; got $(
+            agent.lastAssistantText())".text);
+    assert(observed == [
+        ProcessResult.Status.needCompression, ProcessResult.Status.ok
+    ], "the observed statuses must be the overflow request followed by the real success");
 }
