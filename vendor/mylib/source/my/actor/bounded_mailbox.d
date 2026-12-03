@@ -100,6 +100,12 @@ static class Sender {
     // and the remaining 5 were dropped.
     assert(processed.get == 0, "busy canary must not process while stuck");
     assert(canary.addr.get.dropped == 5UL, "worker sends to a full bounded mailbox must drop");
+    assert(canary.addr.get.commandDepth == 5, "the queued commands must be counted, not the drops");
+    auto sample = canary.weakRef.mailboxSample;
+    assert(sample.available, "a live weak address must report an available sample");
+    assert(sample.bounded && sample.bound == 5);
+    assert(sample.depth == 5 && sample.dropped == 5UL,
+            "one synchronized sample must report depth and drops together");
 
     // Release the canary: it drains the queued messages; the drops stand.
     gate.get = true;
@@ -107,6 +113,8 @@ static class Sender {
     while (processed.get != 5 && Clock.currTime < failAfter3)
         Thread.sleep(1.dur!"msecs");
     assert(processed.get == 5, "the canary must drain the 5 queued messages");
+    assert(canary.addr.get.commandDepth == 0, "a drained mailbox must report no queued commands");
+    assert(canary.weakRef.mailboxSample.dropped == 5UL, "draining must not reset the drop counter");
 
     // No loss beyond policy: everything sent was either processed or dropped.
     const dropped = canary.addr.get.dropped;
@@ -202,6 +210,8 @@ static class Sender {
     while (!senderDone.get && Clock.currTime < failAfter2)
         Thread.sleep(1.dur!"msecs");
     assert(senderDone.get, "DEADLOCK: the sender did not proceed");
+    assert(canary.addr.get.commandDepth == 2, "a full bounded mailbox must report its queued depth");
+    assert(canary.addr.get.dropped == 0, "worker sends that fit must not be counted as drops");
 
     // A non-actor thread sending to the now-full mailbox must block, not
     // drop. Run it in a helper thread so the test can observe the block.
@@ -262,6 +272,110 @@ static class Sender {
     assert(addr.addr.get.dropped == 0, "an unbounded mailbox must never drop");
 
     sys.shutdown;
+}
+
+@("unbounded mailbox reports the real queued depth with no bound and no drops")
+@system unittest {
+    auto sys = System(SystemConfig.init, new TaskPool(2), true);
+
+    auto gate = refCounted(false);
+    auto started = refCounted(false);
+    auto processed = refCounted(0);
+    auto canary = sys.spawn!BusyCanary(gate, started, processed);
+
+    dynSend(canary.weakRef, "busy");
+    const failAfter = Clock.currTime + 3.dur!"seconds";
+    while (!started.get && Clock.currTime < failAfter)
+        Thread.sleep(1.dur!"msecs");
+    assert(started.get, "canary never entered the busy handler");
+
+    // The depth is the queue's own count: four sends that are still waiting
+    // must read as four, and no send is mistaken for a delivery or a drop.
+    foreach (_; 0 .. 4)
+        dynSend(canary.weakRef, "tick");
+    auto sample = canary.addr.get.mailboxSample;
+    assert(!sample.bounded && sample.bound == 0, "a default mailbox has no installed bound");
+    assert(sample.depth == 4, "queued commands must be counted while the actor is busy");
+    assert(sample.dropped == 0, "an unbounded mailbox never drops");
+
+    gate.get = true;
+    const failAfter2 = Clock.currTime + 3.dur!"seconds";
+    while (processed.get != 4 && Clock.currTime < failAfter2)
+        Thread.sleep(1.dur!"msecs");
+    assert(processed.get == 4, "the queued commands must be delivered");
+    assert(canary.addr.get.commandDepth == 0, "the drained queue must report zero depth");
+
+    sys.shutdown;
+}
+
+@("mailbox pressure samples stay safe after the address is released")
+@system unittest {
+    auto sys = makeSystem;
+    auto processed = refCounted(0);
+    static class Counter {
+        private RefCounted!int processed;
+
+        this(RefCounted!int p) {
+            processed = p;
+        }
+
+        void tick() {
+            processed.get++;
+        }
+    }
+
+    auto canary = sys.spawnBounded!Counter(2, processed);
+    dynSend(canary.weakRef, "tick");
+    const failAfter = Clock.currTime + 3.dur!"seconds";
+    while (processed.get != 1 && Clock.currTime < failAfter)
+        Thread.sleep(1.dur!"msecs");
+    assert(processed.get == 1);
+
+    auto weak = canary.weakRef;
+    weak.release;
+    auto sample = weak.mailboxSample;
+    assert(!sample.available, "a released address must report an unavailable sample");
+    assert(sample.depth == 0 && sample.bound == 0 && sample.dropped == 0,
+            "an unavailable sample must not carry mailbox measurements");
+
+    sys.shutdown;
+}
+
+@("mailbox pressure samples report a stopped address as unavailable")
+@system unittest {
+    import my.actor.registration : implActor;
+
+    // A manual shell keeps the Address alive after the actor stops, so
+    // availability must come from the address's own open flag instead of from
+    // whether a strong reference still exists.
+    auto shell = ActorShell(makeAddress);
+
+    static class Counter {
+        private int processed_;
+
+        void tick() {
+            processed_++;
+        }
+    }
+
+    auto counter = new Counter;
+    implActor(counter, &shell);
+    dynSend(shell.address, "tick");
+    foreach (_; 0 .. 4)
+        shell.process(Clock.currTime);
+    assert(counter.processed_ == 1, "the manual actor must run before it stops");
+
+    auto weak = shell.addr.weakRef; // deliberately kept, not released
+    sendExit(shell.address, ExitReason.userShutdown);
+    int guard;
+    while (shell.isAlive() && guard++ < 100)
+        shell.process(Clock.currTime);
+    assert(!shell.isAlive(), "the manual actor must be stopped before the sample");
+
+    auto sample = weak.mailboxSample;
+    assert(!sample.available, "a stopped address must report an unavailable sample");
+    assert(sample.depth == 0 && sample.bound == 0 && sample.dropped == 0,
+            "an unavailable sample must not carry mailbox measurements");
 }
 
 @("the actor-worker mark is thread-local: it never crosses threads")

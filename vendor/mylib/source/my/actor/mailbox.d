@@ -206,6 +206,23 @@ package void setActorWorker(bool active) @safe nothrow @nogc {
         actorWorkerDepth_--;
 }
 
+/// Read-only mailbox pressure sample: queued commands, installed bound
+/// (0 = unbounded), the full-mailbox drop counter, and whether the address
+/// still accepted messages when sampled. `available` is false once the
+/// address was closed by shutdown or released, so a stopped actor cannot
+/// read as a fresh empty mailbox.
+struct MailboxSample {
+    size_t depth;
+    size_t bound;
+    ulong dropped;
+    bool available;
+
+    /// True when the sampled address enforced a bounded incoming queue.
+    bool bounded() @safe pure nothrow const @nogc {
+        return bound != 0;
+    }
+}
+
 struct Address {
     private {
         // If the actor that use the address is active and processing messages.
@@ -454,6 +471,25 @@ struct Address {
         }
         return dropped_;
     }
+
+    /** Current depth of the inbound command queue, the same synchronized
+     * count `hasPending`/`pendingCount` read: system, delayed and reply
+     * messages are not part of this depth.
+     */
+    public size_t commandDepth() @safe pure nothrow const @nogc
+    in (mtx !is null) {
+        return pendingCount();
+    }
+
+    /// Queue depth, installed bound and drop count from one synchronized read, so the three values
+    /// describe the same instant. The availability bit is the address's own open flag, so a closed
+    /// address (actor finished) reports an unavailable sample instead of a fresh empty mailbox. A
+    /// mailbox lock failure stays visible to the caller instead of reading as an empty mailbox.
+    public MailboxSample mailboxSample() @safe
+    in (mtx !is null) {
+        synchronized (mtx)
+            return MailboxSample(incoming.length, mailboxBound_, dropped_, open_);
+    }
 }
 
 struct WeakAddress {
@@ -477,6 +513,14 @@ struct WeakAddress {
 
     size_t toHash() @safe pure nothrow const @nogc scope {
         return cast(size_t) addr;
+    }
+
+    /// Mailbox pressure sample for this address; `available` is false once it
+    /// was released or the address behind it was closed by shutdown.
+    MailboxSample mailboxSample() @safe scope {
+        if (auto target = lock.get)
+            return target.mailboxSample;
+        return MailboxSample.init;
     }
 
     void release() @safe nothrow @nogc {
