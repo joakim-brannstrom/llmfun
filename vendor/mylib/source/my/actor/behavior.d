@@ -23,8 +23,9 @@ template isHookName(string name) {
 /** The actor's self-handle, passed to `onSpawn`. It is the only path to the
  * actor's own powers: `address()` — save it and pass it on so others can
  * send messages back. `scheduleRepeating` / `cancelTick` — a repeating
- * self-tick on the actor's own thread. Shutdown is deliberately NOT here:
- * that is the system shutdown message (`sendExit` / SystemExitMsg). */
+ * self-tick on the actor's own thread. The self-handle may also stop its own
+ * actor through `shutdown` / `forceShutdown`; external senders must use the
+ * system shutdown message (`sendExit` / SystemExitMsg) instead. */
 struct ActorRef {
     import my.actor.system : System;
 

@@ -2118,8 +2118,8 @@ unittest {
 
 @("plain-class actors are shut down via sendExit, not handles")
 unittest {
-    static assert(!__traits(hasMember, ActorRef, "shutdown"),
-            "ActorRef has no shutdown member; use sendExit");
+    static assert(__traits(hasMember, ActorRef, "shutdown"),
+            "the actor self-handle exposes shutdown; external senders use sendExit");
 
     class Ping {
         void ping() @safe {
