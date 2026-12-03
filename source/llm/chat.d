@@ -849,7 +849,8 @@ struct ToolMessage {
     JSONValue toJson() @safe {
         return JSONValue([
             "role": JSONValue(role.to!string),
-            "content": JSONValue(null),
+            // vLLM can reject null assistant content when replaying tool calls.
+            "content": JSONValue(""),
             "tool_calls": toolCalls,
             "reasoning_content": JSONValue(thinking)
         ]);
@@ -1432,6 +1433,25 @@ unittest {
     auto rest = Message(Role.assistant, userQuery: false, content: "r", thinking: null);
     rest.setProcessTime(MessageTime(7.dur!"msecs"));
     assert(("processMs" in rest.toJson()) is null);
+}
+
+@("tool-call history serializes empty assistant content as a string")
+unittest {
+    auto chat = Chat();
+    chat.addUserQuery("inspect memory");
+    chat.add(ToolMessage("check the available topics",
+            parseJSON(
+            `[{"id":"call-1","type":"function","function":{"name":"get_memory_topics","arguments":"{}"}}]`)));
+
+    auto messages = chat.toJson()["messages"].array;
+    assert(messages.length == 2);
+    const message = messages[1];
+    assert(message["role"].str == "assistant");
+    assert(message["content"].type == JSONType.string);
+    assert(message["content"].str.length == 0);
+    assert(message["reasoning_content"].str == "check the available topics");
+    assert(message["tool_calls"].array[0]["id"].str == "call-1");
+    assert(message["tool_calls"].array[0]["function"]["name"].str == "get_memory_topics");
 }
 
 @("ToolMessage processTime round-trips through save_data") unittest {
