@@ -10,6 +10,7 @@
 
 #include "imtui/imtui.h" // imgui core (the build's IMGUI_USE_WCHAR32 applies)
 
+#include "imgui_rich_md/rich_md.h"      // RichMd::Style: the profile signal
 #include "imgui_rich_md/rich_md_host.h" // ReadAssetDefault: the asset-table probe
 #include "ui/tokens.h"                  // ui::codeFont/setCodeFont, scaledTypeSize, uiFontFace
 
@@ -195,6 +196,15 @@ CaseResult runCase(const FontCase& c, const CaseResult* baseline) {
     state.backend = std::move(backend);
     llmfun::tui::initMarkdownGuiMode(state);
     llmfun::tui::applyUiTheme();
+
+    // The profile signal on the pixel side. It is the markdown host's own channel -
+    // written by applyMarkdownTheme() from the theme it resolved for this profile -
+    // and the grid's only user of it is the unordered list marker, which becomes text
+    // there. One-directional by nature: `false` is the default, so this catches a
+    // spurious "grid" answer, not a writer that never runs - that half is case F of
+    // test_rich_markdown_text (the signal and the drawn size, on the grid).
+    check(!RichMd::GetStyle().textGrid && ImGui::GetFontSize() != 1.0f,
+          label + ": the markdown style claims the 1-cell text grid in a pixel window");
 
     // The atlas as the chain left it, and the two faces' coverage.
     r.fontCount = static_cast<int>(ImGui::GetIO().Fonts->Fonts.size());

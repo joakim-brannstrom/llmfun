@@ -475,6 +475,11 @@ struct Style
     float quoteBarThickness = 2.0f;     // pixels
     float admonitionBarThickness = 3.0f;
     bool linkTooltip = true;            // show the url when hovering a link
+    // LLMFUN: the caller renders on a 1-cell text grid. An internal profile signal, written by
+    // the wrapper from its own theme and never probed from the backend: a draw-list primitive
+    // paints no cell on a text grid, so a marker or a fill has to become text or a no-op.
+    // Default off = the pixel profile.
+    bool textGrid = false;
     // Space above and below each rendered fragment (a print() call), in em: fragments stack
     // with widgets between them. Bottom: negative = automatic (the last line ends there).
     float fragmentGapTop = 0.0f;
