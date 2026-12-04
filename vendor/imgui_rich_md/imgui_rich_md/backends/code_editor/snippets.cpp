@@ -32,21 +32,25 @@ namespace Snippets
     void _SetLanguage(TextEditor& editor, SnippetLanguage lang)
     {
         if (lang == SnippetLanguage::Cpp)
-            editor.SetLanguage(TextEditor::Language::Cpp());
+            editor.SetLanguage(TextEditor::LookupLanguage("C++"));
         else if (lang == SnippetLanguage::Hlsl)
-            editor.SetLanguage(TextEditor::Language::Hlsl());
+            editor.SetLanguage(TextEditor::LookupLanguage("HLSL"));
         else if (lang == SnippetLanguage::Glsl)
-            editor.SetLanguage(TextEditor::Language::Glsl());
+            editor.SetLanguage(TextEditor::LookupLanguage("GLSL"));
         else if (lang == SnippetLanguage::C)
-            editor.SetLanguage(TextEditor::Language::C());
+            editor.SetLanguage(TextEditor::LookupLanguage("C"));
         else if (lang == SnippetLanguage::Sql)
-            editor.SetLanguage(TextEditor::Language::Sql());
+            editor.SetLanguage(TextEditor::LookupLanguage("SQL"));
         else if (lang == SnippetLanguage::AngelScript)
-            editor.SetLanguage(TextEditor::Language::AngelScript());
+            editor.SetLanguage(TextEditor::LookupLanguage("AngelScript"));
         else if (lang == SnippetLanguage::Lua)
-            editor.SetLanguage(TextEditor::Language::Lua());
+            editor.SetLanguage(TextEditor::LookupLanguage("Lua"));
         else if (lang == SnippetLanguage::Python)
-            editor.SetLanguage(TextEditor::Language::Python());
+            editor.SetLanguage(TextEditor::LookupLanguage("Python"));
+        else if (lang == SnippetLanguage::Markdown)
+            editor.SetLanguage(TextEditor::LookupLanguage("Markdown"));
+        else if (lang == SnippetLanguage::PlainText)
+            editor.SetLanguage(nullptr);
     }
 
 #if defined(__EMSCRIPTEN__) && defined(IMGUI_RICHMD_EMSCRIPTEN_SDL2)
@@ -154,11 +158,16 @@ namespace Snippets
         size_t longestLine = 0;             // in characters, of the submitted code
         std::string contextLine;            // the line and column right-clicked (for the host's menu)
         size_t contextColumn = 0;
+        std::vector<RichMd::CodeBlockMatch> shownMatches;  // the matches of a search, shown as background squiggles
+        bool codeReachesButtons = false;    // at the last frame: the code reached under its buttons (they went above)
     };
     static std::map<ImGuiID, SnippetEditor> gSnippetEditors;
     // The reader's choice for the long lines, shared by all the snippets: an editor out of view is dropped, so a
     // per-snippet state would be forgotten; and wrap on in one block means wrap on in the next
     static bool gWordWrap = false;
+    // ShowSideBySideSnippets: one of the snippets has its buttons above its code, so all keep a row there (with their
+    // buttons, or empty), and their editors stay aligned
+    static bool gButtonsRowInGroup = false;
 
     static size_t LongestLine(const std::string& code)
     {
@@ -193,7 +202,91 @@ namespace Snippets
         }
     }
 
-    bool ShowEditableCodeSnippet(const std::string& label_id, SnippetData* snippetDataPtr, float width, int overrideHeightInLines)
+    // The editor's position of a byte of a snippet's code: the editor shows the code unindented (its first blank lines
+    // and its common indentation removed, see RichMd::Internal::Unindent), and counts the glyphs of a line, not its
+    // bytes
+    static TextEditor::DocPos _DocPos(const std::string& code, size_t offset, bool deIndented)
+    {
+        size_t line = 0, lineStart = 0;
+        for (size_t i = 0; i < offset && i < code.size(); ++i)
+            if (code[i] == '\n')
+            {
+                ++line;
+                lineStart = i + 1;
+            }
+        size_t from = lineStart;
+        if (deIndented)
+        {
+            size_t firstLine = 0, start = 0;  // the first line that is not blank
+            std::string indent;               // its indentation: spaces and tabs
+            while (true)
+            {
+                size_t end = code.find('\n', start);
+                std::string lineText = code.substr(start, end == std::string::npos ? std::string::npos : end - start);
+                if (lineText.find_first_not_of(" \t\r") != std::string::npos)
+                {
+                    indent = lineText.substr(0, lineText.find_first_not_of(" \t"));
+                    break;
+                }
+                if (end == std::string::npos)
+                    break;
+                start = end + 1;
+                ++firstLine;
+            }
+            line = line >= firstLine ? line - firstLine : 0;
+            if (code.compare(lineStart, indent.size(), indent) == 0)
+                from = lineStart + indent.size();
+        }
+        size_t glyphs = 0;
+        for (size_t i = from; i < offset && i < code.size(); ++i)
+            if (((unsigned char)code[i] & 0xC0) != 0x80)
+                ++glyphs;
+        return TextEditor::DocPos(line, glyphs);
+    }
+
+    static bool _SameMatches(const std::vector<RichMd::CodeBlockMatch>& a, const std::vector<RichMd::CodeBlockMatch>& b)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            const RichMd::CodeBlockMatch &x = a[i], &y = b[i];
+            if (x.begin != y.begin || x.end != y.end || x.color != y.color || x.current != y.current)
+                return false;
+        }
+        return true;
+    }
+
+    // True when the code's rows under the buttons (from the editor's top to `bottom`) reach the buttons' left edge,
+    // `left` from the editor's left (the line numbers' margin estimated to 7 glyphs, as for the long lines). Wrapped,
+    // from the last render: a line on several rows fills its first ones.
+    static bool _CodeReachesUnder(const TextEditor& editor, float left, float bottom, float rowHeight, float glyphWidth)
+    {
+        size_t row = 0;
+        for (size_t line = 0; line < editor.GetLineCount() && (float)row * rowHeight < bottom; ++line)
+        {
+            TextEditor::VisPos end = editor.DocPos2VisPos(TextEditor::DocPos(line, editor.GetLineText(line).size()));
+            if (end.row > row || (float)(end.column + 7) * glyphWidth > left)
+                return true;
+            row = end.row + 1;
+        }
+        return false;
+    }
+
+    // The search of a document in a snippet (ShowCodeSnippetWithMatches)
+    struct SnippetSearch
+    {
+        const std::vector<RichMd::CodeBlockMatch>& matches;
+        bool inDocument;
+    };
+    struct ShownSnippet
+    {
+        bool changed = false;
+        std::vector<ImRect> matchRects;  // on the screen
+    };
+
+    static ShownSnippet _ShowSnippet(const std::string& label_id, SnippetData* snippetDataPtr, float width,
+                                     int overrideHeightInLines, const SnippetSearch* search)
     {
         SnippetData& snippetData = *snippetDataPtr;
 
@@ -228,9 +321,34 @@ namespace Snippets
             std::string& submitted = state.submittedCode;
             if (submitted != displayedCode)
             {
-                editor.SetText(displayedCode);
+                editor.SetText(displayedCode);  // which clears the squiggles
                 submitted = displayedCode;
                 state.longestLine = LongestLine(displayedCode);
+                state.shownMatches.clear();
+            }
+        }
+
+        // A document's search: its matches behind the code (set again when they change), the current one scrolled to
+        // in a long snippet. In a document, the editor's own find is off: Ctrl+F reaches the document's.
+        if (search != nullptr)
+        {
+            editor.SetFindReplaceEnabled(!search->inDocument);
+            if (!_SameMatches(search->matches, state.shownMatches))
+            {
+                editor.ClearSquiggles();
+                for (const RichMd::CodeBlockMatch& match : search->matches)
+                {
+                    TextEditor::DocPos begin = _DocPos(snippetData.Code, match.begin, snippetData.DeIndentCode);
+                    if (match.color != 0)
+                        editor.AddSquiggle(begin, _DocPos(snippetData.Code, match.end, snippetData.DeIndentCode), 0,
+                                           match.color, "", TextEditor::SquiggleStyle::background);
+                    bool wasCurrent = false;
+                    for (const RichMd::CodeBlockMatch& shown : state.shownMatches)
+                        wasCurrent = wasCurrent || (shown.current && shown.begin == match.begin);
+                    if (match.current && !wasCurrent)
+                        editor.ScrollToLine(begin.line, TextEditor::Scroll::alignMiddle);
+                }
+                state.shownMatches = search->matches;
             }
         }
 
@@ -242,10 +360,12 @@ namespace Snippets
         float lineHeight;
         float editorLineHeight;  // the editor's line pitch: it renders with ItemSpacing (0, 0)
         float glyphWidth;
+        float buttonHeight;      // the frame height, with the code font (the buttons are drawn with it)
         {
             auto codeFont = RichMd::GetCodeFont();
             ImGui::PushFont(codeFont.font, codeFont.size);
             lineHeight = ImGui::GetTextLineHeightWithSpacing();
+            buttonHeight = ImGui::GetFrameHeight();
             editorLineHeight = ImGui::GetTextLineHeight() * editor.GetLineSpacing();
             glyphWidth = ImGui::CalcTextSize("M").x;
             ImGui::PopFont();
@@ -284,6 +404,60 @@ namespace Snippets
             editorSize.y = editorLineHeight * (float)nbVisibleLines + ImGui::GetStyle().ScrollbarSize;
         }
 
+        // The buttons: the copy button, and the wrap button when a line overflows. They float over the editor's top
+        // right corner (left of its vertical scrollbar), or take a row above it when the code reaches under them.
+        const ImGuiStyle& style = ImGui::GetStyle();
+        bool showButtons = snippetData.ShowCopyButton || hasLongLines;
+        int nbButtons = (snippetData.ShowCopyButton ? 1 : 0) + (hasLongLines ? 1 : 0);
+        float buttonWidth = lineHeight * 1.25f, pad = style.FramePadding.y;
+        float buttonsWidth = buttonWidth * (float)nbButtons + style.ItemSpacing.x * (float)(nbButtons - 1);
+        float buttonsRightMargin = pad;
+        {
+            // A vertical scrollbar when the lines exceed the height, less the room of a horizontal scrollbar when the
+            // long lines are not wrapped
+            float usableHeight = editorSize.y - style.ScrollbarSize;
+            if (hasLongLines && !wrapped)
+                usableHeight -= style.ScrollbarSize;
+            int rows = editor.GetLineCount() > 0 ? (int)editor.GetLineCount() : 1;
+            if (wrapped)
+            {
+                size_t lastLine = editor.GetLineCount() - 1;
+                TextEditor::DocPos end(lastLine, editor.GetLineText(lastLine).size());
+                rows = (int)editor.DocPos2VisPos(end).row + 1;
+            }
+            if ((float)rows * editorLineHeight > usableHeight)
+                buttonsRightMargin += style.ScrollbarSize;
+        }
+        float buttonsLeft = width - buttonsRightMargin - buttonsWidth;  // from the editor's left
+        state.codeReachesButtons = showButtons
+            && _CodeReachesUnder(editor, buttonsLeft, pad + buttonHeight, editorLineHeight, glyphWidth);
+        bool buttonsAbove = state.codeReachesButtons || (showButtons && gButtonsRowInGroup);
+        auto drawButtons = [&]()
+        {
+            if (hasLongLines)
+            {
+                if (WrapButton(lineHeight, wrapped))
+                    gWordWrap = !gWordWrap;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(wrapped ? "Unwrap the long lines" : "Wrap the long lines");
+                if (snippetData.ShowCopyButton)
+                    ImGui::SameLine();
+            }
+            if (snippetData.ShowCopyButton)
+            {
+                if (CopyButton(lineHeight))
+                {
+                    state.timeClickCopyButton = ImGui::GetTime();
+                    ImGui::SetClipboardText(snippetData.Code.c_str());
+                }
+                bool wasCopiedRecently = (ImGui::GetTime() - state.timeClickCopyButton) < 0.7;
+                if (wasCopiedRecently)
+                    ImGui::SetTooltip("Copied!");
+                else if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Copy");
+            }
+        };
+
         if (hasTitleLine)
         {
             ImVec2 topLeft = ImGui::GetCursorPos();
@@ -313,12 +487,31 @@ namespace Snippets
         auto codeFont = RichMd::GetCodeFont();
         ImGui::PushFont(codeFont.font, codeFont.size);
 
+        if (buttonsAbove)  // right aligned with the editor
+        {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + width - buttonsWidth);
+            drawButtons();
+        }
+        else if (gButtonsRowInGroup)
+            ImGui::Dummy(ImVec2(0.f, buttonHeight));
+
         // A read-only snippet is not a widget to "enter": no keyboard navigation outline when it is focused
         if (snippetData.ReadOnly)
             ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0.f, 0.f, 0.f, 0.f));
         editor.Render(std::to_string(id).c_str(), editorSize, snippetData.Border);
         if (snippetData.ReadOnly)
             ImGui::PopStyleColor();
+
+        // The places of the matches: known when the editor was drawn (out of view, it is not laid out)
+        ShownSnippet shown;
+        if (search != nullptr && ImGui::IsItemVisible())
+            for (const RichMd::CodeBlockMatch& match : search->matches)
+            {
+                ImVec2 a = editor.DocPos2ScreenPos(_DocPos(snippetData.Code, match.begin, snippetData.DeIndentCode));
+                ImVec2 b = editor.DocPos2ScreenPos(_DocPos(snippetData.Code, match.end, snippetData.DeIndentCode));
+                float right = (b.y == a.y) ? b.x : a.x + editor.GetGlyphWidth();  // a match cut by the word wrap
+                shown.matchRects.emplace_back(a, ImVec2(right, a.y + editor.GetLineHeight()));
+            }
 
         // The host's hooks: the mouse's line and column, read now (the editor is the last item), used after the
         // overlay, with the code font popped
@@ -331,63 +524,26 @@ namespace Snippets
             hostContext = snippetData.OnContextMenu && ImGui::IsItemClicked(ImGuiMouseButton_Right);
         }
 
-        if (snippetData.ShowCopyButton || hasLongLines)
+        if (showButtons && !buttonsAbove)
         {
-            // The copy button (and the wrap button, when a line overflows) float over the editor's top right corner,
-            // in a small child window of their own, begun after the editor (so it is drawn above it and gets the
-            // hover). The parent's cursor is restored afterwards: the overlay must not take room in the layout.
+            // Over the editor, in a small child window of their own, begun after the editor (so it is drawn above it
+            // and gets the hover). The parent's cursor is restored afterwards: the overlay must not take room in the
+            // layout.
             ImVec2 parentCursor = ImGui::GetCursorPos();
             ImVec2 editorMin = ImGui::GetItemRectMin(), editorMax = ImGui::GetItemRectMax();
-            const ImGuiStyle& style = ImGui::GetStyle();
-            float buttonWidth = lineHeight * 1.25f, buttonHeight = ImGui::GetFrameHeight(), pad = style.FramePadding.y;
-            int nbButtons = (snippetData.ShowCopyButton ? 1 : 0) + (hasLongLines ? 1 : 0);
-            float overlayWidth = buttonWidth * (float)nbButtons + style.ItemSpacing.x * (float)(nbButtons - 1);
-            float right = editorMax.x - pad;
-            // Left of the vertical scrollbar when the editor has one: the lines exceed the height, less the room of a
-            // horizontal scrollbar when the long lines are not wrapped
-            float usableHeight = editorSize.y - style.ScrollbarSize - (hasLongLines && !wrapped ? style.ScrollbarSize : 0.f);
-            int rows = editor.GetLineCount() > 0 ? (int)editor.GetLineCount() : 1;
-            if (wrapped)
-            {
-                size_t lastLine = editor.GetLineCount() - 1;
-                rows = (int)editor.DocPos2VisPos(TextEditor::DocPos(lastLine, editor.GetLineText(lastLine).size())).row + 1;
-            }
-            if ((float)rows * editorLineHeight > usableHeight)
-                right -= style.ScrollbarSize;
-            ImGui::SetCursorScreenPos(ImVec2(right - overlayWidth, editorMin.y + pad));
-            ImGuiWindowFlags overlayFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav;
-            if (ImGui::BeginChild("copy_overlay", ImVec2(overlayWidth, buttonHeight), ImGuiChildFlags_None, overlayFlags))
-            {
-                if (hasLongLines)
-                {
-                    if (WrapButton(lineHeight, wrapped))
-                        gWordWrap = !gWordWrap;
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip(wrapped ? "Unwrap the long lines" : "Wrap the long lines");
-                    if (snippetData.ShowCopyButton)
-                        ImGui::SameLine();
-                }
-                if (snippetData.ShowCopyButton)
-                {
-                    if (CopyButton(lineHeight))
-                    {
-                        state.timeClickCopyButton = ImGui::GetTime();
-                        ImGui::SetClipboardText(snippetData.Code.c_str());
-                    }
-                    bool wasCopiedRecently = (ImGui::GetTime() - state.timeClickCopyButton) < 0.7;
-                    if (wasCopiedRecently)
-                        ImGui::SetTooltip("Copied!");
-                    else if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Copy");
-                }
-            }
+            ImGui::SetCursorScreenPos(ImVec2(editorMin.x + buttonsLeft, editorMin.y + pad));
+            ImGuiWindowFlags overlayFlags =
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav;
+            ImVec2 overlaySize(buttonsWidth, buttonHeight);
+            if (ImGui::BeginChild("copy_overlay", overlaySize, ImGuiChildFlags_None, overlayFlags))
+                drawButtons();
             ImGui::EndChild();
             ImGui::SetCursorPos(parentCursor);
         }
 
-        bool changed = state.changed;
+        shown.changed = state.changed;
         state.changed = false;
-        if (changed && !snippetData.ReadOnly)
+        if (shown.changed && !snippetData.ReadOnly)
             snippetData.Code = editor.GetText();
 
 #if defined(__EMSCRIPTEN__) && defined(IMGUI_RICHMD_EMSCRIPTEN_SDL2)
@@ -414,7 +570,13 @@ namespace Snippets
         ImGui::EndGroup();
         ImGui::PopID();
 
-        return changed;
+        return shown;
+    }
+
+    bool ShowEditableCodeSnippet(const std::string& label_id, SnippetData* snippetData, float width,
+                                 int overrideHeightInLines)
+    {
+        return _ShowSnippet(label_id, snippetData, width, overrideHeightInLines, nullptr).changed;
     }
 
     void ShowCodeSnippet(const SnippetData& snippetData, float width, int overrideHeightInLines)
@@ -425,6 +587,21 @@ namespace Snippets
         ShowEditableCodeSnippet(labelId, &nonConstSnippedData, width, overrideHeightInLines);
         nonConstSnippedData.Code = code;
     }
+}
+
+namespace RichMd { namespace Internal
+{
+    std::vector<ImRect> ShowCodeSnippetWithMatches(const Snippets::SnippetData& snippet,
+                                                   const std::vector<CodeBlockMatch>& matches, bool inDocument)
+    {
+        Snippets::SnippetData data = snippet;  // read-only: its code stays
+        Snippets::SnippetSearch search{matches, inDocument};
+        return Snippets::_ShowSnippet(snippet.Code, &data, 0.f, 0, &search).matchRects;
+    }
+}}
+
+namespace Snippets
+{
 
 
 
@@ -460,6 +637,16 @@ namespace Snippets
 
         float editorWidth = _EditorWidth(nbSideBySideEditors);
 
+        // A snippet whose buttons went above its code at the last frame: all keep that row (the ID is the one of
+        // ShowCodeSnippet, whose label is the code)
+        gButtonsRowInGroup = false;
+        for (const auto& snippet: snippets)
+        {
+            auto it = gSnippetEditors.find(ImGui::GetID(snippet.Code.c_str()));
+            if (it != gSnippetEditors.end() && it->second.codeReachesButtons)
+                gButtonsRowInGroup = true;
+        }
+
         for (const auto& snippet: snippets)
         {
             bool show = !hideIfEmpty || !snippet.Code.empty();
@@ -470,6 +657,7 @@ namespace Snippets
             }
         }
         ImGui::NewLine();
+        gButtonsRowInGroup = false;
     }
 
 

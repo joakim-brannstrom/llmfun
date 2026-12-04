@@ -13,6 +13,10 @@
 #include <optional>
 #include <array>
 
+// The library's version: the release tag, and the CMake project's VERSION
+#define IMGUI_RICHMD_VERSION "1.0.0"
+#define IMGUI_RICHMD_VERSION_NUM 10000  // major * 10000 + minor * 100 + patch
+
 
 namespace RichMd
 {
@@ -30,6 +34,8 @@ namespace RichMd
     // Renders a markdown string. Its common indentation is removed first (so that a string written
     // inside an indented function renders as expected; no-op on flush-left text), then its transclusions
     // are resolved (see ResolveTransclusions; the files are read through the host's ReadAsset).
+    // Its size follows a size pushed with ImGui::PushFont(NULL, size), relative to the frame's base size:
+    // PushFont(NULL, ImGui::GetStyle().FontSizeBase * 0.8f) renders it at 80%.
     void Render(const std::string& markdownString);
     // Renders a markdown string as is (no unindent, no transclusion)
     void RenderRaw(const std::string& markdownString);
@@ -41,6 +47,131 @@ namespace RichMd
     // Whether the text can be selected, outside of a PushSelectableText(): changes the option selectableText of the
     // current context
     void SetSelectableTextDefault(bool selectable);
+    // ::endcode
+
+    // =================================================================================================================
+    //                                        Headings
+    // =================================================================================================================
+    /*::md Headings
+    After a `Render()`, its headings and their places: for a table of contents drawn by the application.
+    A link `[text](#slug)` scrolls to the heading of that slug in the same render, and opens the collapsed sections
+    (`<details>`) that hide it. A slug that no heading of the render has goes to `OnOpenLink`, as any link.
+
+    With `MarkdownOptions::foldableHeadings`, the headings fold: an arrow in a margin at their left (shown under the
+    mouse, always on a touch screen) hides their section, until the next heading of the same level or above. The menu
+    of a right click folds or unfolds them all, as `FoldAllHeadings()` does. A link or a search that reaches a folded
+    section unfolds it.
+    ::code
+    */
+
+    // A heading of the last render
+    struct Heading
+    {
+        int level = 1;          // 1 to 6
+        std::string text;       // without markup
+        std::string slug;       // its anchor, made from the text as GitHub does (a repeated title gets -1, -2...)
+        float y = 0.f;          // its top, in its window's content coordinates: SetScrollY(y) shows it at the top
+        bool hidden = false;    // inside a collapsed `<details>` or a fold: y is the one of what hides it
+    };
+    // The headings of the last Render() call (valid until the next one)
+    const std::vector<Heading>& LastRenderHeadings();
+    // Folds (or unfolds) all the foldable headings (MarkdownOptions::foldableHeadings), from the next frame: those of
+    // the current document between BeginDocument() and EndDocument(), else those of the last Render()
+    void FoldAllHeadings(bool folded);
+    // ::endcode
+
+    // =================================================================================================================
+    //                                        Documents
+    // =================================================================================================================
+    /*::md Documents
+    A document is markdown in a scroll area of its own, with a table of contents beside it. `RenderDocument()` draws
+    one markdown string. `BeginDocument()` and `EndDocument()` frame several renders and widgets: their headings belong
+    to the document, and a link `[text](#slug)` in any of them reaches a heading of any other. `DocumentHeading()`
+    gives a section made of widgets its heading, as a markdown heading does.
+
+    With foldable headings (`DocumentOptions::foldableHeadings` for one document, or the context's option), a fold goes
+    on across the renders and the sections of widgets: `DocumentHeading()` returns false when a fold hides its section,
+    and the application skips its widgets. The table of contents folds or unfolds them all.
+
+    The search: Ctrl+F (Cmd+F on macOS) in a document opens its find bar, and so does "/" when no text field is active
+    (in a web page, Cmd+F also opens the browser's find bar, unless the page cancels the key while its canvas has the
+    focus). On a touch screen: the magnifier above a narrow document, or the Search tab of the table of contents. The
+    matches are highlighted in all its renders; Enter goes to the next one, Shift+Enter (or the up arrow) to the
+    previous one, and past the last one back to the first (the bar says so). Escape closes the bar, and the current
+    match becomes the selection. The matches with their context are listed under the bar and in the Search tab, the
+    table of contents shows their count per section, and ticks on the scrollbar show where they are. The search also
+    finds the text of the collapsed sections (a jump to one of their matches opens them), of the code blocks, and of the
+    formulas (their LaTeX source: a formula is one match).
+    ::code
+    */
+
+    // The scroll to a match, a heading or an anchor: eased over scrollAnimationSeconds, unless reduced motion is asked
+    enum class ScrollAnimation
+    {
+        FollowSystem,   // animated, unless the system asks for reduced motion (HostServices::PrefersReducedMotion)
+        Always,
+        Never
+    };
+
+    // The options of a document
+    struct DocumentOptions
+    {
+        // The table of contents: a side panel, whose edge the reader drags to resize it, and which a button hides
+        // (a line above the content then gives the current section, and the table of contents as a menu)
+        bool toc = true;
+        int tocMinHeadings = 3;   // with fewer headings, no table of contents
+        int tocMaxLevel = 3;      // the deepest level listed
+        // A document narrower than this (in em) shows the line above the content instead of the panel (a phone)
+        float narrowWidth = 40.f;
+        // The search: Ctrl+F (Cmd+F on macOS) in the document opens its find bar
+        bool search = true;
+        ScrollAnimation scrollAnimation = ScrollAnimation::FollowSystem;
+        float scrollAnimationSeconds = 0.3f;  // the duration of an animated scroll, whatever its distance
+        // While the reader does not scroll, the block at the top of the view keeps its place when the content above it
+        // changes height (a picture that loads, a section opened), as in a web browser
+        bool scrollAnchoring = true;
+        // The headings of this document fold (also when the context's MarkdownOptions::foldableHeadings is off)
+        bool foldableHeadings = false;
+    };
+    // A document: the renders and the widgets drawn until EndDocument() share a scroll area and their headings.
+    // size: as BeginChild (0: all the available space). Call EndDocument() in the same frame. The content is always
+    // drawn: there is no return value to skip it. One document at a time.
+    void BeginDocument(const char* id, ImVec2 size = ImVec2(0.f, 0.f),
+                       const DocumentOptions& options = DocumentOptions());
+    void EndDocument();
+    // The one-call form: BeginDocument(id, size, options), Render(markdown), EndDocument()
+    void RenderDocument(const char* id, const std::string& markdown, ImVec2 size = ImVec2(0.f, 0.f),
+                        const DocumentOptions& options = DocumentOptions());
+    // Starts a section of the document that is not markdown (widgets, a plot): a heading of the document, with its slug
+    // (an anchor for `[text](#slug)` links). drawTitle: draws the text as a markdown heading of that level; false when
+    // the title is drawn by other means (an ImGui text, a plot's own title), or not at all. Returns whether the section
+    // shows: false when a fold hides it (MarkdownOptions::foldableHeadings), and the application skips its widgets.
+    bool DocumentHeading(int level, const std::string& text, bool drawTitle = true);
+    // ::endcode
+
+    // =================================================================================================================
+    //                                        Folding text
+    // =================================================================================================================
+    /*::md Folding text
+    A text that folds to its first paragraph, or to a line `<!--more-->` (as Jekyll and Hugo mark an excerpt: an HTML
+    comment, which other renderers show as nothing): an introduction above a demo, which leaves the room to the demo
+    once read. A link at its end folds or unfolds it, with a short slide. With `foldOnClickElsewhere`, it folds as soon
+    as the user clicks (or taps) elsewhere in the window: on the demo below it.
+    ::code
+    */
+
+    // The options of a folding text
+    struct FoldingTextOptions
+    {
+        bool startFolded = false;            // folded at first (else open, until the user folds it)
+        bool foldOnClickElsewhere = false;   // it folds when the user clicks or taps elsewhere in the window
+        float animationSeconds = 0.25f;      // the slide (none when the system asks for reduced motion)
+    };
+    // Renders a markdown text, folded to its first paragraph (the headings before it stay) or to a line <!--more-->,
+    // or open; a link at its end folds or unfolds it. id: keeps its state, in the current window. Returns whether it
+    // is open.
+    bool RenderFolding(const char* id, const std::string& markdown,
+                       const FoldingTextOptions& options = FoldingTextOptions());
     // ::endcode
 
     // =================================================================================================================
@@ -61,9 +192,24 @@ namespace RichMd
         // Multipliers for header sizes, from h1 to h6
         float headerSizeFactors[6] = { 1.42f, 1.33f, 1.24f, 1.15f, 1.10f, 1.05f };
 
+        // Multiplier for the code font size, relative to regularSize (0.1 at least): inline code, and the code blocks
+        // when codeBlockSizeFactor is negative
+        float codeSizeFactor = 1.f;
+        // Multiplier for the font size of the code blocks, relative to regularSize. Negative: codeSizeFactor
+        float codeBlockSizeFactor = -1.f;
+
         // Fonts merged into every markdown font (asset paths), e.g. an icon or a CJK font.
         // Since Dear ImGui 1.92 glyphs are loaded on demand, so merging a large font costs nothing until it is used.
         std::vector<std::string> mergeFonts;
+
+        // Optional application fonts. When regularFont is set, the four styles come from these instead of the font
+        // files (boldItalicFont falls back to boldFont, then regularFont); otherwise they are ignored. codeFont is
+        // independent. mergeFonts are not merged into these: the host merges its own (an icon font, for example).
+        ImFont* regularFont = nullptr;
+        ImFont* boldFont = nullptr;
+        ImFont* italicFont = nullptr;
+        ImFont* boldItalicFont = nullptr;
+        ImFont* codeFont = nullptr;
     };
 
 
@@ -86,6 +232,8 @@ namespace RichMd
 
     std::optional<MarkdownImage> OnImage_Default(const std::string& image_path);
     void OnOpenLink_Default(const std::string& url);
+    // Whether a link is a web address (http:// or https://, any case): the only ones OnOpenLink_Default opens
+    bool IsWebUrl(const std::string& url);
 
 
     struct MarkdownCallbacks
@@ -155,6 +303,10 @@ namespace RichMd
         // OnHeading: called after each heading is rendered, with its level (1 to 6) and its text
         // (without markup): for a table of contents, or scrolling to an anchor.
         std::function<void(int level, const std::string& text)> OnHeading;
+
+        // OnContextMenu: adds the application's items (ImGui::MenuItem...) at the end of the menu of a right click on
+        // the text, below a separator. For an application whose own menu would otherwise open only beside the text.
+        VoidFunction OnContextMenu;
     };
 
 
@@ -179,9 +331,21 @@ namespace RichMd
         // A newline in the source is a line break (as in GitHub comments and chat messages)
         bool hardSoftBreaks = false;
 
+        // ~x~ is a subscript (H~2~O), and a strikethrough needs ~~x~~. Off: ~x~ strikes through, as on GitHub
+        bool subscripts = false;
+        // ^x^ is a superscript (E = mc^2^). Off by default: math written as plain text (x^2 + y^2) would be raised
+        bool superscripts = false;
+        // ==x== is highlighted, as in Obsidian and Typora
+        bool highlight = true;
+
         // The text can be selected with the mouse and copied (SetSelectableTextDefault changes it later,
         // PushSelectableText for some renders)
         bool selectableText = true;
+
+        // The headings fold: an arrow in a margin at their left hides their section, until the next heading of the
+        // same level or above. Only the headings outside lists, quotes and <details> fold.
+        bool foldableHeadings = false;
+        int foldableHeadingsMinLevel = 2;  // the first level that folds (a "#" heading often titles the whole text)
     };
     // ::endcode
 
@@ -282,6 +446,8 @@ namespace RichMd
         ImVec4 quoteBar = ImVec4(0, 0, 0, -1);             // automatic: ImGuiCol_TextDisabled
         ImVec4 kbdBorder = ImVec4(0, 0, 0, -1);            // automatic: ImGuiCol_Border
         ImVec4 markBackground = ImVec4(245.f / 255.f, 205.f / 255.f, 60.f / 255.f, 120.f / 255.f);
+        ImVec4 searchMatch = ImVec4(245.f / 255.f, 205.f / 255.f, 60.f / 255.f, 0.45f);  // a match of the search
+        ImVec4 searchMatchCurrent = ImVec4(1.f, 0.55f, 0.1f, 0.75f);                    // the current match
         // Note, Tip, Important, Warning, Caution (label and bar)
         ImVec4 admonitionColors[5] = {
             ImVec4(0.35f, 0.65f, 1.00f, 1.0f), ImVec4(0.25f, 0.73f, 0.32f, 1.0f), ImVec4(0.82f, 0.60f, 0.97f, 1.0f),
@@ -302,6 +468,14 @@ namespace RichMd
     // The colors and spacing of the current context. C++ only.
     Style& GetStyle();
 
+    // The font options of the current context. Their sizes (regularSize, headerSizeFactors, codeSizeFactor,
+    // codeBlockSizeFactor) may change at any time: the next render follows. The rest is read once, when the fonts
+    // are loaded.
+    MarkdownFontOptions& GetFontOptions();
+
+    // The markdown's fonts, at the size that a render would use now (see Render(): they follow a pushed size).
+    // GetCodeFont(), called while a code block is drawn (e.g. from a HostServices::RenderCodeBlock), gives the
+    // block's size (codeBlockSizeFactor)
     SizedFont GetCodeFont();
 
     struct MarkdownFontSpec

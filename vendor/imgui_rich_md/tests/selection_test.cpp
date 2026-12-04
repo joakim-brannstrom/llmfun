@@ -12,6 +12,7 @@
 
 static std::string gClipboard;
 static std::string gOpenedLink;
+static bool gHostItemClicked = false;
 static int gPushSelectable = -1;  // -1: no PushSelectableText() around the render, else its value
 static bool gForgetPop = false;   // a PushSelectableText() without its PopSelectableText()
 
@@ -331,7 +332,7 @@ static void ClickMenuItem(const char* markdown, float width, int index, int sepa
         return;
     }
     const ImGuiStyle& style = ImGui::GetStyle();
-    float fontSize = ImGui::GetStyle().FontSizeBase;
+    float fontSize = LineHeight();  // the menu opens inside the render, in the markdown font
     float y = menu->DC.CursorStartPos.y + (float)index * (fontSize + style.ItemSpacing.y)
               + (float)separators * (1.f + style.ItemSpacing.y) + fontSize * 0.5f;
     MouseTo(ImVec2(menu->DC.CursorStartPos.x + 10.f, y));
@@ -359,6 +360,12 @@ static bool CheckMenu()
     ClickAndCopy(md, 600.f, inTwo, 1, 1);  // a right click opens the menu (and Ctrl+C is ignored while it is open)
     ClickMenuItem(md, 600.f, 1, 0);        // Copy, Copy as Markdown, ---, Select All
     ok = Expect("Copy as Markdown", gClipboard, "- item **one**\n- item two") && ok;
+    ClickAndCopy(md, 600.f, inTwo, 1, 1);
+    ClickMenuItem(md, 600.f, 3, 2);  // Copy, Copy as Markdown, ---, Select All, ---, the application's item
+    if (!gHostItemClicked) {
+        printf("selection test failed: the application's menu item\n");
+        ok = false;
+    }
 
     ImVec2 onLink(f.textOrigin.x + TextWidth("A ") + TextWidth("link") * 0.5f,
                   f.textEndY - ImGui::GetStyle().ItemSpacing.y - LineHeight() * 0.5f);
@@ -416,6 +423,44 @@ static bool CheckPressInSelection()
     return Expect("a drag from inside", gClipboard, " worl") && ok;
 }
 
+// The highlight over a line with a subscript, a superscript and inline code, drawn smaller or off the line: its
+// rectangles share the line's top and bottom
+static bool CheckHighlightHeights()
+{
+    const char* md = "H<sub>2</sub>O, mc<sup>2</sup>, `code` and H<sub>`2`</sub>O\n";
+    ImVec4& selectedBg = ImGui::GetStyle().Colors[ImGuiCol_TextSelectedBg];
+    const ImVec4 savedBg = selectedBg;
+    selectedBg = ImVec4(0.1f, 0.2f, 0.3f, 1.f);  // a color no other drawing uses
+    Frame f = DrawFrame(md, 600.f);
+    float y = f.textOrigin.y + LineHeight() * 0.5f;
+    gClipboard.clear();
+    DragAndCopy(md, 600.f, ImVec2(f.textOrigin.x + 1.f, y), ImVec2(f.textOrigin.x + 590.f, y));
+    bool ok = Expect("a line with a subscript, a superscript and inline code", gClipboard, "H2O, mc2, code and H2O");
+
+    const ImU32 color = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
+    float minTop = FLT_MAX, maxTop = -FLT_MAX, minBottom = FLT_MAX, maxBottom = -FLT_MAX;
+    int rects = 0;
+    for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists)
+        for (int i = 0; i + 3 < list->VtxBuffer.Size; ++i) {
+            const ImDrawVert* v = &list->VtxBuffer[i];
+            if (v[0].col != color || v[1].col != color || v[2].col != color || v[3].col != color)
+                continue;
+            float top = ImMin(v[0].pos.y, v[2].pos.y), bottom = ImMax(v[0].pos.y, v[2].pos.y);
+            minTop = ImMin(minTop, top), maxTop = ImMax(maxTop, top);
+            minBottom = ImMin(minBottom, bottom), maxBottom = ImMax(maxBottom, bottom);
+            ++rects;
+            i += 3;  // a rectangle: 4 vertices
+        }
+    selectedBg = savedBg;
+    printf("highlight over a line: %d rectangles, top %.1f to %.1f, bottom %.1f to %.1f\n", rects, minTop, maxTop,
+           minBottom, maxBottom);
+    if (rects < 5 || maxTop - minTop > 0.5f || maxBottom - minBottom > 0.5f) {
+        printf("selection test failed: the highlight's rectangles do not share the line's top and bottom\n");
+        ok = false;
+    }
+    return ok;
+}
+
 int main(int, char**)
 {
     ImGui::CreateContext();
@@ -426,6 +471,10 @@ int main(int, char**)
     ImGui::GetPlatformIO().Platform_GetClipboardTextFn = [](ImGuiContext*) { return gClipboard.c_str(); };
     RichMd::MarkdownOptions options;
     options.callbacks.OnOpenLink = [](const std::string& url) { gOpenedLink = url; };
+    options.callbacks.OnContextMenu = [] {
+        if (ImGui::MenuItem("Host item"))
+            gHostItemClicked = true;
+    };
     RichMd::Context* mainContext = RichMd::CreateContext(options);
     DrawFrame("warm up", 400.f);  // the first frame loads the fonts
 
@@ -439,6 +488,7 @@ int main(int, char**)
     ok = CheckClicksAndSelectAll() && ok;
     ok = CheckMenu() && ok;
     ok = CheckPressInSelection() && ok;
+    ok = CheckHighlightHeights() && ok;
 
     RichMd::DestroyContext();
     ImGui_ImplNull_Shutdown();
