@@ -159,24 +159,58 @@ void Renderer::BLOCK_LI(const MD_BLOCK_LI_DETAIL* d, bool e)
 			add_block_gap(style.listItemGap);
 
 		list_info& nfo = m_list_stack.back();
+		// LLMFUN PATCH (imtui): keep the marker's SameLine position across the
+		// Indent() below. ImGui::Indent() resets CursorPos.x to the indented line
+		// start (imgui.cpp Indent()), which in the 1-cell grid discards the
+		// SameLine offset: IndentSpacing is 1 cell while "1." + its gap needs 3,
+		// so the item content would overlap the marker and the text backend's
+		// same-cell dedup (imtui-impl-text.cpp) would eat the space after an
+		// inline span ("1. `Foo` bar" -> "1.Foobar").
+		float open_x = 0.0f;
+		bool open_x_valid = false;
 		if (d && d->is_task) {
 			render_task_marker(d->task_mark == 'x' || d->task_mark == 'X');
 			ImGui::SameLine();
+			open_x = ImGui::GetCursorPosX();
+			open_x_valid = true;
 			if (nfo.is_ol)
 				++nfo.cur_ol;
 		} else if (nfo.is_ol) {
 			ImGui::Text("%d%c", nfo.cur_ol++, nfo.delim);
 			ImGui::SameLine();
+			open_x = ImGui::GetCursorPosX();
+			open_x_valid = true;
+		} else if (style.textGrid) {
+			// LLMFUN PATCH (imtui): a draw-list bullet paints no cell on the text grid (only glyph
+			// quads become cells), so the marker is the item's own source delimiter as text - an
+			// ASCII byte inside the 0x20..0xFF bake, never a typographic bullet.
+			// Debug-build invariant only: IM_ASSERT is `assert`, so it is gone under NDEBUG - the
+			// Release-side guard is test_rich_markdown_text case F (signal + drawn size).
+			IM_ASSERT(ImGui::GetFontSize() == 1.0f);  // the grid is 1-cell: signal and metric must agree
+			ImGui::Text("%c", nfo.delim);
+			ImGui::SameLine();
+			open_x = ImGui::GetCursorPosX();
+			open_x_valid = true;
 		} else {
 			// The same dot for every unordered item, whatever its marker (-, * or +), as in CommonMark
 			float cx = ImGui::GetCursorPosX();
 			cx -= ImGui::GetStyle().FramePadding.x * 2;
 			ImGui::SetCursorPosX(cx);
-			ImGui::Bullet();
+			ImGui::Bullet();  // ends on its own SameLine(0, 2 * FramePadding.x)
+			// Take the body gap from ItemSpacing.x, as the task and ordered markers above do: the
+			// bullet's own 2 * FramePadding.x would otherwise be the gap, and the three marker
+			// kinds would not share one body offset.
+			ImGui::SameLine();
+			open_x = ImGui::GetCursorPosX();
+			open_x_valid = true;
 		}
 		m_list_block_mark = ImGui::GetItemRectMin();  // the marker: the item's first block stays on its line
 
 		ImGui::Indent();
+		// Every marker kind above captures; the guard keeps a future kind that forgets on the
+		// pre-patch geometry (the indent start) instead of slamming the body to column 0.
+		if (open_x_valid)
+			ImGui::SetCursorPosX(open_x);
 	} else {
 		ImGui::Unindent();
 	}
@@ -1152,8 +1186,12 @@ void Renderer::render_text(const char* str, const char* str_end, const char* sou
 
 		// <mark>: draw a highlight rectangle behind the text using
 		// drawlist channels so the background stays under the glyphs.
+		// LLMFUN PATCH (imtui): on the text grid the rectangle is a cell background - a dark
+		// band behind the text that nothing asked for - and the wash is decoration, so the
+		// grid keeps the glyphs and paints no fill. The pixel profile is untouched.
 		ImDrawList* dl = ImGui::GetWindowDrawList();
-		bool mark_split = m_is_mark;
+		IM_ASSERT(!style.textGrid || ImGui::GetFontSize() == 1.0f);  // signal and metric must agree
+		bool mark_split = m_is_mark && !style.textGrid;
 		if (mark_split) {
 			dl->ChannelsSplit(2);
 			dl->ChannelsSetCurrent(1);

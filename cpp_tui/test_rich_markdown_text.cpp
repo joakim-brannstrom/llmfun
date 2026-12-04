@@ -50,9 +50,10 @@
 //           counted, never dereferenced; and destroying a state that never had
 //           a context leaves the owner's installed.
 //   Case F: the token bridge. `RichMd::Style` carries the inks, the gaps, the
-//           sub/sup scale and the grid's bar corrections; rich_md's untouched
-//           defaults are alpha -1 ("automatic"), so an unbridged field fails
-//           the case rather than silently keeping rich_md's own colours.
+//           sub/sup scale, the grid's bar corrections and the profile signal;
+//           rich_md's untouched defaults are alpha -1 ("automatic"), so an
+//           unbridged field fails the case rather than silently keeping
+//           rich_md's own colours.
 //   Case G: the selection policy and the published counters. On the app path
 //           the last render ran with the grid's answer, inside a block scope,
 //           with a context, and the theme was not re-applied per frame.
@@ -154,6 +155,34 @@ static const char* kFeatures =
     "```mermaid\ngraph TD\nA-->B\n```\n\n"
     "After.";
 
+// Case I: marker geometry and the marker character, one document per marker kind. The
+// grid has no room for a guess: an ordered marker is "1." plus its space, an unordered
+// marker is the SOURCE delimiter (-, * or +), and a task box is a draw-list square that
+// paints no cell at all - so the task row is asserted on its text and on its body column.
+static const char* kListMarkers = "1. `Foo` bar\n\n"
+                                  "- [ ] task `foo` done\n\n"
+                                  "* star item\n\n"
+                                  "+ plus item\n";
+// The pinned cleaned rows, in document order.
+static const char* kOrderedRow = "1. Foo bar";
+static const char* kTaskRow = "task foo done";
+static const char* kStarRow = "* star item";
+static const char* kPlusRow = "+ plus item";
+
+// Case J: the two default-on syntaxes the upgrade brings.
+// - `==mark==`: the wash is a draw-list rect, i.e. one cell background per covered cell here;
+//   the grid must keep the glyphs and paint no wash (DD-10). The rect is the only thing the
+//   wash can become on a text grid, so "no wash" is asserted on the cells' background.
+// - a decoded entity outside the 0x20..0xFF warm-up resolves to the font's fallback GLYPH and
+//   keeps the requested codepoint in the cell. Its column count is the codepoint's, not the
+//   atlas's: U+2192 is narrow (one column), U+4E2D is wide (two columns, the second one empty),
+//   which is exactly what case B pins for a literal wide glyph (DD-11).
+static const char* kMarkDoc =
+    "before ==marked== after\n\narrow &#x2192; here\n\nwide &#x4E2D; here\n";
+static const char* kMarkRow = "before marked after";     // glyphs fully present
+static const char* kEntityRow = "arrow \u2192 here";     // the cell keeps the codepoint
+static const char* kWideEntityRow = "wide \u4e2d  here"; // 2-cell codepoint: one glyph, two columns
+
 namespace {
 
 ImTui::TScreen g_screen;
@@ -195,6 +224,11 @@ void expect(bool cond, const std::string& what) {
     if (!cond)
         fail(what);
 }
+
+// One line per case that ran: "the gate passed" and "the gate ran" must be
+// distinguishable, because case H is compiled only when
+// TEST_RICH_MARKDOWN_SRC_DIR is defined.
+void caseOk() { ::fprintf(g_errOut, "[%c] ok\n", g_case); }
 
 // Append code point cp to s as UTF-8.
 void appendUtf8(std::string& s, uint32_t cp) {
@@ -286,6 +320,43 @@ int findRowExact(const std::string& row, int from) {
             return y;
     return -1;
 }
+
+// Cell readers for the geometry cases: they only read g_screen, never a document.
+//
+// Every one of them goes through expectCell(): an out-of-range index in a test must fail with
+// the index it asked for, never read the neighbouring row (y * nx + x still lands inside the
+// buffer for most small negatives - the worst kind of silent bug in a test).
+void expectCell(int y, int x) {
+    expect(y >= 0 && y < g_screen.ny && x >= 0 && x < g_screen.nx,
+           "cell reader: (" + std::to_string(x) + ", " + std::to_string(y) + ") is outside the " +
+               std::to_string(g_screen.nx) + "x" + std::to_string(g_screen.ny) + " grid");
+}
+
+unsigned rowCh(int y, int x) {
+    expectCell(y, x);
+    return g_screen.data[y * g_screen.nx + x].ch;
+}
+
+// The cell's background colour index and its glyph width.
+unsigned cellBg(int y, int x) {
+    expectCell(y, x);
+    return g_screen.data[y * g_screen.nx + x].bg;
+}
+unsigned cellChWidth(int y, int x) {
+    expectCell(y, x);
+    return g_screen.data[y * g_screen.nx + x].chwidth;
+}
+
+// First column of row y that carries code point c; -1 if none.
+int cellX(int y, unsigned c) {
+    for (int x = 0; x < g_screen.nx; ++x)
+        if (rowCh(y, x) == c)
+            return x;
+    return -1;
+}
+
+// First row whose content text is want, from the top; -1 if none.
+int rowAt(const std::string& want) { return findRowExact(want, 0); }
 
 // Walk the consecutive non-blank rows from startY and re-join them to
 // expected (the source sentence): each row must be the next un-consumed
@@ -491,6 +562,7 @@ void caseA(llmfun::tui::TuiState& state) {
     expect(y6 >= 0, "case A: 'code block line two' row not found");
 
     debugDump(state, "A");
+    caseOk();
 }
 
 void caseB(llmfun::tui::TuiState& state) {
@@ -537,6 +609,7 @@ void caseB(llmfun::tui::TuiState& state) {
     }
 
     debugDump(state, "B");
+    caseOk();
 }
 
 void caseC(llmfun::tui::TuiState& state) {
@@ -568,6 +641,153 @@ void caseC(llmfun::tui::TuiState& state) {
     }
 
     debugDump(state, "C");
+    caseOk();
+}
+
+/// I: marker geometry and the marker character, one row per marker kind. The
+/// ordered body must start after "1." *and* its space, an unordered body after
+/// its own source delimiter *and* its space, and a task body one cell right of
+/// the marker column - the box itself is a draw-list square, i.e. no glyph.
+void caseI(llmfun::tui::TuiState& state) {
+    g_case = 'I';
+    setupCase(state, kListMarkers);
+    for (int i = 0; i < 4; ++i)
+        frame(state);
+
+    const int yOrd = rowAt(kOrderedRow);
+    const int yTask = rowAt(kTaskRow);
+    const int yStar = rowAt(kStarRow);
+    const int yPlus = rowAt(kPlusRow);
+    expect(yOrd >= 0, "case I: ordered row '1. Foo bar' not found");
+    expect(yTask >= 0, "case I: task row 'task foo done' not found");
+    expect(yStar >= 0, "case I: '*' row not found");
+    expect(yPlus >= 0, "case I: '+' row not found");
+
+    // Ordered: "1." plus the space that separates the marker from the body, or the
+    // body sits on the marker's cells (the indent alone is one cell wide).
+    int x = cellX(yOrd, '1');
+    expect(x >= 0 && x + 3 < g_screen.nx, "case I: the ordered marker '1' is not on the grid");
+    expect(rowCh(yOrd, x + 1) == '.', "case I: the ordered marker is not \"1.\"");
+    expect(rowCh(yOrd, x + 2) == ' ',
+           "case I: ordered marker space eaten - the body sits on the marker");
+    expect(rowCh(yOrd, x + 3) == 'F',
+           "case I: ordered body does not start one cell after the marker's space");
+
+    // '*' and '+' keep their SOURCE delimiter as text, plus its gap (DD-5). Their marker
+    // columns are read first, because the task block below compares against one of them: a
+    // missing '*' glyph would otherwise fail with the task assertion's message and blame the
+    // 0.75-cell box for a cause that is not its own.
+    const int xStar = cellX(yStar, '*');
+    expect(xStar >= 0 && xStar + 2 < g_screen.nx,
+           "case I: the '*' marker is not on the grid as text");
+    expect(rowCh(yStar, xStar + 1) == ' ', "case I: '*' marker space eaten");
+    expect(rowCh(yStar, xStar + 2) == 's',
+           "case I: '*' body does not start one cell after the marker's space");
+
+    const int xPlus = cellX(yPlus, '+');
+    expect(xPlus >= 0 && xPlus + 2 < g_screen.nx,
+           "case I: the '+' marker is not on the grid as text");
+    expect(rowCh(yPlus, xPlus + 1) == ' ', "case I: '+' marker space eaten");
+    expect(rowCh(yPlus, xPlus + 2) == 'p',
+           "case I: '+' body does not start one cell after the marker's space");
+
+    // Task: the box is a draw-list square, so the row is pinned on its body column - and
+    // kTaskRow itself proves the space after the inline code survived. The box reservation
+    // (`render_task_marker()`'s `Dummy`, 0.75 * GetFontSize()) is 0.75 of a cell on the
+    // grid, so the marker cell stays blank AND the body sits in the column the other items
+    // use for their gap. That skew is pre-existing (v1.0.0 has the same reservation), so
+    // it is pinned here deliberately; aligning it is a behaviour change, not a test fix.
+    const int xTask = cellX(yTask, 't');
+    expect(xTask >= 1, "case I: the task row's body 't' is not on the grid");
+    expect(rowCh(yTask, xTask - 1) == ' ', "case I: the task body sits on the marker's cells");
+    expect(xTask == xStar + 1,
+           "case I: the task body column moved - the 0.75-cell box reservation changed");
+
+    debugDump(state, "I");
+    caseOk();
+}
+
+/// J: the two default-on syntaxes the upgrade brings, and what the grid makes of
+/// them. `==mark==` must keep its glyphs and paint no wash (DD-10); a decoded entity
+/// outside the baked 0x20..0xFF range must keep its codepoint in exactly one cell whose
+/// column count is the codepoint's own (1 for U+2192, 2 for the wide U+4E2D, the second
+/// column empty) - never vanish, never overlap (DD-11).
+void caseJ(llmfun::tui::TuiState& state) {
+    g_case = 'J';
+    setupCase(state, kMarkDoc);
+    for (int i = 0; i < 3; ++i)
+        frame(state);
+
+    // The wash did not eat its own text: the row's glyphs are all there.
+    const int yMark = rowAt(kMarkRow);
+    expect(yMark >= 0, "case J: 'before marked after' row not found - the wash ate its text?");
+    // The two rows this document never marks, read first: the plain background comes from
+    // one of them, so the wash check has a reference that cannot itself be washed.
+    const int yEnt = rowAt(kEntityRow);
+    expect(yEnt >= 0,
+           "case J: the decoded-entity row is not the pinned 'arrow U+2192 here' (zero cells, "
+           "two cells or an overlap - the policy must match what is pinned here)");
+    const int yWide = rowAt(kWideEntityRow);
+    expect(yWide >= 0,
+           "case J: the wide decoded-entity row is not the pinned 'wide U+4E2D  here' (its "
+           "column count changed - the policy must match what is pinned here)");
+    const int x0 = cellX(yMark, 'm');
+    expect(x0 >= 3 && x0 + 6 <= g_screen.nx, "case J: the 'marked' run is not on the grid");
+    // No cell of the row is washed. The wash becomes a cell BACKGROUND here (rich_md's
+    // ChannelsSplit does not survive the text backend: a rect writes ' ' + a bg index), so
+    // bg is its only observable. Both references are checked: the same row left of the run
+    // and outside the rect's 2px bleed, and a mark-free row of the same panel - if the bleed
+    // ever grew, the in-row reference would sit inside the wash and compare washed against
+    // washed without saying so, while the plain-row one still fails. The span is the row's
+    // whole content, so a wash painted on any of its cells - including the run's own - fails.
+    const unsigned bgPlainRow = cellBg(yEnt, x0 - 3);
+    const unsigned bgSameRow = cellBg(yMark, x0 - 3);
+    int spanFirst = -1, spanLast = -1;
+    for (int x = 0; x < g_screen.nx; ++x)
+        if (rowCh(yMark, x) != 0 && rowCh(yMark, x) != ' ') {
+            spanFirst = x;
+            break;
+        }
+    for (int x = g_screen.nx - 1; x >= 0; --x)
+        if (rowCh(yMark, x) != 0 && rowCh(yMark, x) != ' ') {
+            spanLast = x;
+            break;
+        }
+    expect(spanFirst >= 0 && spanLast > spanFirst, "case J: the mark row has no content span");
+    for (int x = spanFirst; x <= spanLast; ++x)
+        expect(cellBg(yMark, x) == bgSameRow && cellBg(yMark, x) == bgPlainRow,
+               "case J: cell x=" + std::to_string(x) +
+                   " carries a wash - the grid painted the ==mark== fill");
+
+    // The narrow entity's cell: present, one column, with a space on each side. Its codepoint
+    // is the decoded U+2192 (the fallback glyph is drawn FOR that codepoint), so the cell is
+    // found by it; a vanished glyph cannot be found at all, which xEnt >= 0 covers.
+    const int xEnt = cellX(yEnt, 0x2192);
+    expect(xEnt >= 0, "case J: the decoded entity's codepoint is not on the grid (zero cells)");
+    expect(cellChWidth(yEnt, xEnt) == 1,
+           "case J: the entity's cell is not one column wide (a 2-cell glyph would overlap)");
+    expect(xEnt >= 1 && xEnt + 1 < g_screen.nx, "case J: the entity's cell is at the row's edge");
+    expect(rowCh(yEnt, xEnt - 1) == ' ' && rowCh(yEnt, xEnt + 1) == ' ',
+           "case J: the entity's cell is not separated from its neighbours by a cell each");
+
+    // The wide entity's cell: the same codepoint rule, two columns. The atlas is never
+    // widened to make this happen - the width is the codepoint's (imtui_wcwidth, the same
+    // table case B pins for a literal wide glyph), only the glyph comes from the fallback.
+    const int xWide = cellX(yWide, 0x4E2D);
+    expect(xWide >= 0, "case J: the wide decoded entity's codepoint is not on the grid");
+    expect(cellChWidth(yWide, xWide) == 2,
+           "case J: a wide decoded entity must take two columns (chwidth 2), not one");
+    // The pad column is empty and the column after it is the source space - the same two
+    // conditions case B pins for a literal wide glyph, so a 2-cell entity cannot overlap.
+    expect(xWide + 2 < g_screen.nx, "case J: the wide entity's cell is at the row's edge");
+    const unsigned padCh = rowCh(yWide, xWide + 1);
+    expect(padCh == 0 || padCh == ' ',
+           "case J: the wide entity's second column carries a glyph - a 2-cell glyph overlapped");
+    expect(rowCh(yWide, xWide + 2) == ' ',
+           "case J: the wide entity's next cell is not the source space - a glyph there overlaps");
+
+    debugDump(state, "J");
+    caseOk();
 }
 
 /// One frame that draws exactly one probe window. The block-scope and theme
@@ -640,6 +860,7 @@ void caseTransclusion(llmfun::tui::TuiState& state) {
     std::error_code ignored;
     std::filesystem::remove(probePath, ignored);
     debugDump(state, "D");
+    caseOk();
 }
 
 /// E, second half: a rich context with NO ImGui context. `ImGui::GetCurrentWindowRead()`
@@ -717,6 +938,7 @@ void caseBlockScope() {
            "one - that state would draw plain text from then on");
     // And the guard that has no window to test against.
     expectRenderWithoutImGuiContextIsDropped();
+    caseOk();
 }
 
 /// F: the token bridge, field by field. `RichMd::Style` is the sink that
@@ -811,6 +1033,13 @@ void caseTheme() {
            "case F: a grid bar must be exactly one cell (a 2-3 px bar erases the content's "
            "first cells)");
     expect(gridStyle.subSupScale == 1.0f, "case F: the grid's sub/sup scale was not restored");
+    // The profile signal itself: one explicit member, written by the wrapper from its
+    // own theme and never probed from the backend, plus the drawn size it must agree
+    // with. This is the Release-side half of that pair: the renderer's grid arm also
+    // asserts them together, but that IM_ASSERT is compiled out under NDEBUG, so a
+    // signal/metric drift has to fail here.
+    expect(gridStyle.textGrid && ImGui::GetFontSize() == 1.0f,
+           "case F: the grid's profile signal is unset, or its cell is not 1");
 
     // applyUiTheme() is the sink that follows the live profile and the colour
     // depth, so it must re-apply the markdown style: the text profile builds its
@@ -827,6 +1056,7 @@ void caseTheme() {
                sameColor(afterTheme.linkColor, live.link) &&
                sameColor(afterTheme.markBackground, live.markFill),
            "case F: applyUiTheme() left the markdown style on another profile or depth");
+    caseOk();
 }
 
 /// G: the selection policy and the counters the wrapper publishes. The app path
@@ -863,6 +1093,7 @@ void caseSelectionAndCounters(llmfun::tui::TuiState& state) {
            "case G: the app rendered model text as selectable on the text grid");
     expect(after.styleApplies <= before.styleApplies + 1,
            "case G: the token theme was re-applied per frame instead of once per theme");
+    caseOk();
 }
 
 #ifdef TEST_RICH_MARKDOWN_SRC_DIR
@@ -902,6 +1133,7 @@ void caseSingleSeam() {
                              std::istreambuf_iterator<char>());
     expect(source.find("RenderRaw") != std::string::npos,
            "case H: ui/markdown.cpp does not render - the seam moved");
+    caseOk();
 }
 #endif
 
@@ -951,6 +1183,8 @@ int main() {
     caseA(state);
     caseB(state);
     caseC(state);
+    caseI(state);
+    caseJ(state);
     caseTransclusion(state);
     caseBlockScope();
     caseTheme();

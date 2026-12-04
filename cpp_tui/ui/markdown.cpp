@@ -210,6 +210,9 @@ void applyMarkdownTheme(const MarkdownTheme& theme) {
     // so a warning reads as the stronger mark without becoming a fill.
     style.quoteBarThickness = theme.textGrid ? 1.0f : space(int(Space::hair));
     style.admonitionBarThickness = theme.textGrid ? 1.0f : space(int(Space::tight));
+    // The grid draws markers and fills as text or not at all instead of draw-list geometry;
+    // the library never guesses it (see MarkdownTheme::textGrid).
+    style.textGrid = theme.textGrid;
     // The remaining rich_md spacing is stated rather than inherited from a library
     // default that happens to look right: a list item is as tight as the lines of a
     // paragraph, and a fragment adds no padding of its own (the block gap above is

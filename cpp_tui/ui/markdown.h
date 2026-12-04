@@ -86,7 +86,9 @@ struct MarkdownTheme {
     /// The profile this theme was resolved for. It decides the grid's cell
     /// corrections: sub/sup stay one cell tall, and the quote/admonition bars are
     /// one cell wide and sit strictly left of the content, where a 2-3 px bar
-    /// would paint over the content's first cells.
+    /// would paint over the content's first cells. Unordered markers follow the same
+    /// rule: on the grid such an item's marker is its source delimiter as text,
+    /// because a draw-list bullet paints no cell.
     bool textGrid = false;
 };
 
