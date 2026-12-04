@@ -33,8 +33,11 @@
 
 #include "md4c.h"
 #include "imgui.h"
+#include "imgui_internal.h"  // ImRect
 #include "../rich_md.h"  // Style
+#include "rich_md_internal.h"  // PendingAnchor, DocumentRenders
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace RichMd
@@ -65,6 +68,20 @@ struct Renderer
 
 	Style style;
 	bool selectableText = true;  // the text can be selected (set by RichMd::RenderRaw for each fragment)
+	bool foldableHeadings = false;     // the headings fold (set by RichMd::RenderRaw from the context's options)
+	int foldableHeadingsMinLevel = 2;  // the first level that folds
+
+	// The headings of the last fragment, in order
+	const std::vector<Heading>& headings() const { return m_headings; }
+	// Folds (or unfolds) every foldable heading, at the next frame: those of the document (at its end), else those
+	// of the last fragment
+	void fold_all(bool folded);
+	// A heading of a document's section of widgets (DocumentHeading() without its title), at the current line: it
+	// ends the fold that hid the content above it, or is hidden by it; a foldable one gets its arrow. Returns whether
+	// its section shows.
+	bool document_heading(int level, const std::string& text);
+	// Set between BeginDocument() and EndDocument(): the headings and the anchors of the fragments go to the document
+	DocumentRenders* document = nullptr;
 
 	// The automatic link color: the text color, shifted to blue
 	static ImVec4 default_link_color();
@@ -111,6 +128,9 @@ protected:
 	virtual void SPAN_LATEXMATH_DISPLAY(bool);
 	virtual void SPAN_WIKILINK(const MD_SPAN_WIKILINK_DETAIL*, bool);
 	virtual void SPAN_U(bool);
+	virtual void SPAN_SUPERSCRIPT(bool);
+	virtual void SPAN_SUBSCRIPT(bool);
+	virtual void SPAN_MARK(bool);
 
 	////////////////////////////////////////////////////////////////////////////
 
@@ -154,6 +174,12 @@ protected:
     // By default, code blocks are rendered as text with the code font, but you can override this
     virtual void render_code_block();
 
+    // The search in a code block, in a document: its matches. The code block draws them, then hands their rectangles
+    // back (on the screen; none when it does not know them: its matches are then at the top of the block).
+    std::vector<CodeBlockMatch> code_block_matches(const std::string& code) const;
+    void add_code_block_matches(const std::string& code, const std::vector<CodeBlockMatch>& matches,
+                                const std::vector<ImRect>& rects, float blockTop);
+
     // Code blocks may be rendered inside a child window (see the overrides of render_code_block).
     // Return false where child windows cannot be used (e.g. inside the canvas of a node editor):
     // code blocks are then rendered as inline code.
@@ -170,10 +196,15 @@ protected:
 
 	//url == m_href
 	virtual void open_url() const;
+	// A part of a link to m_href was just drawn: returns true when a tap on it opens the url by itself (in a browser,
+	// on a touch screen): the tap then does nothing more
+	virtual bool tap_opens_url() const;
 	// A wikilink [[target]] or [[target|label]] was clicked (m_href == target; MD_FLAG_WIKILINKS)
 	virtual void open_wikilink() const;
 	// A heading was rendered (its text without markup)
 	virtual void heading(int level, const std::string& text);
+	// The end of the menu of a right click on the text: the application's items
+	virtual void context_menu() {}
 
 	//returns true if the term has been processed
 	virtual bool render_entity(const char* str, const char* str_end);
@@ -203,7 +234,7 @@ protected:
 	bool m_is_strikethrough = false;
 	bool m_is_em = false;
 	bool m_is_strong = false;
-	// Inline HTML span state (driven by <sub>, <sup>, <kbd>, <mark>)
+	// Inline span state (driven by <sub>, <sup>, <kbd>, <mark>, and by md4c's ~sub~, ^sup^ and ==mark==)
 	bool m_is_sub = false;
 	bool m_is_sup = false;
 	bool m_is_kbd = false;
@@ -247,10 +278,15 @@ protected:
 	float m_center_width = 0.0f;
 	bool m_is_code = false; // true for block code and inline code
     bool m_is_code_block = false;
+	float m_code_y_offset = 0.0f;
+	float m_code_text_height = 0.0f;
+	float m_run_line_top = 0.0f;     // record_run: the run spans the line, from this top (screen coordinates)...
+	float m_run_line_height = 0.0f;  // ... with this height (0: the run's own rectangle)
 	bool m_is_latex_inline = false; // LaTeX math state (populated when EnableLatex() has been called)
 	bool m_is_latex_display = false;
 	std::string m_latex_buffer;
 	bool m_skip_next_block_gap = true;
+	ImVec2 m_list_block_mark;  // in a list: the last item drawn when a block of an item started (or its marker)
 	int m_quote_depth = 0;
 	std::vector<ImVec2> m_quote_start;  // position (screen coords) of the indented content column at quote entry; used at exit to draw the vertical bar
 
@@ -273,7 +309,8 @@ private:
 	int block(MD_BLOCKTYPE type, void* d, bool e);
 	int span(MD_SPANTYPE type, void* d, bool e);
 
-	void render_text(const char* str, const char* str_end);
+	// source, source_end: the bytes of the fragment that the text stands for, when it is not the text itself (an entity)
+	void render_text(const char* str, const char* str_end, const char* source = nullptr, const char* source_end = nullptr);
 	float glued_width(const char* str_end) const;
 	void render_latex_span(bool display);
     void render_inline_code(const char* str, const char* str_end);
@@ -325,6 +362,7 @@ private:
 	const char* m_fragment_begin = nullptr;
 	const char* m_fragment_end = nullptr;
 	int m_block_number = 0;
+	int m_top_block_count = 0;  // the top-level blocks of the fragment so far, the hidden ones included
 	const char* m_latex_source_begin = nullptr;  // the source of the formula being read
 	const char* m_latex_source_end = nullptr;
 	size_t m_cell_run_start = 0;                 // the first run of an aligned cell or of a <center>, shifted with it
@@ -336,6 +374,39 @@ private:
 	bool m_press_in_selection = false;           // a press inside the selection keeps it: a drag starts a new one,
 	                                             // a release collapses it (a release at no position, a cancel, keeps it)
 	std::string m_menu_link;                     // the link under the right click that opened the menu
+
+	// The headings of the fragment (print() clears them), and the slugs given so far (a repeated one gets -1, -2...)
+	std::vector<Heading> m_headings;
+	std::unordered_map<std::string, int> m_slug_occurrences;
+	float m_heading_top = -1.f;          // the top of the heading being read (its first text run), in content coordinates
+	// What hides the content: the outermost collapsed <details> (its header), or the folded heading. The headings and
+	// the text it hides are placed there. Its id holds its state (1: open), as a CollapsingHeader's.
+	float m_hidden_y = 0.f;
+	float m_hidden_bottom = 0.f;
+	ImGuiID m_hidden_id = 0;
+	std::vector<ImGuiID> m_heading_details;  // for each heading, the id of what hides it (0: none)
+	void add_heading(int level, float y, bool hidden);
+	// The fold: what follows a folded heading is hidden, until a heading of its level or above, at the top level (a
+	// fold never crosses a list, a quote or a <details>)
+	std::vector<ImGuiID> m_heading_folds;   // for each heading, the id of its fold's state (0: it does not fold)
+	ImGuiStorage* m_fold_storage = nullptr; // where the states are: the storage of the fragment's window
+	int m_fold_level = 0;        // the level of the folded heading (0: no fold)
+	int m_container_depth = 0;   // the lists and quotes around the current block, counted also while hidden
+	float m_fold_margin = 0.f;        // the width of the margin of the arrows, at the left of the content (0: none)
+	float m_fold_margin_left = 0.f;   // its left, on the screen
+	float m_heading_font_size = 0.f;  // the size of the heading being read (its arrow's)
+	bool top_level() const { return m_container_depth == 0 && m_details_open_stack.empty(); }
+	bool hidden() const;         // inside a collapsed <details>, or a fold
+	void fold_heading(int level, float top, ImGuiID id);
+	void load_document_fold();
+	void save_document_fold();
+
+	// An anchor link (#slug) clicked in a fragment: resolved at the end of the fragment, once its headings are known (in
+	// a document: by EndDocument(), once those of all its fragments are known)
+	PendingAnchor m_anchor;
+	ImGuiID m_fragment_id = 0;           // the fragment being drawn (its id, taken in the id scope of print())
+	void follow_link();
+	void resolve_anchor(ImGuiID fragmentId);
 	ImDrawListSplitter m_selection_splitter;     // channel 0: the highlight, behind the text of channel 1
 
 	void record_run(const char* str, const char* str_end, const std::string& replacement = "");
@@ -344,14 +415,60 @@ private:
 	const TextRun* run_at(size_t offset) const;
 	void select_at(ImGuiID fragmentId, size_t offset, int clicks);
 	void select_all(ImGuiID fragmentId);
+	// The text the runs between two offsets of the fragment show: the replacement of a run that has one, a space at a
+	// wrap (where only blanks separate two runs of a block), a newline between two blocks. sourceOffsets, when given,
+	// gets for each byte of the text the bytes of the fragment it shows: [first, second) (a whole run for a replacement,
+	// an empty range between two runs for a separator)
+	void visible_text(size_t b, size_t e, std::string& out,
+	                  std::vector<std::pair<size_t, size_t>>* sourceOffsets = nullptr) const;
 	std::string selected_text() const;
 	std::string selected_markdown() const;
 	void update_selection(ImGuiID fragmentId);
 	void show_selection_menu(ImGuiID fragmentId);
 	void draw_selection() const;
+	void select_range(ImGuiID fragmentId, size_t b, size_t e);
+	// The rectangles (on the screen) of the text between two offsets of the fragment: one per run
+	void range_rects(size_t b, size_t e, std::vector<ImRect>& out) const;
+	// The matches of the document's search in this fragment: added to the document, drawn behind the text
+	void search_fragment(int fragmentIndex);
+
+	// The search in the text a fragment does not draw as runs: the collapsed sections' (their matches are at their
+	// header), the code blocks' (drawn by the code block)
+	struct HiddenText
+	{
+		std::string text;
+		std::vector<size_t> sources;  // per byte of the text: its offset in the fragment's text
+		ImGuiID details = 0;          // the collapsed <details> that hides it
+		float y = 0.f, bottom = 0.f;  // its header, in the content's coordinates
+	};
+	std::vector<HiddenText> m_hidden_texts;
+	void add_hidden_text(const char* str, const char* str_end, const std::string* decoded = nullptr);
+	std::vector<std::pair<size_t, size_t>> m_code_block_sources;  // per chunk of m_code_block: its offset there, and in
+	                                                              // the fragment's text
+	size_t code_block_source(size_t offset) const;
+	std::vector<DocumentMatch> m_code_block_matches;  // those of the fragment so far
 
 	MD_PARSER m_md;
 };
+
+// A slug made from a heading's text, unique among those given so far (a repeated one gets -1, -2...)
+std::string UniqueSlug(const std::string& text, std::unordered_map<std::string, int>& occurrences);
+
+// The heading of an anchor: a collapsed section that hides it opens first (at the next frame), and the anchor waits.
+// Returns the heading's index, -1 while waiting, -2 when no heading has the anchor's slug.
+int FindAnchorHeading(PendingAnchor& anchor, const std::vector<Heading>& headings,
+                      const std::vector<ImGuiID>& headingDetails);
+// The scroll of the current window that shows its content's y at its top (below a title bar, a menu bar)
+float ScrollToShowAtTop(float y);
+// One frame of the correction of a scroll, in the current window: set again until it holds. Returns true when it holds,
+// or when the frames run out.
+bool CorrectScroll(float scroll, int& frames);
+
+// One frame of the way to an anchor, in the current window: a collapsed section that hides its heading opens (at the
+// next frame), or the window scrolls the heading to its top (corrected at the next frames, until it holds)
+enum class AnchorStatus { Waiting, Reached, NotFound };
+AnchorStatus ResolveAnchor(PendingAnchor& anchor, const std::vector<Heading>& headings,
+                           const std::vector<ImGuiID>& headingDetails);
 
 } // namespace RichMd
 

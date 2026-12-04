@@ -31,9 +31,15 @@
 #include "rich_md_renderer.h"
 #include "imgui_internal.h"
 
+extern "C" {
+#include "entity.h"  // md4c's table of the named entities
+}
+
+#include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cmath>
+#include <iterator>
 
 namespace RichMd
 {
@@ -153,44 +159,24 @@ void Renderer::BLOCK_LI(const MD_BLOCK_LI_DETAIL* d, bool e)
 			add_block_gap(style.listItemGap);
 
 		list_info& nfo = m_list_stack.back();
-		// LLMFUN PATCH (imtui): keep the marker's SameLine position across
-		// the Indent() below. ImGui::Indent() resets CursorPos.x to the
-		// indented line start (imgui.cpp Indent()), which in the 1-cell grid
-		// discards the SameLine offset: IndentSpacing is 1 cell while "1." +
-		// its gap needs 3, so the item content would overlap the marker and
-		// the text backend's same-cell dedup (imtui-impl-text.cpp) would eat
-		// the space after an inline span ("1. `Foo` bar" -> "1.Foobar").
-		float open_x = 0.0f;
-		bool open_x_valid = false;
 		if (d && d->is_task) {
 			render_task_marker(d->task_mark == 'x' || d->task_mark == 'X');
 			ImGui::SameLine();
-			open_x = ImGui::GetCursorPosX();
-			open_x_valid = true;
 			if (nfo.is_ol)
 				++nfo.cur_ol;
 		} else if (nfo.is_ol) {
 			ImGui::Text("%d%c", nfo.cur_ol++, nfo.delim);
 			ImGui::SameLine();
-			open_x = ImGui::GetCursorPosX();
-			open_x_valid = true;
 		} else {
-			if (nfo.delim == '*') {
-				float cx = ImGui::GetCursorPosX();
-				cx -= ImGui::GetStyle().FramePadding.x * 2;
-				ImGui::SetCursorPosX(cx);
-				ImGui::Bullet();
-			} else {
-				ImGui::Text("%c", nfo.delim);
-				ImGui::SameLine();
-				open_x = ImGui::GetCursorPosX();
-				open_x_valid = true;
-			}
+			// The same dot for every unordered item, whatever its marker (-, * or +), as in CommonMark
+			float cx = ImGui::GetCursorPosX();
+			cx -= ImGui::GetStyle().FramePadding.x * 2;
+			ImGui::SetCursorPosX(cx);
+			ImGui::Bullet();
 		}
+		m_list_block_mark = ImGui::GetItemRectMin();  // the marker: the item's first block stays on its line
 
 		ImGui::Indent();
-		if (open_x_valid)
-			ImGui::SetCursorPosX(open_x);
 	} else {
 		ImGui::Unindent();
 	}
@@ -241,19 +227,253 @@ void Renderer::BLOCK_H(const MD_BLOCK_H_DETAIL* d, bool e)
 	if (e) {
 		m_hlevel = d->level;
 		m_heading_text.clear();
+		m_heading_top = -1.f;
 	} else {
 		m_hlevel = 0;
 	}
 
 	set_font(e);
+	if (e)
+		m_heading_font_size = ImGui::GetFontSize();
 
 	if (!e) {
+		float top = (m_heading_top >= 0.f) ? m_heading_top : ImGui::GetCursorPosY();  // an empty heading: where it ends
 		if (d->level <= 2) {
 			end_line();  // the underline, just below the title
 			ImGui::Separator();
 		}
+		add_heading((int)d->level, top, false);
 		heading((int)d->level, m_heading_text);
+		if (m_heading_folds.back() != 0)
+			fold_heading((int)d->level, top, m_heading_folds.back());
 	}
+}
+
+// A foldable heading: its state is kept by its slug, in the fragment's id scope (1: open, the default), and its arrow
+// in the margin toggles it. The arrow shows while the mouse is over the heading's line, always when the heading is
+// folded, and always on a touch screen (no hover there). A folded heading hides what follows it, until a heading of
+// its level or above.
+void Renderer::fold_heading(int level, float top, ImGuiID id)
+{
+	ImGuiStorage* storage = ImGui::GetStateStorage();
+	bool open = storage->GetInt(id, 1) != 0;
+	if (m_fold_margin > 0.f) {
+		ImGuiWindow* window = ImGui::GetCurrentWindow();
+		const float y = top + window->Pos.y - window->Scroll.y;
+		const ImRect arrow(ImVec2(m_fold_margin_left, y),
+		                   ImVec2(m_fold_margin_left + m_fold_margin, y + m_heading_font_size));
+		bool hovered = false, held = false;
+		if (ImGui::ItemAdd(arrow, id) && ImGui::ButtonBehavior(arrow, id, &hovered, &held)) {
+			open = !open;
+			storage->SetInt(id, open ? 1 : 0);
+		}
+		const ImRect line(ImVec2(m_fold_margin_left, y),  // (a heading without a title: the arrow's height)
+		                  ImVec2(window->WorkRect.Max.x, ImMax(ImGui::GetCursorScreenPos().y, arrow.Max.y)));
+		const bool lineHovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(line.Min, line.Max, false);
+		const bool touch = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_IsTouchScreen) != 0;
+		if (!open || touch || lineHovered || hovered) {
+			// RenderArrow draws in a box of the current font's size, scaled; centered a little left of the margin's
+			// middle, away from the text
+			const float fontSize = ImGui::GetFontSize(), scale = 0.6f * m_heading_font_size / fontSize;
+			const ImVec2 center(arrow.Min.x + m_fold_margin * 0.4f, arrow.GetCenter().y);
+			const ImVec2 pos(center.x - fontSize * 0.5f, center.y - fontSize * scale * 0.5f);
+			const ImU32 color = ImGui::GetColorU32(hovered ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+			ImGui::RenderArrow(window->DrawList, pos, color, open ? ImGuiDir_Down : ImGuiDir_Right, scale);
+		}
+	}
+	if (open)
+		return;
+	m_fold_level = level;
+	m_hidden_y = top;
+	m_hidden_bottom = ImGui::GetCursorPosY();
+	m_hidden_id = id;
+}
+
+// The anchor of a heading, as GitHub makes it: lower case, the spaces as hyphens, the ASCII punctuation dropped but
+// '-' and '_'. The other characters are kept as they are.
+static std::string heading_slug(const std::string& text)
+{
+	std::string slug;
+	for (unsigned char c : text) {
+		if (c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+			slug += (char)c;
+		else if (c >= 'A' && c <= 'Z')
+			slug += (char)(c - 'A' + 'a');
+		else if (c == ' ')
+			slug += '-';
+	}
+	return slug;
+}
+
+// A slug made unique among those given so far: a repeated one gets -1, -2..., as GitHub numbers them (github-slugger)
+std::string UniqueSlug(const std::string& text, std::unordered_map<std::string, int>& occurrences)
+{
+	const std::string base = heading_slug(text);
+	std::string slug = base;
+	while (occurrences.count(slug))
+		slug = base + "-" + std::to_string(++occurrences[base]);
+	occurrences[slug] = 0;
+	return slug;
+}
+
+// In a document, the slugs are unique in the document, and the document gathers the headings of its fragments
+void Renderer::add_heading(int level, float y, bool hidden)
+{
+	Heading heading;
+	heading.level = level;
+	heading.text = m_heading_text;
+	heading.y = y;
+	heading.hidden = hidden;
+	heading.slug = UniqueSlug(m_heading_text, document ? document->slugOccurrences : m_slug_occurrences);
+	ImGuiID details = hidden ? m_hidden_id : 0;
+	// Its fold's state: also for a hidden heading, which unfold all must reach
+	const bool foldable = foldableHeadings && level >= foldableHeadingsMinLevel && top_level();
+	const ImGuiID fold = foldable ? ImGui::GetID(("##fold-" + heading.slug).c_str()) : 0;
+	if (document) {
+		document->headings.push_back(heading);
+		document->headingDetails.push_back(details);
+		document->headingFolds.push_back(fold);
+	}
+	m_headings.push_back(std::move(heading));
+	m_heading_details.push_back(details);
+	m_heading_folds.push_back(fold);
+}
+
+// In a document, a fold goes on from a render (or a section of widgets) to the next ones: the document keeps it
+void Renderer::load_document_fold()
+{
+	m_fold_level = document ? document->foldLevel : 0;
+	if (m_fold_level > 0) {
+		m_hidden_y = document->foldY;
+		m_hidden_bottom = document->foldBottom;
+		m_hidden_id = document->foldId;
+	}
+}
+
+void Renderer::save_document_fold()
+{
+	if (!document)
+		return;
+	document->foldLevel = m_fold_level;
+	if (m_fold_level > 0) {
+		document->foldY = m_hidden_y;
+		document->foldBottom = m_hidden_bottom;
+		document->foldId = m_hidden_id;
+	}
+}
+
+bool Renderer::document_heading(int level, const std::string& text)
+{
+	load_document_fold();
+	if (m_fold_level > 0 && level <= m_fold_level)
+		m_fold_level = 0;
+	Heading heading;
+	heading.level = level;
+	heading.text = text;
+	heading.slug = UniqueSlug(text, document->slugOccurrences);
+	heading.hidden = m_fold_level > 0;
+	heading.y = heading.hidden ? m_hidden_y : ImGui::GetCursorPosY();
+	const bool foldable = foldableHeadings && level >= foldableHeadingsMinLevel;
+	const ImGuiID fold = foldable ? ImGui::GetID(("##fold-" + heading.slug).c_str()) : 0;
+	document->headings.push_back(heading);
+	document->headingDetails.push_back(heading.hidden ? m_hidden_id : 0);
+	document->headingFolds.push_back(fold);
+	if (!heading.hidden && fold != 0) {
+		m_heading_font_size = ImGui::GetFontSize();
+		m_fold_margin = document->foldMargin;
+		m_fold_margin_left = document->foldMarginLeft;
+		fold_heading(level, heading.y, fold);
+	}
+	save_document_fold();
+	return m_fold_level == 0;
+}
+
+void Renderer::fold_all(bool folded)
+{
+	if (document)
+		document->foldAll = folded ? 1 : -1;
+	else if (m_fold_storage)
+		for (ImGuiID id : m_heading_folds)
+			if (id != 0)
+				m_fold_storage->SetInt(id, folded ? 0 : 1);
+}
+
+// A click on a link: an anchor (#slug) waits for the end of the fragment (or of its document), where its heading is
+// known; any other link goes to open_url()
+void Renderer::follow_link()
+{
+	if (m_href.size() > 1 && m_href[0] == '#') {
+		if (document)
+			document->clickedAnchor = m_href.substr(1);
+		else {
+			m_anchor = PendingAnchor();
+			m_anchor.slug = m_href.substr(1);
+			m_anchor.fragment = m_fragment_id;
+		}
+	} else
+		open_url();
+}
+
+// The anchor clicked in this fragment. One that no heading of the fragment has goes to open_url(), as any link.
+void Renderer::resolve_anchor(ImGuiID fragmentId)
+{
+	if (m_anchor.slug.empty() || m_anchor.fragment != fragmentId)
+		return;
+	std::string slug = m_anchor.slug;
+	if (ResolveAnchor(m_anchor, m_headings, m_heading_details) == AnchorStatus::NotFound) {
+		m_href = "#" + slug;
+		open_url();
+		m_href.clear();
+	}
+}
+
+// The scroll is measured again at the frames after it, and corrected until it holds: Dear ImGui truncates the cursor
+// toward zero (ItemSize), so the content scrolled above the top of the screen grows by a pixel per item of a fractional
+// height (the gaps between blocks, the fonts of the headings).
+int FindAnchorHeading(PendingAnchor& anchor, const std::vector<Heading>& headings,
+                      const std::vector<ImGuiID>& headingDetails)
+{
+	size_t i = 0;
+	while (i < headings.size() && headings[i].slug != anchor.slug)
+		++i;
+	if (i == headings.size())
+		return -2;
+	if (headings[i].hidden && --anchor.frames > 0) {
+		ImGui::GetStateStorage()->SetInt(headingDetails[i], 1);  // the section opens at the next frame
+		return -1;
+	}
+	return (int)i;
+}
+
+float ScrollToShowAtTop(float y)
+{
+	ImGuiWindow* window = ImGui::GetCurrentWindow();
+	return ImClamp(ImTrunc(y - window->DecoOuterSizeY1 - window->DecoInnerSizeY1), 0.f, window->ScrollMax.y);
+}
+
+bool CorrectScroll(float scroll, int& frames)
+{
+	if (ImFabs(ImGui::GetScrollY() - scroll) <= 1.f || --frames <= 0)
+		return true;  // there, or as near as it gets
+	ImGui::SetScrollY(scroll);  // applied at the next frame, where the target is measured again
+	return false;
+}
+
+AnchorStatus ResolveAnchor(PendingAnchor& anchor, const std::vector<Heading>& headings,
+                           const std::vector<ImGuiID>& headingDetails)
+{
+	int i = FindAnchorHeading(anchor, headings, headingDetails);
+	if (i == -2) {
+		anchor.slug.clear();
+		return AnchorStatus::NotFound;
+	}
+	if (i == -1)
+		return AnchorStatus::Waiting;
+	if (CorrectScroll(ScrollToShowAtTop(headings[(size_t)i].y), anchor.frames)) {
+		anchor.slug.clear();
+		return AnchorStatus::Reached;
+	}
+	return AnchorStatus::Waiting;
 }
 
 void Renderer::heading(int, const std::string&)
@@ -294,7 +514,9 @@ void Renderer::BLOCK_QUOTE(bool e)
 		// so suppress the dispatcher's gap for that first child. The flag is
 		// cleared by the first child's dispatch, so later children still get
 		// normal inter-block gaps.
-		m_skip_next_block_gap = true;
+		// (in a list, the first child gets no centralized gap: the flag would stay for the next top-level block)
+		if (m_list_stack.empty())
+			m_skip_next_block_gap = true;
 		// Remember the indented column (X, Y) at quote entry, so we can draw
 		// the vertical bar on the left at exit — by then the cursor has
 		// moved to the end of the last rendered word.
@@ -387,8 +609,10 @@ void Renderer::BLOCK_CODE(const MD_BLOCK_CODE_DETAIL* detail, bool e)
     {
     m_is_code_block = e;
 
-    if (m_is_code_block)
+    if (m_is_code_block) {
         m_code_block = "";
+        m_code_block_sources.clear();
+    }
     else {
         end_line();  // on its own line (in a list item, no block gap ended the line of the item's text)
         render_code_block();
@@ -643,7 +867,7 @@ void Renderer::SPAN_IMG(const MD_SPAN_IMG_DETAIL* d, bool e)
 				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
 				if (ImGui::IsMouseClicked(0)) {
-					open_url();
+					follow_link();
 				}
 			}
 		}
@@ -745,8 +969,10 @@ void Renderer::render_latex_span(bool display)
 		ImGui::Image(tex.texture, ImVec2(logical_w, logical_h));
 		record_run(m_latex_source_begin, m_latex_source_end, source);
 	} else {
-		// An inline formula that does not fit on the rest of the line starts a new one, like a word
-		if (logical_w > ImGui::GetContentRegionAvail().x && line_is_open())
+		// An inline formula that does not fit on the rest of the line starts a new one, like a word, with the
+		// punctuation glued after it ("$k$.")
+		float glued = m_latex_source_end ? glued_width(m_latex_source_end + delimiter.size()) : 0.0f;
+		if (logical_w + glued > ImGui::GetContentRegionAvail().x && line_is_open())
 			ImGui::NewLine();
 		// Inline math: the formula's baseline on the text baseline. ImGui::Text() draws from
 		// cursor.y with the baseline at cursor.y + ascent, so the image top goes at
@@ -786,6 +1012,21 @@ void Renderer::SPAN_DEL(bool e)
 	m_is_strikethrough = e;
 }
 
+void Renderer::SPAN_SUPERSCRIPT(bool e)
+{
+	m_is_sup = e;
+}
+
+void Renderer::SPAN_SUBSCRIPT(bool e)
+{
+	m_is_sub = e;
+}
+
+void Renderer::SPAN_MARK(bool e)
+{
+	m_is_mark = e;
+}
+
 static bool is_blank(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 // The width of the rest of the word that goes on after str_end in the source, across the markup: "(**alignment**),"
@@ -809,10 +1050,12 @@ float Renderer::glued_width(const char* str_end) const
 	return rest.empty() ? 0.0f : ImGui::CalcTextSize(rest.c_str()).x;
 }
 
-void Renderer::render_text(const char* str, const char* str_end)
+void Renderer::render_text(const char* str, const char* str_end, const char* source, const char* source_end)
 {
 	const ImGuiStyle& s = ImGui::GetStyle();
 	bool is_lf = false;
+	// The line's height (inline code: the text's around it), for the selection of a run drawn smaller or off the line
+	const float line_height = m_code_text_height > 0.0f ? m_code_text_height : ImGui::GetTextLineHeight();
 
 	// <sub>/<sup>: render with a smaller font, offset vertically within
 	// the current line so the baseline roughly matches GitHub's look.
@@ -826,8 +1069,9 @@ void Renderer::render_text(const char* str, const char* str_end)
 		pushed_small_font = true;
 		sub_sup_y_offset = m_is_sup ? 0.0f : (base_font_size - small);
 	}
+	sub_sup_y_offset += m_code_y_offset;
 	const float size = ImGui::GetFontSize();
-	const float glued = (m_is_image || m_is_table_header) ? 0.0f : glued_width(str_end);
+	const float glued = (m_is_image || m_is_table_header) ? 0.0f : glued_width(source_end ? source_end : str_end);
 
 	// Mid-word break avoidance: if a new span begins mid-line and the
 	// remaining width on the current line cannot fit even its first
@@ -871,6 +1115,17 @@ void Renderer::render_text(const char* str, const char* str_end)
 			float wl = ImGui::GetContentRegionAvail().x;
 			te = ImGui::GetFont()->CalcWordWrapPosition(
 				size, str, str_end, wl);
+			// ImGui cuts anywhere a word wider than the width it is given: here, the rest of a line that other
+			// spans began ("Pan: right-dra" / "g"). The word goes whole to the next line, where only a word
+			// wider than a line is cut.
+			if (line_is_open() && te > str && te < str_end && !is_blank(te[-1]) && !is_blank(*te)) {
+				while (te > str && !is_blank(te[-1]))
+					--te;
+				if (te == str) {
+					ImGui::NewLine();
+					continue;
+				}
+			}
 			if (te == str) ++te;
 			// The last word of the span is glued to the next span ("... way (" + "alignment"): if both do not fit,
 			// the line breaks before the last word, which goes with the rest of its word to the next line
@@ -882,6 +1137,8 @@ void Renderer::render_text(const char* str, const char* str_end)
 					te = last_word;
 			}
 		}
+
+		const float line_top = ImGui::GetCursorScreenPos().y;
 
 		// Vertical offset for sub/sup while keeping the surrounding
 		// line's Y intact (restored after the text is drawn).
@@ -905,7 +1162,16 @@ void Renderer::render_text(const char* str, const char* str_end)
 		if (m_is_error)
 			ImGui::PushStyleColor(ImGuiCol_Text, resolve_color(style.errorColor, admonition_color(AdmonitionKind::Caution)));
 		ImGui::TextUnformatted(str, te);
-		record_run(str, te);
+		// A run drawn smaller or off the line (sub, sup, inline code) is selected over the line's band
+		if (pushed_small_font || m_code_text_height > 0.0f) {
+			m_run_line_top = line_top;
+			m_run_line_height = line_height;
+		}
+		if (source)
+			record_run(source, source_end, std::string(str, te));
+		else
+			record_run(str, te);
+		m_run_line_height = 0.0f;
 		if (m_is_error) {
 			ImGui::PopStyleColor();
 			if (!m_error_title.empty() && ImGui::IsItemHovered())
@@ -933,8 +1199,12 @@ void Renderer::render_text(const char* str, const char* str_end)
 #endif
 		}
 
-		// Restore Y so the next span sits on the original line.
-		if (adjusted_y) {
+		// Restore Y so the next span sits on the original line. Before a line break inside the span, only the
+		// offset is undone: the next line starts below this one.
+		if (adjusted_y && te < str_end) {
+			ImGui::SetCursorPosY(ImGui::GetCursorPosY() - sub_sup_y_offset);
+		}
+		else if (adjusted_y) {
 			float cur_x = ImGui::GetCursorPosX();
 			ImGui::SetCursorPos(ImVec2(cur_x, saved_y));
 		}
@@ -944,11 +1214,12 @@ void Renderer::render_text(const char* str, const char* str_end)
 		}
 
 		if (!m_href.empty()) {
-			if (link_item(style, m_href.c_str())) {
+			bool pageOpens = !m_is_wikilink && tap_opens_url();  // the page itself, from the click (a browser)
+			if (link_item(style, m_href.c_str()) && !pageOpens) {
 				if (m_is_wikilink)
 					open_wikilink();
 				else
-					open_url();
+					follow_link();
 			}
 		}
 		if (m_is_underline) {
@@ -972,6 +1243,28 @@ void Renderer::render_text(const char* str, const char* str_end)
     }
 }
 
+
+// The characters of an entity (&name; &#169; &#x2192;), in UTF-8: the entity as written when it has none
+static std::string decode_entity(const char* str, const char* str_end)
+{
+	unsigned codepoints[2] = { 0, 0 };  // a few named entities are two codepoints
+	if (str[1] == '#') {
+		const bool hex = str[2] == 'x' || str[2] == 'X';
+		codepoints[0] = (unsigned)strtoul(str + (hex ? 3 : 2), nullptr, hex ? 16 : 10);  // stops at the ';'
+		if (codepoints[0] == 0 || (codepoints[0] >= 0xD800 && codepoints[0] <= 0xDFFF) || codepoints[0] > 0x10FFFF)
+			codepoints[0] = 0xFFFD;  // as CommonMark
+	} else if (const ENTITY* entity = entity_lookup(str, str_end - str)) {
+		codepoints[0] = entity->codepoints[0];
+		codepoints[1] = entity->codepoints[1];
+	}
+	std::string decoded;
+	for (unsigned codepoint : codepoints) {
+		char utf8[5];
+		ImTextCharToUtf8(utf8, codepoint);  // an empty string for 0 and for what is not a codepoint
+		decoded += utf8;
+	}
+	return decoded.empty() ? std::string(str, str_end) : decoded;
+}
 
 bool Renderer::render_entity(const char* str, const char* str_end)
 {
@@ -1167,9 +1460,9 @@ bool Renderer::check_html(const char* str, const char* str_end)
 	auto render_pre = [&](const char* s, const char* e) {
 		// Skip one optional leading '\n' right after <pre>.
 		if (s < e && *s == '\n') ++s;
-		// When hidden by a collapsed <details>, consume but don't render.
-		for (bool open : m_details_open_stack)
-			if (!open) return;
+		// When hidden by a collapsed <details> or a fold, consume but don't render.
+		if (hidden())
+			return;
 		// m_is_code makes subclass get_font() return the monospace code font.
 		m_is_code = true;
 		auto f = get_font();
@@ -1271,10 +1564,7 @@ bool Renderer::check_html(const char* str, const char* str_end)
 		// If any ancestor <details> is collapsed, suppress this nested header
 		// entirely. Still push to the stack (as closed) so the matching
 		// </details> pops correctly.
-		bool any_ancestor_closed = false;
-		for (bool open : m_details_open_stack)
-			if (!open) { any_ancestor_closed = true; break; }
-		if (any_ancestor_closed) {
+		if (hidden()) {  // (a collapsed ancestor, or a fold)
 			m_details_id_counter++;  // consume the id anyway: the ids of the following headers must not depend on what is open
 			m_details_open_stack.push_back(false);
 			m_details_awaiting_summary = false;
@@ -1288,6 +1578,11 @@ bool Renderer::check_html(const char* str, const char* str_end)
 			ImGui::SetNextItemOpen(true, ImGuiCond_Once);
 		bool open = ImGui::CollapsingHeader(label.c_str());
 		ImGui::PopID();
+		if (!open) {  // the outermost collapsed section: the place of the headings it hides
+			m_hidden_y = ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y + ImGui::GetScrollY();
+			m_hidden_bottom = ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y + ImGui::GetScrollY();
+			m_hidden_id = ImGui::GetItemID();
+		}
 		m_details_open_stack.push_back(open);
 		if (open)
 			ImGui::Indent();
@@ -1315,9 +1610,9 @@ bool Renderer::check_html(const char* str, const char* str_end)
 
 	// <img src="..." width="..." height="...">
 	if (sz >= 4 && strncmp(str, "<img", 4) == 0) {
-		// Consume but don't render when hidden by a collapsed <details>.
-		for (bool open : m_details_open_stack)
-			if (!open) return true;
+		// Consume but don't render when hidden by a collapsed <details> or a fold.
+		if (hidden())
+			return true;
 		std::string tag(str, str_end);
 		std::string src = extract_html_attr(tag, "src");
 		if (src.empty()) return false;
@@ -1366,7 +1661,7 @@ bool Renderer::check_html(const char* str, const char* str_end)
 	}
 
 	if (strncmp(str, "<center>", sz) == 0) {
-		if (details_hidden(m_details_open_stack))
+		if (hidden())
 			return true;
 		if (!m_in_center) {
 			m_in_center = true;
@@ -1376,7 +1671,7 @@ bool Renderer::check_html(const char* str, const char* str_end)
 		return true;
 	}
 	if (strncmp(str, "</center>", sz) == 0) {
-		if (details_hidden(m_details_open_stack))
+		if (hidden())
 			return true;
 		if (m_in_center) {
 			m_in_center = false;
@@ -1449,9 +1744,16 @@ void Renderer::pop_code_style()
 
 void Renderer::render_inline_code(const char *str, const char *str_end)
 {
+    // Shares the baseline of the text around it, whatever the size of the code font
+    const float text_ascent = ImGui::GetFontBaked()->Ascent;
+    const float text_height = ImGui::GetTextLineHeight();
     m_is_code = true;
     push_code_style();
+    m_code_y_offset = text_ascent - ImGui::GetFontBaked()->Ascent;
+    m_code_text_height = text_height;
     render_text(str, str_end);
+    m_code_y_offset = 0.0f;
+    m_code_text_height = 0.0f;
     pop_code_style();
     m_is_code = false;
 }
@@ -1467,12 +1769,32 @@ static bool details_hidden(const std::vector<bool>& stack)
 	return false;
 }
 
+bool Renderer::hidden() const
+{
+	return m_fold_level > 0 || details_hidden(m_details_open_stack);
+}
+
 int Renderer::text(MD_TEXTTYPE type, const char* str, const char* str_end)
 {
 	// Even while hidden we keep processing raw HTML so </details>
 	// can pop the stack; everything else is discarded.
-	if (details_hidden(m_details_open_stack) && type != MD_TEXT_HTML)
+	if (hidden() && type != MD_TEXT_HTML) {
+		const bool searching = document && !document->query.empty();
+		if (type == MD_TEXT_ENTITY) {
+			const std::string decoded = decode_entity(str, str_end);
+			if (m_hlevel > 0)
+				m_heading_text += decoded;
+			if (searching)
+				add_hidden_text(str, str_end, &decoded);
+			return 0;
+		}
+		if (m_hlevel > 0 && (type == MD_TEXT_NORMAL || type == MD_TEXT_CODE))
+			m_heading_text.append(str, str_end);  // a heading inside a collapsed section is listed, with its text
+		bool searched = type == MD_TEXT_NORMAL || type == MD_TEXT_CODE || type == MD_TEXT_LATEXMATH;
+		if (searched && searching)  // the search finds it, at the section's header
+			add_hidden_text(str, str_end);
 		return 0;
+	}
 	bool afterComment = m_html_comment_closed;
 	m_html_comment_closed = false;
 
@@ -1500,8 +1822,12 @@ int Renderer::text(MD_TEXTTYPE type, const char* str, const char* str_end)
 		render_text(str, str_end);
 		break;
 	case MD_TEXT_CODE:
-        if (m_is_code_block)
+		if (m_hlevel > 0)
+			m_heading_text.append(str, str_end);
+        if (m_is_code_block) {
+            m_code_block_sources.emplace_back(m_code_block.size(), (size_t)(str - m_fragment_begin));
             m_code_block += std::string(str, str_end);
+        }
         else
             render_inline_code(str, str_end);
 		break;
@@ -1519,11 +1845,14 @@ int Renderer::text(MD_TEXTTYPE type, const char* str, const char* str_end)
 		}
 		soft_break();
 		break;
-	case MD_TEXT_ENTITY:
-		if (!render_entity(str, str_end)) {
-			render_text(str, str_end);
-		};
+	case MD_TEXT_ENTITY: {
+		const std::string decoded = decode_entity(str, str_end);
+		if (m_hlevel > 0)
+			m_heading_text += decoded;
+		if (!render_entity(str, str_end))
+			render_text(decoded.data(), decoded.data() + decoded.size(), str, str_end);
 		break;
+	}
 	case MD_TEXT_HTML:
 		if (skip_html_comment(str, str_end, afterComment))
 			break;
@@ -1538,7 +1867,7 @@ int Renderer::text(MD_TEXTTYPE type, const char* str, const char* str_end)
 			// collapsible's vertical spacing.
 			if (m_details_suppress_next_raw_html) {
 				m_details_suppress_next_raw_html = false;
-			} else if (!details_hidden(m_details_open_stack)) {
+			} else if (!hidden()) {
 				render_text(str, str_end);
 			}
 		} else {
@@ -1569,12 +1898,46 @@ int Renderer::block(MD_BLOCKTYPE type, void* d, bool e)
 	// Any block callback ends the HTML block whose gap is pending (an HTML block holds no other block)
 	m_html_gap_pending = false;
 
+	if (type == MD_BLOCK_QUOTE || type == MD_BLOCK_LI)
+		m_container_depth += e ? 1 : -1;
+	// A heading of the fold's level or above, at the top level, ends the fold: it draws
+	if (type == MD_BLOCK_H && e && m_fold_level > 0 && top_level()
+	    && (int)((MD_BLOCK_H_DETAIL*)d)->level <= m_fold_level)
+		m_fold_level = 0;
+
+	// The blocks at the top level go to the document, which keeps the reader's place by them. They are counted also
+	// when hidden, so that a section opened above keeps the ranks of the blocks below it.
+	if (e && document && m_container_depth == (type == MD_BLOCK_QUOTE ? 1 : 0)) {
+		switch (type) {
+		case MD_BLOCK_P: case MD_BLOCK_H: case MD_BLOCK_QUOTE: case MD_BLOCK_HR: case MD_BLOCK_CODE:
+		case MD_BLOCK_HTML: case MD_BLOCK_TABLE: case MD_BLOCK_UL: case MD_BLOCK_OL: {
+			int index = m_top_block_count++;
+			if (!hidden())
+				document->blocks.push_back({document->fragmentCount, index, ImGui::GetCursorPosY()});
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
 	// Suppress block rendering while inside a collapsed <details>.
 	// BLOCK_HTML pairs still arrive (the tags themselves land as
 	// MD_TEXT_HTML in text(), which is allowed through), so we just
 	// drop any other block work here.
-	if (details_hidden(m_details_open_stack))
+	if (hidden()) {
+		if (type == MD_BLOCK_H) {  // a heading inside a collapsed section: listed, at the section's header
+			int level = (int)((MD_BLOCK_H_DETAIL*)d)->level;
+			if (e) {
+				m_hlevel = (unsigned)level;
+				m_heading_text.clear();
+			} else {
+				add_heading(level, m_hidden_y, true);
+				m_hlevel = 0;
+			}
+		}
 		return 0;
+	}
 	if (e)
 		++m_block_number;
 
@@ -1611,6 +1974,28 @@ int Renderer::block(MD_BLOCKTYPE type, void* d, bool e)
 				if (steps > 0)
 					ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * style.headerGapStep * (float)steps));
 			}
+		}
+	}
+
+	// Inside a list, the blocks get no centralized gap (LI spaces the items): a block that follows content of its
+	// item (the item's text, a paragraph, a quote) starts on its own line, below a gap. The nested lists end the line
+	// themselves (LI).
+	if (e && !m_list_stack.empty()) {
+		switch (type) {
+		case MD_BLOCK_P:
+		case MD_BLOCK_H:
+		case MD_BLOCK_QUOTE:
+		case MD_BLOCK_HR:
+		case MD_BLOCK_CODE:
+		case MD_BLOCK_TABLE: {
+			ImVec2 last = ImGui::GetItemRectMin();
+			if (last.x != m_list_block_mark.x || last.y != m_list_block_mark.y)
+				add_block_gap(style.blockGap);
+			m_list_block_mark = ImGui::GetItemRectMin();
+			break;
+		}
+		default:
+			break;
 		}
 	}
 
@@ -1675,7 +2060,7 @@ int Renderer::block(MD_BLOCKTYPE type, void* d, bool e)
 int Renderer::span(MD_SPANTYPE type, void* d, bool e)
 {
 	// Suppress span rendering while inside a collapsed <details>.
-	if (details_hidden(m_details_open_stack))
+	if (hidden())
 		return 0;
 	// Any span opening before the first text in a quote means this is not
 	// an admonition (the marker must be plain text).
@@ -1713,6 +2098,15 @@ int Renderer::span(MD_SPANTYPE type, void* d, bool e)
 	case MD_SPAN_U:
 		SPAN_U(e);
 		break;
+	case MD_SPAN_SUPERSCRIPT:
+		SPAN_SUPERSCRIPT(e);
+		break;
+	case MD_SPAN_SUBSCRIPT:
+		SPAN_SUBSCRIPT(e);
+		break;
+	case MD_SPAN_MARK:
+		SPAN_MARK(e);
+		break;
 	default:
 		assert(false);
 		break;
@@ -1723,46 +2117,77 @@ int Renderer::span(MD_SPANTYPE type, void* d, bool e)
 
 int Renderer::print(const char* str, const char* str_end)
 {
+	m_headings.clear();
+	m_heading_details.clear();
+	m_heading_folds.clear();
+	m_fold_storage = ImGui::GetStateStorage();
+	m_slug_occurrences.clear();
 	if (str >= str_end)
         return 0;
 
     // Inter-block spacing is emitted by block() before each top-level
     // separator-eligible block; set the flag so the very first one is
     // skipped (rendering starts flush at the caller's cursor).
-    m_skip_next_block_gap = true;
+    // In a document, a fragment that follows other content keeps it: the fragments read as one text.
+    m_skip_next_block_gap = !document || ImGui::GetCursorPosY() <= document->contentStartY;
     m_in_html_comment = false;
     m_html_comment_closed = false;
     m_html_gap_pending = false;
     m_table_id_counter = 0;
     m_details_id_counter = 0;
+    m_container_depth = 0;
     m_in_pre = false;
     m_pre_buffer.clear();
     m_runs.clear();
+    m_hidden_texts.clear();
+    m_code_block_matches.clear();
     m_fragment_begin = str;
     m_fragment_end = str_end;
     m_block_number = 0;
+    m_top_block_count = 0;
 
     // The fragment's selection is drawn behind its text: the text goes to channel 1, the highlight to channel 0
     ImGuiID selectionId = ImGui::GetID("##rich_md_selection");
+    m_fragment_id = selectionId;
     if (m_selection_fragment == selectionId
         && (!selectableText || ImHashStr(str, (size_t)(str_end - str)) != m_selection_text_hash))
         m_selection_fragment = 0;  // not selectable anymore, or another text (its offsets mean nothing anymore)
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     bool drawSelection = m_selection_fragment == selectionId && m_selection_anchor != m_selection_focus;
-    if (drawSelection) {
+    const bool drawSearch = document && !document->query.empty();  // the matches of the search, behind the text too
+    if (drawSelection || drawSearch) {
         m_selection_splitter.Split(drawList, 2);
         m_selection_splitter.SetCurrentChannel(drawList, 1);
     }
 
 	if (style.fragmentGapTop > 0.0f)
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * style.fragmentGapTop));
+	// The margin of the fold arrows, at the left of the content: the document's, else this render's own
+	const bool ownMargin = foldableHeadings && !document;
+	const float em = get_font().size > 0.f ? get_font().size : ImGui::GetFontSize();  // the regular text's size
+	m_fold_margin = document ? document->foldMargin : (ownMargin ? em * 1.5f : 0.f);
+	m_fold_margin_left = document ? document->foldMarginLeft : ImGui::GetCursorScreenPos().x;
+	if (ownMargin)
+		ImGui::Indent(m_fold_margin);
+	load_document_fold();
 	int result = md_parse(str, (MD_SIZE)(str_end - str), &m_md, this);
+	save_document_fold();
+	if (ownMargin)
+		ImGui::Unindent(m_fold_margin);
+	const int fragmentIndex = document ? document->fragmentCount++ : -1;
+	if (!document)
+		resolve_anchor(selectionId);
+	else if (selectableText && document->selectFragmentIndex == fragmentIndex)  // the find bar closed on a match of it
+		select_range(selectionId, document->selectBegin, document->selectEnd);
 
     if (selectableText)
         update_selection(selectionId);
-    if (drawSelection) {
+    if (drawSelection || drawSearch) {
         m_selection_splitter.SetCurrentChannel(drawList, 0);
-        draw_selection();
+        if (drawSearch)
+            search_fragment(fragmentIndex);
+        if (drawSelection)
+            draw_selection();
         m_selection_splitter.Merge(drawList);
     }
 	if (style.fragmentGapBottom < 0.0f)
@@ -1870,6 +2295,11 @@ void Renderer::draw_loading_spinner()
 	ImGui::Dummy(ImVec2(size, size));
 }
 
+bool Renderer::tap_opens_url() const
+{
+	return false;
+}
+
 void Renderer::open_url() const
 {
 	//Example:
@@ -1900,6 +2330,12 @@ void Renderer::record_run(const char* str, const char* str_end, const std::strin
 	TextRun run;
 	run.min = ImGui::GetItemRectMin();
 	run.max = ImGui::GetItemRectMax();
+	if (m_run_line_height > 0.0f) {  // the line's band; a run taller than the line (large code) keeps its height
+		const float top = m_run_line_top, bottom = m_run_line_top + m_run_line_height;
+		const bool fits = run.max.y - run.min.y <= m_run_line_height;
+		run.min.y = fits ? top : ImMin(run.min.y, top);
+		run.max.y = fits ? bottom : ImMax(run.max.y, bottom);
+	}
 	run.font = ImGui::GetFont();
 	run.fontSize = ImGui::GetFontSize();
 	run.block = m_block_number;
@@ -1914,6 +2350,8 @@ void Renderer::record_run(const char* str, const char* str_end, const std::strin
 		if (run.replacement.empty() && str != nullptr)
 			run.replacement.assign(str, str_end);
 	}
+	if (m_hlevel > 0 && m_heading_top < 0.f)  // the first text of a heading: its top
+		m_heading_top = run.min.y - ImGui::GetWindowPos().y + ImGui::GetScrollY();
 	m_runs.push_back(std::move(run));
 }
 
@@ -2013,6 +2451,15 @@ void Renderer::select_at(ImGuiID fragmentId, size_t offset, int clicks)
 	m_selection_focus = e;
 }
 
+void Renderer::select_range(ImGuiID fragmentId, size_t b, size_t e)
+{
+	m_selection_fragment = fragmentId;
+	m_selection_text_hash = ImHashStr(m_fragment_begin, (size_t)(m_fragment_end - m_fragment_begin));
+	m_selection_anchor = b;
+	m_selection_focus = e;
+	m_selection_by_unit = false;
+}
+
 void Renderer::select_all(ImGuiID fragmentId)
 {
 	m_selection_fragment = fragmentId;
@@ -2039,33 +2486,50 @@ std::string Renderer::selected_markdown() const
 
 // The selected parts of the runs; between two runs of a block, a space where the text between them is blank (a
 // wrapped line) and nothing where it is markup (**, ](url)); a newline between two blocks
-std::string Renderer::selected_text() const
+void Renderer::visible_text(size_t b, size_t e, std::string& out,
+                            std::vector<std::pair<size_t, size_t>>* sourceOffsets) const
 {
-	size_t b = ImMin(m_selection_anchor, m_selection_focus);
-	size_t e = ImMax(m_selection_anchor, m_selection_focus);
-	std::string out;
+	auto separator = [&](const char* text, size_t at) {
+		out += text;
+		if (sourceOffsets)
+			sourceOffsets->emplace_back(at, at);
+	};
 	const TextRun* previous = nullptr;
 	for (const TextRun& run : m_runs) {
 		if (run.end <= b || run.begin >= e)
 			continue;
+		size_t from = ImMax(b, run.begin), to = ImMin(e, run.end);
 		std::string piece = !run.replacement.empty()
 			? run.replacement
-			: std::string(m_fragment_begin + ImMax(b, run.begin), m_fragment_begin + ImMin(e, run.end));
+			: std::string(m_fragment_begin + from, m_fragment_begin + to);
 		if (previous != nullptr) {
 			if (run.block != previous->block)
-				out += "\n";
+				separator("\n", previous->end);
 			else if (run.begin > previous->end && !out.empty() && out.back() != ' ' && out.back() != '\n'
 			         && !piece.empty() && piece[0] != ' ') {
 				bool blank = true;
 				for (size_t i = previous->end; i < run.begin && blank; ++i)
 					blank = m_fragment_begin[i] == ' ' || m_fragment_begin[i] == '\t' || m_fragment_begin[i] == '\n';
 				if (blank)
-					out += " ";
+					separator(" ", previous->end);
 			}
 		}
 		out += piece;
+		if (sourceOffsets) {
+			if (!run.replacement.empty())
+				sourceOffsets->insert(sourceOffsets->end(), piece.size(), std::make_pair(run.begin, run.end));
+			else
+				for (size_t i = from; i < to; ++i)
+					sourceOffsets->emplace_back(i, i + 1);
+		}
 		previous = &run;
 	}
+}
+
+std::string Renderer::selected_text() const
+{
+	std::string out;
+	visible_text(ImMin(m_selection_anchor, m_selection_focus), ImMax(m_selection_anchor, m_selection_focus), out);
 	return out;
 }
 
@@ -2140,7 +2604,8 @@ void Renderer::update_selection(ImGuiID fragmentId)
 	show_selection_menu(fragmentId);
 }
 
-// The menu of a right click: Copy, Copy as Markdown, Select All, and Copy Link over a link
+// The menu of a right click: Copy, Copy as Markdown, Select All, Copy Link over a link, Fold All and Unfold All,
+// then the application's items
 void Renderer::show_selection_menu(ImGuiID fragmentId)
 {
 	if (!ImGui::BeginPopup("##rich_md_selection_menu"))
@@ -2160,28 +2625,223 @@ void Renderer::show_selection_menu(ImGuiID fragmentId)
 	ImGui::Separator();
 	if (ImGui::MenuItem("Select All", (modifier + "A").c_str()))
 		select_all(fragmentId);
+	// The folds of the document, or of this render
+	bool foldable = document != nullptr && foldableHeadings;
+	for (ImGuiID id : m_heading_folds)
+		foldable = foldable || id != 0;
+	if (foldable) {
+		ImGui::Separator();
+		if (ImGui::MenuItem("Fold All"))
+			fold_all(true);
+		if (ImGui::MenuItem("Unfold All"))
+			fold_all(false);
+	}
+	context_menu();
 	ImGui::EndPopup();
 }
 
 // The highlight of the selected parts of the runs
-void Renderer::draw_selection() const
+void Renderer::range_rects(size_t b, size_t e, std::vector<ImRect>& out) const
 {
-	size_t b = ImMin(m_selection_anchor, m_selection_focus);
-	size_t e = ImMax(m_selection_anchor, m_selection_focus);
-	ImDrawList* drawList = ImGui::GetWindowDrawList();
-	ImU32 color = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
 	for (const TextRun& run : m_runs) {
 		if (run.end <= b || run.begin >= e)
 			continue;
 		float x0 = run.min.x, x1 = run.max.x;
-		if (run.replacement.empty()) {
+		if (run.replacement.empty()) {  // a run with a replacement (a formula) is whole
 			const char* text = m_fragment_begin + run.begin;
 			if (b > run.begin)
 				x0 += run.font->CalcTextSizeA(run.fontSize, FLT_MAX, 0.0f, text, m_fragment_begin + b).x;
 			if (e < run.end)
 				x1 = run.min.x + run.font->CalcTextSizeA(run.fontSize, FLT_MAX, 0.0f, text, m_fragment_begin + e).x;
 		}
-		drawList->AddRectFilled(ImVec2(x0, run.min.y), ImVec2(x1, run.max.y), color);
+		out.emplace_back(ImVec2(x0, run.min.y), ImVec2(x1, run.max.y));
+	}
+}
+
+void Renderer::draw_selection() const
+{
+	std::vector<ImRect> rects;
+	range_rects(ImMin(m_selection_anchor, m_selection_focus), ImMax(m_selection_anchor, m_selection_focus), rects);
+	ImDrawList* drawList = ImGui::GetWindowDrawList();
+	ImU32 color = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
+	for (const ImRect& r : rects)
+		drawList->AddRectFilled(r.Min, r.Max, color);
+}
+
+// The context of a match, for the lists of matches: a few words on each side, on its line, "..." where it is cut
+static constexpr size_t kContextBytes = 40;
+static std::string context_before(const std::string& text, size_t at)
+{
+	size_t start = at > kContextBytes ? at - kContextBytes : 0;
+	for (size_t i = start; i < at; ++i)
+		if (text[i] == '\n')
+			start = i + 1;
+	bool cut = start > 0 && text[start - 1] != '\n';
+	while (start < at && ((unsigned char)text[start] & 0xC0) == 0x80)
+		++start;
+	if (cut) {
+		size_t space = text.find(' ', start);
+		if (space != std::string::npos && space < at)
+			start = space + 1;
+	}
+	return (cut ? "..." : "") + text.substr(start, at - start);
+}
+static std::string context_after(const std::string& text, size_t at)
+{
+	size_t end = ImMin(text.size(), at + kContextBytes);
+	size_t newline = text.find('\n', at);
+	if (newline != std::string::npos && newline < end)
+		end = newline;
+	bool cut = end < text.size() && text[end] != '\n';
+	while (end > at && end < text.size() && ((unsigned char)text[end] & 0xC0) == 0x80)
+		--end;
+	if (cut) {
+		size_t space = text.rfind(' ', end);
+		if (space != std::string::npos && space > at)
+			end = space;
+	}
+	return text.substr(at, end - at) + (cut ? "..." : "");
+}
+
+void Renderer::search_fragment(int fragmentIndex)
+{
+	DocumentRenders& d = *document;
+	std::string text;
+	std::vector<std::pair<size_t, size_t>> sources;
+	visible_text(0, (size_t)-1, text, &sources);
+	ImDrawList* drawList = ImGui::GetWindowDrawList();
+	const float toContent = ImGui::GetScrollY() - ImGui::GetWindowPos().y;  // a screen y to the content's coordinates
+	const ImU32 matchColor = ImGui::GetColorU32(style.searchMatch);
+	const ImU32 currentColor = ImGui::GetColorU32(style.searchMatchCurrent);
+	std::vector<ImRect> rects;
+	std::vector<DocumentMatch> matches;
+	for (const TextMatch& found : FindMatches(text, d.query, d.searchOptions)) {
+		DocumentMatch match;
+		match.fragmentIndex = fragmentIndex;
+		match.begin = sources[found.begin].first;
+		match.end = sources[found.end - 1].second;
+		if (!matches.empty() && matches.back().begin == match.begin && matches.back().end == match.end)
+			continue;  // a formula is one match, highlighted whole, however many times its source has the query
+		rects.clear();
+		range_rects(match.begin, match.end, rects);
+		if (rects.empty())
+			continue;  // only the blank between two runs
+		match.y = rects.front().Min.y + toContent;
+		match.bottom = rects.back().Max.y + toContent;
+		match.before = context_before(text, found.begin);
+		match.text = text.substr(found.begin, found.end - found.begin);
+		match.after = context_after(text, found.end);
+		bool current = fragmentIndex == d.currentFragmentIndex && match.begin == d.currentBegin;
+		if (current || d.highlightAll)
+			for (const ImRect& r : rects)
+				if (ImGui::IsRectVisible(r.Min, r.Max))
+					drawList->AddRectFilled(r.Min, r.Max, current ? currentColor : matchColor);
+		matches.push_back(std::move(match));
+	}
+	for (const HiddenText& hidden : m_hidden_texts)
+		for (const TextMatch& found : FindMatches(hidden.text, d.query, d.searchOptions)) {
+			DocumentMatch match;
+			match.fragmentIndex = fragmentIndex;
+			match.begin = hidden.sources[found.begin];
+			match.end = hidden.sources[found.end - 1] + 1;
+			match.y = hidden.y;
+			match.bottom = hidden.bottom;
+			match.before = context_before(hidden.text, found.begin);
+			match.text = hidden.text.substr(found.begin, found.end - found.begin);
+			match.after = context_after(hidden.text, found.end);
+			match.details = hidden.details;
+			match.inRuns = false;
+			matches.push_back(std::move(match));
+		}
+	matches.insert(matches.end(), m_code_block_matches.begin(), m_code_block_matches.end());
+	std::stable_sort(matches.begin(), matches.end(),
+	                 [](const DocumentMatch& a, const DocumentMatch& b) { return a.begin < b.begin; });
+	d.matches.insert(d.matches.end(), std::make_move_iterator(matches.begin()), std::make_move_iterator(matches.end()));
+}
+
+// The text of a collapsed section, gathered for the search: a space between two chunks where the source between them is
+// blank (a line break), nothing where it is markup
+void Renderer::add_hidden_text(const char* str, const char* str_end, const std::string* decoded)
+{
+	if (str < m_fragment_begin || str_end > m_fragment_end || str >= str_end)
+		return;  // not from the fragment's text
+	if (m_hidden_texts.empty() || m_hidden_texts.back().details != m_hidden_id) {
+		HiddenText hidden;
+		hidden.details = m_hidden_id;
+		hidden.y = m_hidden_y;
+		hidden.bottom = m_hidden_bottom;
+		m_hidden_texts.push_back(std::move(hidden));
+	}
+	HiddenText& hidden = m_hidden_texts.back();
+	const size_t begin = (size_t)(str - m_fragment_begin), end = (size_t)(str_end - m_fragment_begin);
+	if (!hidden.sources.empty()) {
+		const size_t previous = hidden.sources.back() + 1;
+		bool blank = begin > previous;
+		for (size_t i = previous; i < begin && blank; ++i)
+			blank = is_blank(m_fragment_begin[i]);
+		if (blank) {
+			hidden.text += ' ';
+			hidden.sources.push_back(previous);
+		}
+	}
+	if (decoded) {  // an entity: its characters stand for the whole of it
+		hidden.text += *decoded;
+		for (size_t i = 0; i < decoded->size(); ++i)
+			hidden.sources.push_back(i + 1 == decoded->size() ? end - 1 : begin);
+		return;
+	}
+	hidden.text.append(str, str_end);
+	for (size_t i = begin; i < end; ++i)
+		hidden.sources.push_back(i);
+}
+
+// The offset in the fragment's text of a byte of the code block
+size_t Renderer::code_block_source(size_t offset) const
+{
+	size_t source = 0;
+	for (const auto& [code, fragment] : m_code_block_sources)
+		if (code <= offset)
+			source = fragment + (offset - code);
+	return source;
+}
+
+std::vector<CodeBlockMatch> Renderer::code_block_matches(const std::string& code) const
+{
+	std::vector<CodeBlockMatch> matches;
+	if (!document || document->query.empty())
+		return matches;
+	const int fragmentIndex = document->fragmentCount;  // this fragment's, counted at its end
+	for (const TextMatch& found : FindMatches(code, document->query, document->searchOptions)) {
+		CodeBlockMatch match;
+		match.begin = found.begin;
+		match.end = found.end;
+		bool current = fragmentIndex == document->currentFragmentIndex
+		               && code_block_source(found.begin) == document->currentBegin;
+		match.current = current;
+		if (current || document->highlightAll)
+			match.color = ImGui::GetColorU32(current ? style.searchMatchCurrent : style.searchMatch);
+		matches.push_back(match);
+	}
+	return matches;
+}
+
+void Renderer::add_code_block_matches(const std::string& code, const std::vector<CodeBlockMatch>& matches,
+                                      const std::vector<ImRect>& rects, float blockTop)
+{
+	const float toContent = ImGui::GetScrollY() - ImGui::GetWindowPos().y;
+	for (size_t i = 0; i < matches.size(); ++i) {
+		DocumentMatch match;
+		match.fragmentIndex = document->fragmentCount;
+		match.begin = code_block_source(matches[i].begin);
+		match.end = code_block_source(matches[i].end - 1) + 1;
+		const bool known = i < rects.size();
+		match.y = (known ? rects[i].Min.y : blockTop) + toContent;
+		match.bottom = (known ? rects[i].Max.y : blockTop + ImGui::GetTextLineHeight()) + toContent;
+		match.before = context_before(code, matches[i].begin);
+		match.text = code.substr(matches[i].begin, matches[i].end - matches[i].begin);
+		match.after = context_after(code, matches[i].end);
+		match.inRuns = false;
+		m_code_block_matches.push_back(std::move(match));
 	}
 }
 

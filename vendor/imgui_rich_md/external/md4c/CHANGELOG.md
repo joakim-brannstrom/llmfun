@@ -2,26 +2,238 @@
 # MD4C Change Log
 
 
-## Next Version (Work in Progress)
+## Next Version
+
+Changes:
+
+  * [#441](https://github.com/mity/md4c/pull/441),
+    [#442](https://github.com/mity/md4c/pull/442):
+    Optimization of the hottest loop brings some speed-up, especially on
+    platforms with SIMD-optimized `memchr()` implementation.
+
+    Thanks to [Daniel Perez Alvarez](https://github.com/unindented) for
+    coming with the idea and help with testing.
+
+  * [#449](https://github.com/mity/md4c/pull/449),
+    [#452](https://github.com/mity/md4c/pull/452):
+    Permissive URL autolinks (`MD_FLAG_PERMISSIVEURLAUTOLINKS` flags) now
+    accept single-component hostname, optional port number and rules for
+    the rest of the URL has been somewhat relaxed to recognized even URLs
+    with punctuation in their path, fragment and query parts.
+
+    Contributed by [Gregory Moskaliuk](https://github.com/hryhoriiK97)
+    and [Emanuel Schorsch](https://github.com/emschorsch).
 
 Fixes:
 
- - [#236](https://github.com/mity/md4c/issues/236):
+  * [#247](https://github.com/mity/md4c/issues/247),
+    [#300](https://github.com/mity/md4c/issues/300):
+    Preserve tabs inside a verbatim blocks (code, raw HTML).
+
+    (Note: If a tab is partly "outside" and partly "inside" if the block
+    indentation, the "inside" part still gets replaced by spaces.)
+
+    Thanks to [fhgffy](https://github.com/fhgffy) for this.
+
+  * [#367](https://github.com/mity/md4c/issues/367):
+    Fix complicated bracket pairing across link destinations.
+
+    Big thanks to [hengweiyv](https://github.com/hengweiyv) for cracking this
+    hard nut.
+
+  * [#435](https://github.com/mity/md4c/issues/435):
+    Lower-case `<![cdata` does not make a valid HTML block starting condition.
+
+
+## Version 0.6.0
+
+New Features:
+
+  * Add blank line preservation, enabled with the flag
+    `MD_FLAG_PRESERVEBLANKLINES`.
+
+    Normally any run of blank lines separating two blocks is collapsed into a
+    single block boundary. With the flag, each run is instead reported as a
+    block `MD_BLOCK_BLANK` whose detail (`MD_BLOCK_BLANK_DETAIL`) holds the
+    number of blank lines. This is a deviation from CommonMark, intended for
+    WYSIWYG-like applications which need to reproduce the vertical spacing of
+    the source.
+
+  * Add highlight span extension, enabled with the flag `MD_FLAG_HIGHLIGHT`.
+
+    Syntax example:
+    ```
+    ==highlighted text==
+    ```
+
+    The HTML renderer outputs `<mark>`.
+
+    Contributed by [Gregory Moskaliuk](https://github.com/hryhoriiK97).
+
+  * Add GFM-like footnote extension, enabled with the flag `MD_FLAG_FOOTNOTES`.
+
+    Syntax example:
+    ```
+    Here is a simple footnote[^1]. With some additional text after it.
+
+    [^1]: My reference.
+    ```
+
+    Contributed by [Gregory Moskaliuk](https://github.com/hryhoriiK97).
+
+  * Add extension recognizing GFM-like admonitions, as e.g.
+
+    ```
+    > [!IMPORTANT]
+    > Text of an important note.
+    ```
+
+    The flag `MD_FLAG_ADMONITIONS` enables this extension.
+
+  * Add extension recognizing superscripts and subscripts with `^superscript^`
+    and `~subscript~` syntax respectively. Flags `MD_FLAG_SUPERSCRIPTS` and
+    `MD_FLAG_SUBSCRIPTS` enable these extensions.
+
+    Note that if both `MD_FLAG_SUBSCRIPTS` and `MD_FLAG_STRIKETHROUGH` are
+    enabled, strike-through requires double tildes: `~~strike-through~~`.
+
+    Contributed by [Gregory Moskaliuk](https://github.com/hryhoriiK97).
+
+  * Add extension recognizing spoilers with `||hidden text||` syntax. This
+    follows syntax used by Telegram and Discord Markdown implementations.
+    It needs to be explicitly enabled with `MD_FLAG_SPOILERS`. (Note though that
+    the HTML renderer outputs them verbatim in a custom `<x-spoiler>` tag.)
+
+    Contributed by [Gregory Moskaliuk](https://github.com/hryhoriiK97).
+
+Changes:
+
+  * Permissive autolinks (`MD_FLAG_PERMISSIVExxxAUTOLINKS` flags) have been
+    improved in several ways:
+     - some more links with non-alphanumeric characters are now recognized,
+     - e-mails with explicit `mailto:` prefix are now recognized,
+     - `xmpp:` links are now recognized.
+
+    However please note this will always be a subject of painful search for
+    reasonable trade-off between recognizing more obscure URLs versus opening
+    gates to potential false positives.
+
+    We generally recommend to use standard autolinks as defined by
+    [CommonMark specification](https://spec.commonmark.org/0.31.2/#autolinks)
+    (i.e. enclosed between `<` and `>`), especially for links containing more
+    obscure combinations of non-alphanumeric characters.
+
+  * Better detection (and suppression) of too sparse tables, which would
+    otherwise generate too disproportionately large output.
+    (See [#345](https://github.com/mity/md4c/pull/345) for more information.)
+
+  * For the sake completeness, we've made our Unicode-specific code compliant
+    to Unicode 18.0, again.
+
+    Explanation: By mistake we added into MD4C version 0.5.3 support for the
+    Unicode standard based on pre-release version of it (probably 18.0.0 alfa).
+    This has now been amended and our Unicode data tables re-generated with the
+    correct final official version 18.0.0 of the standard. (Resulting in
+    exactly the same tables, so strictly speaking this is a non-change.)
+
+Fixes:
+
+  * [#325](https://github.com/mity/md4c/pull/325):
+    The HTML renderer now replaces UTF-16 surrogate codepoints, which should
+    not appear in the valid UTF-8 input, with the replacement character U+FFFD
+    (as it was already doing for invalid codepoints above U+10FFFF).
+
+  * [#328](https://github.com/mity/md4c/issues/328),
+    [#338](https://github.com/mity/md4c/issues/338):
+    Fix several bugs of Windows Unicode builds of the parser (i.e. when built
+    with `-DMD4C_USE_UTF16`).
+
+  * [#330](https://github.com/mity/md4c/pull/330):
+    The `md2html` utility collects the generated HTML into an in-memory growing
+    buffer and the respective code was not checking whether the size of the
+    buffer doesn't overflow.
+
+    This may have security implications for applications which use `md2html`
+    utility rather than call directly the md4c-html library and which pass the
+    utility a multi-gigabyte input to process.
+
+  * [#368](https://github.com/mity/md4c/pull/368):
+    Fix check that the standard CommonMark URI autolink's scheme must begin with
+    an alpha-numerical character, not any ASCII character.
+
+  * [#398](https://github.com/mity/md4c/pull/398),
+    [#399](https://github.com/mity/md4c/pull/399),
+    [#400](https://github.com/mity/md4c/pull/400):
+    Fix multiple memory management errors in error paths.
+
+    Big thanks especially to [Ilia Alshanetsky](https://github.com/iliaal) for
+    detecting and fixing all of these.
+
+  * [#413](https://github.com/mity/md4c/issues/413):
+    Fix a case of incorrect ending of a list.
+
+  * [#414](https://github.com/mity/md4c/issues/414):
+    Fix thematic break detection just after link reference definition.
+
+
+## Version 0.5.3
+
+Changes:
+
+  * Avoid repeated prefix `language-` in code block language specification if
+    the input already explicitly includes the prefix.
+
+    Contributed by [Zach Newton](https://github.com/znewt99).
+
+  * Permissive autolink extensions (`MD_FLAG_PERMISSIVExxxAUTOLINKS`) are now
+    tiny bit more permissive, allowing `+` and `-` characters to be anywhere
+    in the path portion of the URL. This also improves compatibility with GFM.
+
+  * Make Unicode-specific code compliant to Unicode 18.0.0.
+
+Fixes:
+
+ * [#236](https://github.com/mity/md4c/issues/236):
    Fix quadratic time behavior caused by one-by-one walking over block lines
    instead of calling `md_lookup_line()`.
 
- - [#238](https://github.com/mity/md4c/issues/238):
+ * [#238](https://github.com/mity/md4c/issues/238):
    Fix quadratic time and output size behavior caused by malicious misuse of
    link reference definitions.
 
- - [#242](https://github.com/mity/md4c/issues/242):
+ * [#242](https://github.com/mity/md4c/issues/242):
    The strike-through extension (with flag `MD_FLAG_STRIKETHROUGH`) now follows
    same logic as other emphasis spans in respect to punctuation character and
    word boundaries.
 
- - [#248](https://github.com/mity/md4c/issues/248):
+ * [#248](https://github.com/mity/md4c/issues/248):
    Fix handling tab when removing trailing whitespace, especially in connection
    with ATX headers.
+
+ * [#266](https://github.com/mity/md4c/issues/266):
+   We now correctly abort the parser when a callback returns non-zero.
+   (Previously it worked correctly only for negative values, values greater
+   than zero were causing strange and inconsistent behavior.)
+
+ * [#271](https://github.com/mity/md4c/issues/271):
+   Fix handling a code span whose closer is on the next line and yet another
+   text follows. In the case we erroneously outputted the closer code span mark
+   as part of the text.
+
+ * [#275](https://github.com/mity/md4c/issues/275):
+   Fix `md_decode_utf16le_before__()`. (Only affected MD4C builds built with
+   `-MD4C_USE_UTF16` on Windows.)
+
+ * [#278](https://github.com/mity/md4c/issues/278),
+   [#294](https://github.com/mity/md4c/issues/294):
+   Do not try to interpret characters in a link URL as Markdown syntax
+   characters.
+
+ * [#292](https://github.com/mity/md4c/issues/292):
+   Fix detection of closing code block fence if it has a trailing tabulator.
+
+ * [#299](https://github.com/mity/md4c/issues/299):
+   Fix invalid `free()` in an error path.
 
 
 ## Version 0.5.2
@@ -46,11 +258,11 @@ Changes:
 
 Fixes:
 
- - [#230](https://github.com/mity/md4c/issues/230):
+ * [#230](https://github.com/mity/md4c/issues/230):
    The fix [#223](https://github.com/mity/md4c/issues/223) in 0.5.1 release
    was incomplete and one corner case remained unfixed. This is now addressed.
 
- - [#231](https://github.com/mity/md4c/issues/231):
+ * [#231](https://github.com/mity/md4c/issues/231):
    `md2html --full-html` now emits `<meta charset="UTF-8">` in the HTML header.
 
 

@@ -1,1 +1,1 @@
-git@github.com:pthom/imgui_rich_md.git 4f27c132509acfe3cdcb65e7f0e79d3d85ba6a71
+git@github.com:pthom/imgui_rich_md.git 31dbc474b795d19ea1f248fe2c3d9d5e13c8ce36

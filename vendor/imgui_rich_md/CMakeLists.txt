@@ -5,7 +5,7 @@
 # backends, either the targets (`imgui_color_text_edit`, `freetype`) or the directories below.
 # Standalone (this file as the top-level project): the examples fetch Dear ImGui themselves.
 cmake_minimum_required(VERSION 3.20)
-project(imgui_rich_md LANGUAGES C CXX)
+project(imgui_rich_md VERSION 1.0.0 LANGUAGES C CXX)  # keep in sync with IMGUI_RICHMD_VERSION in rich_md.h
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_richmd_standalone ON)
@@ -41,16 +41,25 @@ endif()
 set(_richmd_dir ${CMAKE_CURRENT_LIST_DIR}/imgui_rich_md)
 set(_md4c_dir ${CMAKE_CURRENT_LIST_DIR}/external/md4c/src)
 if(NOT EXISTS ${_md4c_dir}/md4c.c)
-    message(FATAL_ERROR "imgui_rich_md: md4c is missing (git submodule update --init external/md4c)")
+    # A source archive (GitHub's zip, a packager's tarball) has no submodules: md4c is fetched, at the submodule's commit
+    message(STATUS "imgui_rich_md: external/md4c is empty: fetching md4c")
+    include(FetchContent)
+    FetchContent_Declare(imgui_richmd_md4c GIT_REPOSITORY https://github.com/mity/md4c.git
+        GIT_TAG f9e5eb232b95b737373ae706648cb75bd259ed1a  # keep in sync with the submodule external/md4c
+        SOURCE_SUBDIR no_cmake)  # its sources only: not its own CMakeLists
+    FetchContent_MakeAvailable(imgui_richmd_md4c)
+    set(_md4c_dir ${imgui_richmd_md4c_SOURCE_DIR}/src)
 endif()
 
 add_library(imgui_rich_md STATIC
     ${_md4c_dir}/md4c.c ${_md4c_dir}/md4c.h
+    ${_md4c_dir}/entity.c ${_md4c_dir}/entity.h  # the named entities
     ${_richmd_dir}/rich_md.cpp ${_richmd_dir}/rich_md.h
     ${_richmd_dir}/narrative_programming.cpp ${_richmd_dir}/narrative_programming.h
     ${_richmd_dir}/rich_md_host.h
     ${_richmd_dir}/internal/rich_md_renderer.cpp ${_richmd_dir}/internal/rich_md_renderer.h
     ${_richmd_dir}/internal/rich_md_internal.h
+    ${_richmd_dir}/internal/rich_md_search.cpp ${_richmd_dir}/internal/rich_md_search.h
 )
 add_library(RichMd::RichMd ALIAS imgui_rich_md)
 target_compile_features(imgui_rich_md PUBLIC cxx_std_17)
@@ -81,6 +90,7 @@ if(IMGUI_RICHMD_WITH_CODE_EDITOR)
         endif()
         file(GLOB _cte_sources ${IMGUI_RICHMD_COLOR_TEXT_EDIT_DIR}/*.cpp)
         add_library(imgui_color_text_edit STATIC ${_cte_sources})
+        target_compile_features(imgui_color_text_edit PUBLIC cxx_std_17)  # ImGuiColorTextEdit needs C++17
         target_include_directories(imgui_color_text_edit PUBLIC ${IMGUI_RICHMD_COLOR_TEXT_EDIT_DIR}/..)
         target_link_libraries(imgui_color_text_edit PUBLIC imgui)
     endif()
@@ -185,8 +195,9 @@ if(IMGUI_RICHMD_EMBED_ASSETS)
     target_compile_definitions(imgui_rich_md PUBLIC IMGUI_RICHMD_EMBED_ASSETS)
 endif()
 
-# --- install (headers under include/imgui_rich_md, targets exported by the parent or here)
-if(_richmd_standalone OR IMGUI_RICHMD_INSTALL)
+# --- install (headers under include/imgui_rich_md, for a parent's package, e.g. Dear ImGui Bundle's; the parent
+# exports the targets). Standalone, no package yet: use FetchContent or add_subdirectory.
+if(IMGUI_RICHMD_INSTALL)
     install(FILES ${_richmd_dir}/rich_md.h ${_richmd_dir}/rich_md_host.h ${_richmd_dir}/narrative_programming.h
             DESTINATION include/imgui_rich_md)
     if(IMGUI_RICHMD_WITH_CODE_EDITOR)

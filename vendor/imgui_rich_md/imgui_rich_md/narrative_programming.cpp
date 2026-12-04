@@ -14,6 +14,7 @@ namespace RichMd
 namespace
 {
     constexpr int kMaxDepth = 8;
+    constexpr size_t kMaxTranscludedBytes = 8 * 1024 * 1024;  // of one text's transclusions: a file embedded 10,000 times
     constexpr size_t npos = std::string::npos;
 
     std::string Trim(const std::string& s)
@@ -129,6 +130,20 @@ namespace
         return (!path.empty() && (path[0] == '/' || path[0] == '\\')) || (path.size() > 1 && path[1] == ':');
     }
 
+    // A document names only files beside it or below it: a markdown editor opens documents from anyone, and
+    // ![[/Users/x/.ssh/config]] would show that file. `file` is normalized; `root` is the folder the embeds may
+    // reach, normalized, with its trailing slash: the first document's by default (a transcluded file may name its
+    // own siblings: they are below it too), "" for a text from no file (relative paths, below the assets), "/" for
+    // any file (a caller that trusts the text).
+    bool IsConfined(const std::string& file, const std::string& root)
+    {
+        if (root == "/")
+            return true;
+        if (file.empty() || file == ".." || file.rfind("../", 0) == 0)
+            return false;
+        return root.empty() ? !IsAbsolute(file) : file.rfind(root, 0) == 0;
+    }
+
     // "a/b/../c/./d" -> "a/c/d", lexically (a leading ".." stays); the separators become '/'
     std::string NormalizePath(std::string path)
     {
@@ -148,6 +163,31 @@ namespace
             r += (i ? "/" : "") + parts[i];
         return r;
     }
+
+    // Follows the fenced code blocks of markdown lines: Update() is true for a fence line or a line inside a fence
+    struct FenceTracker
+    {
+        char fenceChar = 0;
+        size_t fenceLength = 0;
+
+        bool Update(const std::string& line)
+        {
+            std::string t = Trim(line);
+            char c = t.empty() ? 0 : t[0];
+            size_t n = (c == '`' || c == '~') ? std::min(t.size(), t.find_first_not_of(c)) : 0;
+            if (fenceChar == 0)
+            {
+                if (n < 3)
+                    return false;
+                fenceChar = c;
+                fenceLength = n;
+                return true;
+            }
+            if (c == fenceChar && n >= fenceLength && IsBlank(t.substr(n)))
+                fenceChar = 0;
+            return true;
+        }
+    };
 
     // Annotations
     // -----------
@@ -253,6 +293,8 @@ namespace
         int proseSection = -1;              // a section whose prose (in line comments) is open
         std::vector<std::string> prose;     // its lines, comment tokens removed
         int redundantEndmd = -1;            // a section closed by the ::endcode just above: an ::endmd may follow
+        FenceTracker proseFence;            // the fenced code blocks of that prose
+        size_t proseFenceLine = 0;          // the line of the fence that opened the current one
 
         Parser(const std::string& file_, Syntax syntax_) : file(file_), syntax(syntax_) {}
 
@@ -284,6 +326,23 @@ namespace
             Dedent(lines);
             TrimBlankLines(lines);
             section.prose = std::move(lines);
+        }
+
+        // A line of prose inside a fenced code block, or a fence: prose, never a directive (the prose can show a
+        // sample of annotations). `fenceLine` gets the line of an opening fence.
+        static bool InFence(FenceTracker& fence, size_t& fenceLine, size_t i, const std::string& text)
+        {
+            const bool wasOpen = fence.fenceChar != 0;
+            if (!fence.Update(text))
+                return false;
+            if (!wasOpen)
+                fenceLine = i;
+            return true;
+        }
+
+        bool UnclosedFence(size_t fenceLine, const std::string& name)
+        {
+            return Fail(fenceLine, "::md " + name + ": this fenced code block of its prose is not closed");
         }
 
         // `line` is the line of the ::code; the region starts at `begin`
@@ -329,14 +388,16 @@ namespace
             int section = (int)r.sections.size() - 1;
             std::vector<std::string> lines;
             size_t codeLine = npos;
+            FenceTracker fence;
+            size_t fenceLine = 0;
             size_t j = i + 1;
             for (; j < r.lines.size(); ++j)
             {
                 size_t c = r.lines[j].find(closer);
                 std::string content = r.lines[j].substr(0, c);
-                if (codeLine == npos)
+                if (codeLine == npos && (c == npos || !IsBlank(content)))
                 {
-                    Directive d = ParseDirective(content);
+                    Directive d = InFence(fence, fenceLine, j, content) ? Directive{} : ParseDirective(content);
                     if (d.kind == DirectiveKind::Code && d.name.empty())
                     {
                         codeLine = j;
@@ -344,7 +405,7 @@ namespace
                     }
                     else if (d.kind != DirectiveKind::None)
                         return Fail(j, "only an unnamed ::code may appear in the prose of ::md " + name);
-                    else if (c == npos || !IsBlank(content))
+                    else
                         lines.push_back(content);
                 }
                 if (c != npos)
@@ -352,6 +413,8 @@ namespace
             }
             if (j == r.lines.size())
                 return Fail(i, "::md " + name + ": its string or block comment is not closed");
+            if (fence.fenceChar != 0)
+                return UnclosedFence(fenceLine, name);
             SetProse(r.sections[section], lines);
             i = j;
             return codeLine == npos || OpenRegion(codeLine, "", section, j + 1);
@@ -368,7 +431,16 @@ namespace
                 return true;
             }
             if (!LineCommentText(r.lines[i], syntax, text))
+            {
+                if (proseFence.fenceChar != 0)
+                    return UnclosedFence(proseFenceLine, name);
                 return Fail(i, "::md " + name + ": its prose is interrupted by source code (missing ::endmd or ::code?)");
+            }
+            if (InFence(proseFence, proseFenceLine, i, text))
+            {
+                prose.push_back(text);
+                return true;
+            }
             Directive d = ParseDirective(text);
             if (d.kind == DirectiveKind::None)
             {
@@ -412,6 +484,7 @@ namespace
                         return false;
                     proseSection = (int)r.sections.size() - 1;
                     prose.clear();
+                    proseFence = FenceTracker();
                     return true;
                 case DirectiveKind::Code:
                     return OpenRegion(i, d.name, -1, i + 1);
@@ -442,6 +515,8 @@ namespace
             for (size_t i = 0; i < r.lines.size(); ++i)
                 if (!Line(i))
                     return false;
+            if (proseSection >= 0 && proseFence.fenceChar != 0)
+                return UnclosedFence(proseFenceLine, r.sections[proseSection].name);
             if (proseSection >= 0)
                 return Fail(r.sections[proseSection].line, "::md " + r.sections[proseSection].name + " is not closed (missing ::endmd)");
             if (!openRegions.empty())
@@ -500,31 +575,6 @@ namespace
 
     // Markdown documents
     // ------------------
-
-    // Follows the fenced code blocks of markdown lines: Update() is true for a fence line or a line inside a fence
-    struct FenceTracker
-    {
-        char fenceChar = 0;
-        size_t fenceLength = 0;
-
-        bool Update(const std::string& line)
-        {
-            std::string t = Trim(line);
-            char c = t.empty() ? 0 : t[0];
-            size_t n = (c == '`' || c == '~') ? std::min(t.size(), t.find_first_not_of(c)) : 0;
-            if (fenceChar == 0)
-            {
-                if (n < 3)
-                    return false;
-                fenceChar = c;
-                fenceLength = n;
-                return true;
-            }
-            if (c == fenceChar && n >= fenceLength && IsBlank(t.substr(n)))
-                fenceChar = 0;
-            return true;
-        }
-    };
 
     struct Heading
     {
@@ -610,6 +660,8 @@ namespace
         const ReadTextFile& readFile;
         std::map<std::string, std::optional<std::string>> files;  // read once
         std::vector<std::string> visiting;                        // the transclusions being expanded ("file#target")
+        std::string root;                                         // the folder the embeds may reach (IsConfined)
+        size_t bytes = 0;                                         // transcluded so far, against kMaxTranscludedBytes
 
         const std::optional<std::string>& Read(const std::string& path)
         {
@@ -667,6 +719,8 @@ namespace
                 return error("transclusions nested too deeply");
             std::string file = path.empty() ? currentFile : (IsAbsolute(path) ? path : DirectoryOf(currentFile) + path);
             file = NormalizePath(file);
+            if (!IsConfined(file, root))
+                return error("a transclusion names a file beside or below the document only: " + file);
             std::string key = file + target.substr(path.size());
             if (std::find(visiting.begin(), visiting.end(), key) != visiting.end())
                 return error("transclusion cycle: " + key);
@@ -676,6 +730,9 @@ namespace
             visiting.push_back(key);
             std::string block = TranscludeFrom(file, SplitLines(*content), steps, codeSelector, line, depth);
             visiting.pop_back();
+            bytes += block.size();
+            if (bytes > kMaxTranscludedBytes)
+                return error("the transclusions of this text exceed 8 MB");
             return block;
         }
 
@@ -735,11 +792,13 @@ namespace
     };
 }  // namespace
 
-std::string ResolveTransclusions(const std::string& markdown, const ReadTextFile& readFile, const std::string& currentFile)
+std::string ResolveTransclusions(const std::string& markdown, const ReadTextFile& readFile, const std::string& currentFile,
+                                 const std::string& root)
 {
     if (markdown.find("![[") == std::string::npos)
         return markdown;
-    Resolver resolver{readFile, {}, {}};
+    std::string folder = NormalizePath(root.empty() ? DirectoryOf(currentFile) : root);
+    Resolver resolver{readFile, {}, {}, (folder.empty() || folder == "/") ? folder : folder + "/"};
     return resolver.Resolve(SplitLines(markdown), currentFile, 0);
 }
 

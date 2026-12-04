@@ -28,6 +28,65 @@ target_include_directories(imgui_rich_md_selection_test PRIVATE ${IMGUI_DIR}/bac
 target_link_libraries(imgui_rich_md_selection_test PRIVATE imgui_rich_md)
 add_test(NAME selection_test COMMAND imgui_rich_md_selection_test)
 
+# The headings test: the headings of a render, their slugs and their places
+add_executable(imgui_rich_md_headings_test ${CMAKE_CURRENT_LIST_DIR}/headings_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_headings_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_headings_test PRIVATE imgui_rich_md)
+add_test(NAME headings_test COMMAND imgui_rich_md_headings_test)
+
+# The fold test: the foldable headings, their arrows, what a fold hides
+add_executable(imgui_rich_md_fold_test ${CMAKE_CURRENT_LIST_DIR}/fold_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_fold_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_fold_test PRIVATE imgui_rich_md)
+add_test(NAME fold_test COMMAND imgui_rich_md_fold_test)
+
+# The document test: BeginDocument() / EndDocument(), the headings and the anchors shared by their renders
+add_executable(imgui_rich_md_document_test ${CMAKE_CURRENT_LIST_DIR}/document_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_document_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_document_test PRIVATE imgui_rich_md)
+add_test(NAME document_test COMMAND imgui_rich_md_document_test)
+
+# The scroll anchoring test: the block at the top of a document's view keeps its place when the content above it grows
+add_executable(imgui_rich_md_scroll_anchor_test ${CMAKE_CURRENT_LIST_DIR}/scroll_anchor_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_scroll_anchor_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_scroll_anchor_test PRIVATE imgui_rich_md)
+add_test(NAME scroll_anchor_test COMMAND imgui_rich_md_scroll_anchor_test)
+
+# The lists test: the blocks of a list item, each on its own line
+add_executable(imgui_rich_md_lists_test ${CMAKE_CURRENT_LIST_DIR}/lists_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_lists_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_lists_test PRIVATE imgui_rich_md)
+add_test(NAME lists_test COMMAND imgui_rich_md_lists_test)
+
+# The spans test: ~sub~, ^sup^ and ==mark==, each with its option; the unindent of code with tabs
+add_executable(imgui_rich_md_spans_test ${CMAKE_CURRENT_LIST_DIR}/spans_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_spans_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_spans_test PRIVATE imgui_rich_md)
+add_test(NAME spans_test COMMAND imgui_rich_md_spans_test)
+
+# The font scale test: the markdown follows a size pushed with ImGui::PushFont(NULL, size)
+add_executable(imgui_rich_md_font_scale_test ${CMAKE_CURRENT_LIST_DIR}/font_scale_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_font_scale_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_font_scale_test PRIVATE imgui_rich_md)
+add_test(NAME font_scale_test COMMAND imgui_rich_md_font_scale_test)
+
+# The wrap test: no word cut across two lines, at many widths
+add_executable(imgui_rich_md_wrap_test ${CMAKE_CURRENT_LIST_DIR}/wrap_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_wrap_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_wrap_test PRIVATE imgui_rich_md)
+add_test(NAME wrap_test COMMAND imgui_rich_md_wrap_test)
+
+# The folding text test: RenderFolding() folded and open
+add_executable(imgui_rich_md_folding_text_test ${CMAKE_CURRENT_LIST_DIR}/folding_text_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)
+target_include_directories(imgui_rich_md_folding_text_test PRIVATE ${IMGUI_DIR}/backends)
+target_link_libraries(imgui_rich_md_folding_text_test PRIVATE imgui_rich_md)
+add_test(NAME folding_text_test COMMAND imgui_rich_md_folding_text_test)
+
+# The search test: the matching of the search (no ImGui)
+add_executable(imgui_rich_md_search_test ${CMAKE_CURRENT_LIST_DIR}/search_test.cpp)
+target_link_libraries(imgui_rich_md_search_test PRIVATE imgui_rich_md)
+add_test(NAME search_test COMMAND imgui_rich_md_search_test)
+
 # The Mermaid test: the corpus of tests/mermaid, parsed, laid out and checked (the review page: tests/mermaid/mermaid_review.cpp)
 if(IMGUI_RICHMD_WITH_MERMAID)
     add_executable(imgui_rich_md_mermaid_test ${CMAKE_CURRENT_LIST_DIR}/mermaid/mermaid_test.cpp ${IMGUI_DIR}/backends/imgui_impl_null.cpp)

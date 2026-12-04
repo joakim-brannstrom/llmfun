@@ -1,4 +1,5 @@
-// imgui_rich_md tour: every feature of the library, each with its markdown source.
+// imgui_rich_md tour: every feature of the library, each with its markdown source, in a document (a table of contents,
+// a search, headings that fold).
 // Stock Dear ImGui + GLFW + OpenGL3, see common/app_glfw_gl3.h.
 #include "common/app_glfw_gl3.h"
 #include "imgui_rich_md/rich_md.h"
@@ -12,58 +13,55 @@ static std::vector<std::string> gHeadings;
 
 // The tour, in two literals (MSVC limits a single string literal to about 16 KB)
 static const char* kTour = R"md(
+# Markdown in Dear ImGui
 
-# imgui_rich_md tour
-
-`imgui_rich_md` renders markdown directly inside a Dear ImGui window: no browser,
-no HTML, no external renderer.
+`imgui_rich_md` draws markdown directly in a Dear ImGui window: no browser, no HTML engine, no external renderer.
+This page is a tour of what it renders, each feature with its source.
 
 > [!TIP]
-> Use this tour as a reference when writing markdown in your own application.
-> Expand the *"Show source"* sections to get copyable snippets.
+> The table of contents on the left lists the sections, and Ctrl+F (Cmd+F on macOS) searches the page. The arrow at
+> the left of a heading (under the mouse) folds its section; the "..." menu of the table of contents folds or unfolds
+> them all. Open *Show source* for a snippet to copy.
 
----
+## Text
 
-# Basics
-
-<details open>
-<summary>Text and typography</summary>
+### Styles
 
 All the usual inline styling works:
 
 - *emphasis*, **bold**, ***both***, ~~strikethrough~~, <u>underlined</u>
-- <mark>highlighted passages</mark> for things that need to stand out
-- Inline `code`, handy for tokens, flags, and short snippets
+- ==highlighted passages==, for what must stand out
+- inline `code`, for tokens, flags and short snippets
 
-HTML-like spans render natively too, no callbacks needed:
+HTML-like spans render natively too, with no callback:
 
-- Keyboard shortcuts read naturally: press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>, or <kbd>Cmd</kbd>+<kbd>K</kbd> on a Mac
-- Chemistry: H<sub>2</sub>O, CO<sub>2</sub>, C<sub>8</sub>H<sub>10</sub>N<sub>4</sub>O<sub>2</sub>
-- Exponents: x<sup>2</sup> + y<sup>2</sup> = r<sup>2</sup>
+- keyboard shortcuts: press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>, or <kbd>Cmd</kbd>+<kbd>K</kbd> on a Mac
+- chemistry: H<sub>2</sub>O, CO<sub>2</sub>, C<sub>8</sub>H<sub>10</sub>N<sub>4</sub>O<sub>2</sub>
+- exponents: x<sup>2</sup> + y<sup>2</sup> = r<sup>2</sup>
+- <mark>highlighted</mark>, the same as `==highlighted==`
 
-For any HTML span not in the default set, wire `MarkdownCallbacks::OnHtmlSpan`.
+For an HTML span outside this set, wire `MarkdownCallbacks::OnHtmlSpan`. Two options give subscripts and
+superscripts a shorter form, `H~2~O` and `x^2^`: see [Subscripts and superscripts](#subscripts-and-superscripts).
 
 <details>
 <summary>Show source</summary>
 
 ```
 *emphasis*, **bold**, ***both***, ~~strikethrough~~, <u>underlined</u>
-<mark>highlighted</mark>, inline `code`
+==highlighted==, inline `code`
 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>
 H<sub>2</sub>O, x<sup>2</sup> + y<sup>2</sup> = r<sup>2</sup>
 ```
 
 </details>
-</details>
-<details>
-<summary>Structure: headers, lists, quotes, rules</summary>
 
-Markdown handles the bones of a document out of the box.
+### Headings, lists and quotes
 
-**Headers** go from `#` (H1) to `###` (H3); all render as ImGui-styled headings.
+The bones of a document. **Headings** go from `#` to `######`; this page uses three levels, and the sample below
+shows five:
 
 <details>
-<summary>Test Headers</summary>
+<summary>The heading levels</summary>
 
 # Title 1
 
@@ -79,7 +77,7 @@ A quick intro in normal text.
 
 </details>
 
-**Ordered and unordered lists**, including nesting:
+**Ordered and unordered lists**, nested:
 
 1. First
 2. Second
@@ -88,11 +86,11 @@ A quick intro in normal text.
         1. Deeper still
 3. Third
 
-**Blockquotes** for callouts that aren't admonitions:
+**Blockquotes**, for callouts that are not admonitions:
 
 > Markdown inside an ImGui window: the best of both worlds.
 
-**Horizontal rules** to separate sections (three dashes on a line):
+**Horizontal rules**, three dashes on a line:
 
 ---
 
@@ -115,21 +113,19 @@ A quick intro in normal text.
 ```
 
 </details>
-</details>
-<details>
-<summary>Links and autolinks</summary>
 
-Explicit markdown link syntax: [imgui_rich_md](https://github.com/pthom/imgui_rich_md).
+### Links
 
-Autolinks turn bare URLs, `www.` hosts, and email addresses into clickable
-links automatically:
+The markdown syntax: [imgui_rich_md](https://github.com/pthom/imgui_rich_md).
+
+Autolinks turn bare URLs, `www.` hosts and email addresses into links:
 
 - https://github.com/pthom/imgui_rich_md
 - www.dearimgui.org
 - Contact: pthomet@gmail.com
 
-Disable with `MarkdownOptions::autolinks = false` for strict CommonMark
-behavior.
+`MarkdownOptions::autolinks = false` gives the strict CommonMark behavior. A link to a heading of the page,
+`[text](#slug)`, scrolls there: [the tables](#tables).
 
 <details>
 <summary>Show source</summary>
@@ -140,27 +136,25 @@ behavior.
 https://github.com/pthom/imgui_rich_md
 www.dearimgui.org
 Contact: pthomet@gmail.com
+
+[the tables](#tables)
 ```
 
 </details>
-</details>
-<details>
-<summary>Images</summary>
 
-Images load from local assets with a relative path:
+### Images
+
+From the assets, with a relative path:
 
 ![World](images/world.png)
 
-Remote URLs load asynchronously (a spinner is shown while downloading):
+From a URL, downloaded in the background (a spinner shows meanwhile):
 
 ![Photo](https://picsum.photos/id/1018/300/200)
 
-Use `<img>` when you need to control the size:
+`<img>` sets the size:
 
 <img src="https://picsum.photos/id/237/300/200" width="100">
-
-> *Remote images need the library built with `IMGUI_RICHMD_WITH_DOWNLOAD_IMAGES` (libcurl on desktop,
-> the browser's fetch with Emscripten), or a download function in `HostServices`.*
 
 <details>
 <summary>Show source</summary>
@@ -172,28 +166,17 @@ Use `<img>` when you need to control the size:
 ```
 
 </details>
-</details>
 
-# Tables and code blocks
+## Code and tables
 
+### Code blocks
 
-<details>
-<summary>Code blocks</summary>
-
-**Inline snippets**
-
-Inline snippets are rendered like code inside a regular paragraph, like this: `result = 37`.
-
-They are written like this:
+Inline code sits in a paragraph, like `result = 37`; it is written between backticks:
 <pre>
 `result = 37`
 </pre>
 
-**Code blocks**
-
-Code blocks preserve layout and use a monospaced font.
-
-A small Python example:
+A code block keeps its layout, in a monospaced font. A small Python example:
 
 ```python
 from imgui_bundle import imgui, rich_md
@@ -216,35 +199,47 @@ void Gui()
 }
 ```
 
-Code blocks get a copy button, and syntax highlighting when the library is built with its code
-editor (`IMGUI_RICHMD_WITH_CODE_EDITOR`, see `RichMd::HasCodeEditor()`); otherwise they are plain
-monospaced blocks.
+A code block has a copy button, and syntax highlighting when the library is built with its code editor
+(`IMGUI_RICHMD_WITH_CODE_EDITOR`, see `RichMd::HasCodeEditor()`). It is written between three backticks, with an
+optional language:
 
-Code blocks are delimited by three backticks, plus an optional language. See example below:
-
-<pre>
-```python
+````markdown
+```cpp
 int main()
 {
     return 0;
 }
 ```
-</pre>
+````
+
+A block that shows a fence, as this one, is written between four backticks (or tildes): a fence
+closes only on as many backticks as it opened with, or more.
+
+<details>
+<summary>Show source</summary>
+
+`````markdown
+````markdown
+```cpp
+int main()
+{
+    return 0;
+}
+```
+````
+`````
 
 </details>
-<details>
-<summary>Tables</summary>
 
-Columns are resizable at runtime: grab a column border and drag. First-row
-widths drive column layout, so use `&nbsp;` in that row to enforce a
-minimum width where needed.
+### Tables
 
-Column alignment is controlled by colons in the separator row:
+Columns can be resized: drag a column's border. The widths of the first row drive the layout: `&nbsp;` there
+enforces a minimum width. Colons in the separator row align the columns:
 
 ```
 :---    left
 ---:    right
-:---:   centre
+:---:   center
 ```
 
 | Continent      |   Population  | Countries |
@@ -268,17 +263,14 @@ Column alignment is controlled by colons in the separator row:
 ```
 
 </details>
-</details>
 
 )md"
-R"md(# Useful extensions
+R"md(## Extensions
 
-<details>
-<summary>GitHub-style admonitions</summary>
+### Admonitions
 
-Blockquotes that start with `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`
-or `[!CAUTION]` render as coloured callouts, great for in-app help and
-onboarding:
+A blockquote that starts with `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]` is a colored callout,
+as on GitHub: in-app help, onboarding...
 
 > [!NOTE]
 > A note provides useful context that a reader should know.
@@ -307,12 +299,10 @@ onboarding:
 ```
 
 </details>
-</details>
-<details>
-<summary>Task lists</summary>
 
-GitHub-style task lists render as checkbox glyphs. Handy for changelogs
-and roadmap-style content embedded inside your app:
+### Task lists
+
+GitHub's task lists, as check boxes: a changelog, a roadmap...
 
 - [x] Design the UI
 - [x] Wire up the data layer
@@ -330,24 +320,22 @@ and roadmap-style content embedded inside your app:
 ```
 
 </details>
-</details>
-<details>
-<summary>Math with LaTeX</summary>
 
-Requires the library built with `IMGUI_RICHMD_WITH_LATEX`, and `MarkdownOptions::withLatex = true`.
-Rendering is powered by [MicroTeX](https://github.com/NanoMichael/MicroTeX).
+### Math with LaTeX
 
-**Inline math** uses single dollars: Euler's identity $e^{i\pi} + 1 = 0$
-is a consequence of the more general $e^{i\theta} = \cos\theta + i\sin\theta$.
+With the library built with `IMGUI_RICHMD_WITH_LATEX` and `MarkdownOptions::withLatex = true`, drawn by
+[MicroTeX](https://github.com/NanoMichael/MicroTeX).
 
-**Display math** uses double dollars on their own line. The quadratic
-formula:
+**Inline math**, between single dollars: Euler's identity $e^{i\pi} + 1 = 0$ is a consequence of the more general
+$e^{i\theta} = \cos\theta + i\sin\theta$.
+
+**Display math**, between double dollars on their own lines. The quadratic formula:
 
 $$
 x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
 
-Sums, integrals and matrices all work:
+Sums, integrals and matrices:
 
 $$
 \int_{-\infty}^{\infty} e^{-x^2}\, dx = \sqrt{\pi}
@@ -370,87 +358,13 @@ $$
 ```
 
 </details>
-</details>
-<details>
-<summary>Centered blocks</summary>
 
-`<center>` centers a block. As with `<div>` and `<details>`, put the tags on their own
-lines, with blank lines around them, so that the content inside is parsed as markdown:
+### Mermaid diagrams
 
-<center>
-
-**Centered**, with *markdown* inside: $E = mc^2$
-
-</center>
-
-<details>
-<summary>Show source</summary>
-
-```
-<center>
-
-**Centered**, with *markdown* inside: $E = mc^2$
-
-</center>
-```
-
-</details>
-</details>
-<details>
-<summary>Custom fenced blocks</summary>
-
-A fenced block whose language you registered is rendered by your own function instead of
-the code renderer: tables from `csv`, diagrams, live widgets... This demo registers `csv`:
-
-```csv
-name,score,rank
-Alice,10,1
-Bob,7,2
-Carol,4,3
-```
-
-<details>
-<summary>Show source</summary>
-
-```cpp
-void RenderCsv(const std::string& code)
-{
-    std::vector<std::vector<std::string>> rows = SplitCsv(code);  // one vector per line
-    if (ImGui::BeginTable("csv", (int)rows[0].size(), ImGuiTableFlags_Borders))
-    {
-        for (const auto& row : rows)
-        {
-            ImGui::TableNextRow();
-            for (const auto& cell : row)
-            {
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(cell.c_str());
-            }
-        }
-        ImGui::EndTable();
-    }
-}
-
-RichMd::RegisterFencedBlockRenderer("csv", RenderCsv);
-```
-
-Then in the markdown:
-<pre>
-```csv
-name,score
-Alice,10
-```
-</pre>
-
-</details>
-</details>
-<details>
-<summary>Mermaid diagrams</summary>
-
-` ```mermaid ` blocks are drawn natively, with `ImDrawList` and the colors of the ImGui style (no web
-view, no JavaScript): flowcharts, sequence diagrams and class diagrams. A diagram that cannot be parsed
-shows as code, with the line of the error. `RichMd::RenderMermaid(source)` draws one outside of markdown.
-More diagrams, to edit, in the [Mermaid tour](https://pthom.github.io/imgui_rich_md/mermaid.html).
+A ` ```mermaid ` block is drawn natively, with `ImDrawList` and the colors of the ImGui style (no web view, no
+JavaScript): flowcharts, sequence diagrams and class diagrams. A diagram that cannot be parsed shows as code, with the
+line of the error. `RichMd::RenderMermaid(source)` draws one outside of markdown. More diagrams, to edit, in the
+[Mermaid tour](https://pthom.github.io/imgui_rich_md/mermaid.html).
 
 ```mermaid
 flowchart LR
@@ -489,95 +403,45 @@ classDiagram
 <details>
 <summary>Show source</summary>
 
-<pre>
+````markdown
 ```mermaid
 flowchart LR
     A[Markdown] --> B{Mermaid block?}
     B -->|yes| C([Parse]) --> D[Layout] --> E[(ImDrawList)]
     B -->|no| F[Code block]
 ```
-</pre>
+````
 
 </details>
-</details>
-<details>
-<summary>Wikilinks and hard line breaks (options)</summary>
 
-Two features are enabled through `MarkdownOptions`, i.e. before the first render:
+### Centered blocks
 
-- **Wikilinks**: `[[target]]` and `[[target|label]]` become links, and clicking one calls
-  `callbacks.OnWikiLink(target)`: navigation between notes, in-app pages, etc.
-  *(Enabled in this tour: the wikilink below is clickable, see the console.)*
-- **Hard line breaks**: with `hardSoftBreaks = true`, a newline in the source is a line
-  break (as in GitHub comments and chat messages) instead of a space. It applies to the whole
-  document, so it is not enabled here.
+`<center>` centers a block. As with `<div>` and `<details>`, put the tags on their own lines, with blank lines around
+them, so that the content inside is parsed as markdown:
 
-A wikilink to [[Home]] and one with a label: [[Notes/todo|my todo list]].
+<center>
+
+**Centered**, with *markdown* inside: $E = mc^2$
+
+</center>
 
 <details>
 <summary>Show source</summary>
 
-```cpp
-RichMd::MarkdownOptions options;
-options.callbacks.OnWikiLink = [](const std::string& target) { printf("go to %s\n", target.c_str()); };
-options.hardSoftBreaks = true;   // for chat-like text
-RichMd::CreateContext(options);
 ```
+<center>
 
-```
-A wikilink to [[Home]] and one with a label: [[Notes/todo|my todo list]].
+**Centered**, with *markdown* inside: $E = mc^2$
+
+</center>
 ```
 
 </details>
-</details>
-<details>
-<summary>Headings callback</summary>
 
-`callbacks.OnHeading(level, text)` is called after each heading is rendered: build a
-table of contents, scroll to an anchor, track the section under the mouse...
+### Preformatted text
 
-@@HEADINGS_STATUS@@
-
-<details>
-<summary>Show source</summary>
-
-```cpp
-std::vector<std::string> toc;
-options.callbacks.OnHeading = [&](int level, const std::string& text) {
-    toc.push_back(std::string(2 * (level - 1), ' ') + text);
-};
-```
-
-</details>
-</details>
-<details>
-<summary>Icons, emoji and other fonts</summary>
-
-Any font can be merged into all the markdown fonts with `fontOptions.mergeFonts`: an icon
-font such as FontAwesome (its glyphs then work in every style: regular, bold, italic, code), an
-emoji font, a CJK font (Dear ImGui loads glyphs on demand, so a large font costs nothing until
-it is used)... The library ships none of them.
-
-<details>
-<summary>Show source</summary>
-
-```cpp
-RichMd::MarkdownOptions options;
-options.fontOptions.mergeFonts = {"fonts/fontawesome-webfont.ttf", "fonts/NotoEmoji-Regular.ttf"};
-RichMd::CreateContext(options);
-
-RichMd::Render("Launch " ICON_FA_ROCKET);   // ICON_FA_ROCKET: from the icon font's header
-```
-
-</details>
-</details>
-<details>
-<summary>Preformatted text with the pre tag</summary>
-
-`<pre>` renders a block of monospaced text **without** the styling of a
-fenced code block (no background frame, no syntax coloring). Use it
-for ASCII layouts, aligned data, and anything where "monospace" is
-what you want but "this is source code" is not the right message:
+`<pre>` renders monospaced text **without** the styling of a code block: no frame, no syntax coloring. For ASCII
+layouts and aligned data, where "monospace" is right but "source code" is not:
 
 <pre>
 Metric        Aligned        Value
@@ -587,7 +451,7 @@ Throughput    right          42MB/s
 Latency       right           87us
 </pre>
 
-Same content in a fenced code block, for comparison:
+The same in a code block, for comparison:
 
 ```
 Metric        Aligned        Value
@@ -607,43 +471,33 @@ Last line
 ```
 
 </details>
-</details>
 
----
+### Icons, emoji and fonts
 
-# Under the hood: how this page is built
+Any font can be merged into all the markdown fonts with `fontOptions.mergeFonts`: an icon font such as Font Awesome
+(its glyphs then work in every style: regular, bold, italic, code), an emoji font, a CJK font (Dear ImGui loads its
+glyphs on demand: a large font costs nothing until it is used)... The library ships none of them.
 
 <details>
-<summary>What this build supports</summary>
+<summary>Show source</summary>
 
-@@SUPPORT_STATUS@@
+```cpp
+RichMd::MarkdownOptions options;
+options.fontOptions.mergeFonts = {"fonts/fontawesome-webfont.ttf", "fonts/NotoEmoji-Regular.ttf"};
+RichMd::CreateContext(options);
 
-`RichMd::HasLatex()`, `HasUrlImages()` and `HasCodeEditor()` tell what the library was
-built with and what the host provides.
-
-</details>
-<details>
-<summary>Rendering and fonts</summary>
-
-- `RichMd::Render(text)` removes the common indentation first, so that a markdown string
-  written inside an indented function renders as expected (`RenderRaw` renders as is).
-- The markdown fonts are loaded at the first render: `CreateContext()` can be called
-  any time after the ImGui context exists.
-- Each `Render()` call is a fragment with its own id scope: render prose between widgets,
-  the same fragment twice, and nothing collides.
+RichMd::Render("Launch " ICON_FA_ROCKET);   // ICON_FA_ROCKET: from the icon font's header
+```
 
 </details>
 
-<details>
-<summary>It's collapsibles all the way down</summary>
+### Collapsible sections
 
-Every section above, and every "Show source" inside them, is a
-`<details>` block. The tags render as `CollapsingHeader` widgets,
-and blank lines around the opening / closing tags let the inner
-content be parsed as regular markdown:
+`<details>` and `<summary>` draw a collapsing header, as the *Show source* blocks of this page. Blank lines around
+the tags let the content inside be parsed as markdown, and they nest:
 
 <details>
-<summary>A nested collapsible</summary>
+<summary>A collapsible section</summary>
 
 Hidden until you click. The content is regular markdown.
 
@@ -653,8 +507,7 @@ Hidden until you click. The content is regular markdown.
 <details>
 <summary>Going deeper</summary>
 
-Another level. Indentation doesn't matter; what matters is the blank
-lines around the tags.
+Another level. The indentation does not matter: the blank lines around the tags do.
 
 </details>
 </details>
@@ -672,14 +525,177 @@ Hidden content (regular markdown here).
 ```
 
 </details>
+
+## For developers
+
+### Documents and folds
+
+This page is a document: a scroll area of its own, a table of contents beside it, links `[text](#slug)` between its
+sections, and a search that also finds the text of the code blocks and of the collapsed sections. Several renders
+and widgets can share one document; `RichMd::RenderDocument(id, markdown)` is the one-call form. With
+`foldableHeadings`, an arrow folds a heading's section. See it in the
+[Document example](https://pthom.github.io/imgui_rich_md/document.html).
+
+<details>
+<summary>Show source</summary>
+
+```cpp
+RichMd::DocumentOptions options;
+options.foldableHeadings = true;  // an arrow at the left of each heading folds its section
+RichMd::BeginDocument("tour", ImVec2(0.f, 0.f), options);
+RichMd::Render(markdown);  // as many renders and widgets as you like
+RichMd::EndDocument();
+```
+
 </details>
 
----
+### Custom fenced blocks
 
-# Using it from Python
+A fenced block whose language you registered is drawn by your own function instead of the code renderer: tables from
+`csv`, live widgets... This demo registers `csv`:
 
-`imgui_rich_md` is included in [Dear ImGui Bundle](https://github.com/pthom/imgui_bundle)
-(`pip install imgui-bundle`), as `imgui_bundle.rich_md`, with the same features:
+```csv
+name,score,rank
+Alice,10,1
+Bob,7,2
+Carol,4,3
+```
+
+<details>
+<summary>Show source</summary>
+
+```cpp
+void RenderCsv(const std::string& code)
+{
+    std::vector<std::vector<std::string>> rows = SplitCsv(code);  // one vector per line
+    if (ImGui::BeginTable("csv", (int)rows[0].size(), ImGuiTableFlags_Borders))
+    {
+        for (const auto& row : rows)
+        {
+            ImGui::TableNextRow();
+            for (const auto& cell : row)
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(cell.c_str());
+            }
+        }
+        ImGui::EndTable();
+    }
+}
+
+RichMd::RegisterFencedBlockRenderer("csv", RenderCsv);
+```
+
+Then in the markdown:
+````markdown
+```csv
+name,score
+Alice,10
+```
+````
+
+</details>
+
+### Wikilinks and line breaks
+
+Two options of `MarkdownOptions`, set before the first render:
+
+- **Wikilinks**: `[[target]]` and `[[target|label]]` become links, and a click calls `callbacks.OnWikiLink(target)`:
+  navigation between notes, pages of an app... *(Enabled in this tour: the wikilink below is clickable, see the
+  console.)*
+- **Hard line breaks**: with `hardSoftBreaks = true`, a newline in the source is a line break (as in GitHub
+  comments and chat messages) instead of a space. It applies to the whole text, so it is not enabled here.
+
+A wikilink to [[Home]] and one with a label: [[Notes/todo|my todo list]].
+
+<details>
+<summary>Show source</summary>
+
+```cpp
+RichMd::MarkdownOptions options;
+options.callbacks.OnWikiLink = [](const std::string& target) { printf("go to %s\n", target.c_str()); };
+options.hardSoftBreaks = true;   // for chat-like text
+RichMd::CreateContext(options);
+```
+
+```
+A wikilink to [[Home]] and one with a label: [[Notes/todo|my todo list]].
+```
+
+</details>
+
+### Subscripts and superscripts
+
+Two more options of `MarkdownOptions`, off by default, give `<sub>` and `<sup>` a shorter form, as Pandoc and
+Typora write them:
+
+- **Subscripts**: with `subscripts = true`, `~x~` is a subscript: H~2~O, CO~2~, C~8~H~10~N~4~O~2~. A
+  strikethrough then needs two tildes, `~~x~~`. Off, `~x~` strikes through, as on GitHub.
+- **Superscripts**: with `superscripts = true`, `^x^` is a superscript: E = mc^2^, the 1^st^ of July, 10^-3^ m.
+  Off by default, because math written as plain text breaks: in `x^2 + y^2`, the text from one caret to the next
+  would be raised. Formulas are safer in LaTeX, `$x^2 + y^2$`.
+
+*(Enabled in this tour. Superscripts only in a build with LaTeX: without it, the carets of the formulas would pair
+up.)*
+
+A third one, `highlight`, is on by default: `==x==` is ==highlighted==, as in Obsidian and Typora.
+
+<details>
+<summary>Show source</summary>
+
+```cpp
+RichMd::MarkdownOptions options;
+options.subscripts = true;    // ~x~ is a subscript, and a strikethrough needs ~~x~~
+options.superscripts = true;  // ^x^ is a superscript
+RichMd::CreateContext(options);
+```
+
+```
+H~2~O, CO~2~, C~8~H~10~N~4~O~2~
+E = mc^2^, the 1^st^ of July, 10^-3^ m
+```
+
+</details>
+
+### The headings callback
+
+`callbacks.OnHeading(level, text)` is called after each heading is drawn: a table of contents of your own, the
+section under the mouse...
+
+@@HEADINGS_STATUS@@
+
+<details>
+<summary>Show source</summary>
+
+```cpp
+std::vector<std::string> toc;
+options.callbacks.OnHeading = [&](int level, const std::string& text) {
+    toc.push_back(std::string(2 * (level - 1), ' ') + text);
+};
+```
+
+</details>
+
+### Rendering and fonts
+
+- `RichMd::Render(text)` removes the common indentation first, so that a markdown string written inside an indented
+  function renders as expected (`RenderRaw()` renders as is).
+- The markdown fonts load at the first render: `CreateContext()` can be called any time after the ImGui context
+  exists.
+- Each `Render()` call is a fragment with its own id scope: render prose between widgets, the same fragment twice,
+  and nothing collides.
+
+### What this build supports
+
+@@SUPPORT_STATUS@@
+
+`RichMd::HasLatex()`, `HasUrlImages()` and `HasCodeEditor()` tell what the library was built with and what the
+host provides.
+
+## Using it from Python
+
+`imgui_rich_md` is included in [Dear ImGui Bundle](https://github.com/pthom/imgui_bundle) (`pip install imgui-bundle`),
+as `imgui_bundle.rich_md`, with the same features:
 
 ```python
 from imgui_bundle import immapp, rich_md
@@ -690,7 +706,8 @@ def gui():
 immapp.run(gui, with_markdown=True)   # with_latex=True for the formulas
 ```
 
-Try it in your browser, without installing anything: [the Dear ImGui Bundle playground](https://imgui-bundle.pages.dev/playground/).
+Try it in your browser, without installing anything:
+[the Dear ImGui Bundle playground](https://imgui-bundle.pages.dev/playground/).
 )md";
 
 static std::vector<std::vector<std::string>> SplitCsv(const std::string& code)
@@ -774,18 +791,24 @@ static void Gui()
     // The headings rendered during the previous frame are listed in this one
     std::vector<std::string> headingsLastFrame;
     std::swap(headingsLastFrame, gHeadings);
+    RichMd::DocumentOptions options;
+    options.foldableHeadings = true;  // an arrow at the left of each heading folds its section
+    RichMd::BeginDocument("tour", ImVec2(0.f, 0.f), options);
     RichMd::Render(FillDynamicParts(kTour, headingsLastFrame));
+    RichMd::EndDocument();
 }
 
 int main(int, char**)
 {
     RichMd::MarkdownOptions options;
+    options.subscripts = true;  // H~2~O
 #ifdef IMGUI_RICHMD_WITH_LATEX
     options.withLatex = true;
+    options.superscripts = true;  // x^2^, safe only with LaTeX: otherwise the carets of the formulas pair up
 #endif
     options.callbacks.OnWikiLink = [](const std::string& target) { printf("wikilink clicked: %s\n", target.c_str()); };
     options.callbacks.OnHeading = [](int level, const std::string& text) {
         gHeadings.push_back(std::string(2 * (level - 1), ' ') + text);
     };
-    return RunApp("imgui_rich_md tour", ImVec2(900, 900), options, Gui);
+    return RunApp("imgui_rich_md tour", ImVec2(1100, 850), options, Gui);
 }
