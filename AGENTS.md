@@ -215,7 +215,7 @@ The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.
 
 - DAG pipeline engine in `pipeline/package.d` (topological sort in `pipeline/graph.d`); nodes propagate outputs to downstream nodes.
 - `/plan` and `/code` stay synchronous: `PipelineInvocation` (`app_agent/pipeline_invocation.d`) runs the unchanged graph on the invoking shell with an invocation-local RAG (`app_agent/pipeline_resources.d`) and monitor. The `AgentActor` owns the display bracket: an acknowledged start precedes the bounded lanes, a reliable FIFO fence precedes close, and the parked main view is restored after it closes.
-- RAG: SQLite + FTS5 + sqlite3-vec; embedder factory with HTTP (OpenAI-compatible) and local (llama.cpp) backends.
+- RAG: embedder factory with HTTP (OpenAI-compatible) and local (llama.cpp) backends; storage is the SQLite stack in Tech Stack above (`doc/database.md`).
 - Skills follow the Agent Skills standard: a directory with `SKILL.md` plus optional `references/`, `scripts/`, `assets/`. Built-ins live in `llmfun/skills/`; loading copies the skill into the sandbox workarea. Docs: `doc/skills.md`.
 
 ### Configuration
@@ -242,7 +242,7 @@ The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.
 
 The runner is **nusilly** (a `silly` fork); every argument after `--` is passed to the test binary.
 
-- `dub test` compiles and runs all inline `unittest` blocks. It is the primary gate: run it after changes to tested code.
+- `dub test` compiles and runs all inline `unittest` blocks; it is the primary gate.
 - A failing test exits non-zero (`Error Program exited with code 1`); a green run ends with `Summary: N passed, 0 failed in X ms`.
 - It takes about a minute (rebuild + run). Do not skip it to save time.
 - Tests run multithreaded (one worker per CPU) - every test must pass in that default configuration. `-t 1` is only for diagnosing why a test fails; a test that requires single-threaded execution is wrong and must be rewritten.

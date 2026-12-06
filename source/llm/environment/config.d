@@ -53,7 +53,7 @@ struct HostConfig {
     string[][string] options;
 
     /// Working directory for the subprocess (supports magic words).
-    /// An empty string defaults to the current directory.
+    /// An empty string means the workarea.
     string workingDir;
 
     /// Environment variables for the subprocess (supports magic and magic word substitution in values).

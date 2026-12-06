@@ -128,7 +128,7 @@ class Agent : IBasicAgent {
         // Startup validation: warnings only, never fatal. All three
         // ctors funnel into this one, so every entry point is covered.
         foreach (w; validateToolBrokerConfig(llmConf))
-            logger.warningf("%s", w);
+            logger.warning(w);
         auto reg = getFunctions();
         toolCtx.pool = filterRegFunctions(reg, filter, llmConf.toolBroker.neverHideTools);
         foreach (n; hiddenNeverHideTools(reg, filter, llmConf.toolBroker.neverHideTools))

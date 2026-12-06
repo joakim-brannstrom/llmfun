@@ -10,7 +10,7 @@
 - change the behavior of loading a .llmfun.yaml from the current directory if it exist to only doing it if the project is trusted
 - before writing a file check that the file isn't inside a tree of symlinks from the workarea and up
 - add more @safe tags
-- workarea is not allowed to be a symlink. Security reasons
+- workarea is not allowed to be a symlink. Security reasons. (Explicitly NOT true yet: until this lands the start-location preflight matches a dangling symlink root under its own name, because realpath reports ENOENT and reveals nothing about the link - `doc/tool_broker.md` section 7.)
 - the self improvement of how to use tools should always be injected directly after the system prompt on startup if the chat is empty
 - replace "format!" with interpolated strings when possible
 - make sound notification configurable in yaml via config.d
@@ -76,3 +76,8 @@
 
 # thread modes (the response-owned fold)
 - content lifetime differs by mode and which one is wanted is undecided: in maximal a settled batch's content folds away with its batch; in minimal the newest batch's content stays visible until the turn closes. The difference is one line in the shared visibility predicate, so either behavior is a one-line change - picking between them is a UX call, not a technical constraint.
+
+# accepted limitations (decided, not todos)
+- The start-location preflight (`startLocation.filter`) is a startup gate and shallow only: it forbids starting at a root, never paths below it. "`.ssh` is off limits inside my workarea" stays a `toolLimits.filesystem` job.
+- `execute_command` is outside every path filter - neither `toolLimits.filesystem` nor `startLocation.filter` is a sandbox; real exclusion belongs in the container mount set.
+- Configuration is the trust root for every path setting: a project `.llmfun.yaml` may relax a system-level `startLocation.filter` rule. Operator lever: `LLMFUN_SYSTEM_CONFIG` plus `--no-cwd-config`.

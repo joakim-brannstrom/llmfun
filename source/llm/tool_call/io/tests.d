@@ -13,7 +13,7 @@ version (unittest) {
     import my.path : AbsolutePath;
 
     import llm.config : VisionModelConfig, ToolLimits, PathCategory,
-        FilesystemLimits, buildFilesystemFilterRuntime;
+        CategoryFilter, buildFilesystemFilterRuntime;
     import llm.test_util : TestArea, testArea;
     import std.regex : Regex;
     import llm.tool_call.io.grep : NativeGrepOps, NativeGrepRequest, NativeGrepRequestPlan,
@@ -6003,7 +6003,7 @@ unittest {
     createTestFile(ctx, "d/skip/hidden.txt", "h\n");
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/skip(/|$)"]);
+    tl.filesystem.read = CategoryFilter([], ["/skip(/|$)"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -6389,8 +6389,8 @@ unittest {
         ctx.teardown;
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [".*\\.git.*"]);
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], [".*\\.git.*"]);
+    tl.filesystem.read = CategoryFilter([], [".*\\.git.*"]);
+    tl.filesystem.write = CategoryFilter([], [".*\\.git.*"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -6414,7 +6414,7 @@ unittest {
     createTestFile(ctx, "a.txt", "hello\n");
 
     ToolLimits tl;
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], [".*\\.git.*"]);
+    tl.filesystem.write = CategoryFilter([], [".*\\.git.*"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -6437,8 +6437,8 @@ unittest {
         ctx.teardown;
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [".*\\.git.*"]);
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], [".*\\.git.*"]);
+    tl.filesystem.read = CategoryFilter([], [".*\\.git.*"]);
+    tl.filesystem.write = CategoryFilter([], [".*\\.git.*"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -6491,8 +6491,8 @@ unittest {
     // The pattern must match the excluded directory itself as well as its
     // contents ("/skip/" alone would match only the children - the dir
     // entry's name has no trailing slash).
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/skip(/|$)"]);
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], ["/skip(/|$)"]);
+    tl.filesystem.read = CategoryFilter([], ["/skip(/|$)"]);
+    tl.filesystem.write = CategoryFilter([], ["/skip(/|$)"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -6671,7 +6671,7 @@ unittest {
     createTestFile(filterCtx, "b.d", "hit\n");
     {
         ToolLimits tl;
-        tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/"]);
+        tl.filesystem.read = CategoryFilter([], ["/"]);
         tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
         filterCtx.setFilesystemFilter(tl);
         auto plan = nativeGrepFacadePlan("hit", 20);
@@ -6719,7 +6719,7 @@ unittest {
 
     // Denying the direct-file root returns empty success without another open.
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/note\\.txt$"]);
+    tl.filesystem.read = CategoryFilter([], ["/note\\.txt$"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
     const denied = runNativeGrepWithOps(baseCtx, root, plan, spies.spy);
@@ -6979,7 +6979,7 @@ unittest {
     createTestFile(ctx, "skip/secret.txt", "needle hidden\n");
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/skip/"]);
+    tl.filesystem.read = CategoryFilter([], ["/skip/"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7365,9 +7365,7 @@ unittest {
     createTestFile(ctx, "top.d", "g top\n");
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [
-        "/denied$", "/blocked\\.d$"
-    ]);
+    tl.filesystem.read = CategoryFilter([], ["/denied$", "/blocked\\.d$"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7386,7 +7384,7 @@ unittest {
     createTestFile(deniedCtx, "denied/bad.d", "\xFF\xFE malformed\n");
 
     ToolLimits denied;
-    denied.filesystem.read = FilesystemLimits.CategoryFilter([], ["/denied/"]);
+    denied.filesystem.read = CategoryFilter([], ["/denied/"]);
     denied.filesystemFilterRuntime = buildFilesystemFilterRuntime(denied);
     deniedCtx.setFilesystemFilter(denied);
 
@@ -7410,7 +7408,7 @@ unittest {
     createTestFile(siblingCtx, "sibling.d", "needle\n\xFF trailing\n");
 
     ToolLimits allowed;
-    allowed.filesystem.read = FilesystemLimits.CategoryFilter([], ["/denied/"]);
+    allowed.filesystem.read = CategoryFilter([], ["/denied/"]);
     allowed.filesystemFilterRuntime = buildFilesystemFilterRuntime(allowed);
     siblingCtx.setFilesystemFilter(allowed);
 
@@ -7436,7 +7434,7 @@ unittest {
 
     // Filter denial does not suppress an enumeration failure during descent.
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/boom$"]);
+    tl.filesystem.read = CategoryFilter([], ["/boom$"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7499,9 +7497,7 @@ unittest {
     createTestFile(ctx, "co:lon.d", "g colon\n");
     createTestFile(ctx, "plain.d", "g plain\n");
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [
-        "^\\./weird", "/co:lon\\.d$"
-    ]);
+    tl.filesystem.read = CategoryFilter([], ["^\\./weird", "/co:lon\\.d$"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7576,9 +7572,7 @@ unittest {
     createTestFile(ctx, "locked.txt", "g\n");
 
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [
-        "/secret$", "/locked\\.txt$"
-    ]);
+    tl.filesystem.read = CategoryFilter([], ["/secret$", "/locked\\.txt$"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7633,7 +7627,7 @@ unittest {
         ctx.teardown;
 
     ToolLimits tl;
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], ["/\\.git/"]);
+    tl.filesystem.write = CategoryFilter([], ["/\\.git/"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -7654,7 +7648,7 @@ unittest {
         ctx.teardown;
 
     ToolLimits tl;
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], ["/\\.git/"]);
+    tl.filesystem.write = CategoryFilter([], ["/\\.git/"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 

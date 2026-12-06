@@ -137,7 +137,7 @@ version (unittest) {
     import std.file : dirEntries, mkdirRecurse, symlink, write, SpanMode;
     import std.path : buildPath;
 
-    import llm.config : FilesystemLimits, buildFilesystemFilterRuntime;
+    import llm.config : CategoryFilter, buildFilesystemFilterRuntime;
     import llm.skill : SkillManager;
     import llm.test_util : testArea;
 
@@ -204,7 +204,7 @@ unittest {
     ctx.mgr_ = makeSkillManager(buildPath(area.toString, "skill_src"));
 
     ToolLimits tl;
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], [".*"]);
+    tl.filesystem.write = CategoryFilter([], [".*"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 
@@ -263,7 +263,7 @@ unittest {
     ctx.mgr_ = makeSkillManager(buildPath(area.toString, "skill_src"));
 
     ToolLimits tl;
-    tl.filesystem.write = FilesystemLimits.CategoryFilter([], [".*"]);
+    tl.filesystem.write = CategoryFilter([], [".*"]);
     tl.filesystemFilterRuntime = buildFilesystemFilterRuntime(tl);
     ctx.setFilesystemFilter(tl);
 

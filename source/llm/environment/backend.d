@@ -7,7 +7,7 @@ import std.algorithm : sort;
 import std.array : appender, empty, array;
 import std.conv : to, text;
 import std.datetime : Duration, dur;
-import std.datetime.stopwatch : StopWatch, AutoStart, dur;
+import std.datetime.stopwatch : StopWatch, AutoStart;
 import std.exception : collectException;
 import std.process : Redirect, Config;
 import std.range : isInputRange;
@@ -172,7 +172,7 @@ class HostRunner : RunnerBackend {
     /// Construct a HostRunner with the given configuration.
     /// Params:
     ///     options = Pre-configured host options map.
-    ///     workingDir = Working directory for the subprocess (supports magic words).
+    ///     workingDir = Working directory for the subprocess (supports magic words); empty means the workarea.
     ///     envVars = Environment variables to merge into the subprocess (supports magic words in values).
     ///     workArea = Workarea path for magic word substitution.
     ///     timeoutSec = Execution timeout in seconds (0 means no limit, default: 60).
@@ -181,7 +181,9 @@ class HostRunner : RunnerBackend {
             AbsolutePath workArea, Duration timeout, long maxOutputBytes) @safe
     in (timeout.total!"seconds" > 0, "timeout must be >0") {
         this.options_ = replaceContainerMagicWords(options, workArea);
-        this.workingDir_ = workingDir.replaceMagicWord(workArea);
+        auto substitutedWorkingDir = workingDir.replaceMagicWord(workArea);
+        this.workingDir_ = substitutedWorkingDir.length == 0 ? workArea
+            : AbsolutePath(substitutedWorkingDir);
         this.envVars_ = envVars;
         this.workArea_ = workArea;
         this.timeout = timeout;
@@ -598,6 +600,40 @@ unittest {
     assert(runner !is null);
     runner.dispose(); // Should not throw
     runner.dispose(); // Should be safe to call multiple times
+}
+
+@("an empty HostRunner workingDir resolves to the workarea")
+unittest {
+    import llm.test_util : testArea;
+
+    auto area = testArea("empty_working_dir");
+    scope (exit)
+        area.cleanup();
+    area.createFile("cwd_marker.txt", "in-the-workarea");
+
+    string[][string] options;
+    options["00_shell"] = ["sh", "-c"];
+    string[string] envVars;
+
+    auto implicitDir = new HostRunner(options, "", envVars, area.workArea,
+            30.dur!"seconds", 1_048_576);
+    scope (exit)
+        implicitDir.dispose();
+    assert(implicitDir.workingDir_ == area.workArea,
+            "an empty workingDir must fall back to the workarea: "
+            ~ implicitDir.workingDir_.toString);
+
+    // a relative path must resolve inside the workarea, not in llmfun's CWD;
+    // `test -f` is a shell builtin, so no PATH lookup is involved
+    auto ran = implicitDir.execute(["test -f cwd_marker.txt"]);
+    assert(ran.exitCode == 0, "the command must start in the workarea: " ~ ran.stdout ~ ran.stderr);
+
+    auto explicitDir = new HostRunner(options, "/elsewhere", envVars,
+            area.workArea, 30.dur!"seconds", 1_048_576);
+    scope (exit)
+        explicitDir.dispose();
+    assert(explicitDir.workingDir_ == AbsolutePath("/elsewhere"),
+            "an explicit workingDir must win: " ~ explicitDir.workingDir_.toString);
 }
 
 @("buildCommand with empty options yields the separate command args")

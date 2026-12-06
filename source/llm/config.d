@@ -56,12 +56,14 @@ enum PathCategory {
     write
 }
 
-struct FilesystemLimits {
-    struct CategoryFilter {
-        string[] include;
-        string[] exclude;
-    }
+/// One include/exclude regex pair, shared by every config block that filters
+/// paths or subjects (`toolLimits.filesystem`, `startLocation.filter`).
+struct CategoryFilter {
+    string[] include;
+    string[] exclude;
+}
 
+struct FilesystemLimits {
     CategoryFilter read;
     CategoryFilter write;
 }
@@ -83,6 +85,17 @@ struct ToolLimits {
 
     // Compiled runtime holder - NOT parsed from YAML
     FilesystemFilterRuntime filesystemFilterRuntime;
+}
+
+/// Raw YAML data plus the compiled holder for the start-location preflight.
+/// Shaped like `ToolLimits`: `filter` is the YAML-visible member.
+/// Changing `filter` after startup requires `buildStartLocationFilterRuntime`
+/// again: `filterRuntime` is a compiled snapshot and stays disabled otherwise.
+struct StartLocationLimits {
+    CategoryFilter filter;
+
+    // Compiled runtime holder - NOT parsed from YAML
+    StartLocationFilterRuntime filterRuntime;
 }
 
 struct RagConfig {
@@ -610,6 +623,7 @@ struct LlmConfig {
     SandboxConfig sandboxConfig;
 
     ToolLimits toolLimits;
+    StartLocationLimits startLocation;
     TuiConfig tui;
 
     ToolFilter toolFilter;
@@ -1121,6 +1135,51 @@ FilesystemFilterRuntime buildFilesystemFilterRuntime(ToolLimits limits) @safe {
     return rt;
 }
 
+/// Compiled start-location filter. `deniedBy` is the rule suffix that refused
+/// the path: "include" or "exclude[i]" (the message prefix
+/// "startLocation.filter." is added by the refusal text).
+struct StartLocationFilterRuntime {
+    ReFilter filter;
+    bool enabled;
+
+    /// Returns: true when `resolvedPath` passes the filter (and when the holder
+    /// is disabled); false otherwise, with the refusing rule in `deniedBy`.
+    bool allows(string resolvedPath, out string deniedBy) @safe {
+        import std.regex : matchFirst;
+
+        if (!enabled)
+            return true;
+        string category;
+        if (filter.match(resolvedPath, (string s, string type)@safe {
+                category = type;
+            }))
+            return true;
+        if (category == "include") {
+            deniedBy = "include";
+            return false;
+        }
+        foreach (i, ref re; filter.excludeRe) {
+            if (!matchFirst(resolvedPath, re).empty) {
+                deniedBy = i"exclude[$(i)]".text;
+                return false;
+            }
+        }
+        // Defensive: match reported "exclude" but no single pattern matched.
+        deniedBy = "exclude";
+        return false;
+    }
+}
+
+/// The single per-startup compile point for the start-location holder,
+/// mirroring `buildFilesystemFilterRuntime`. An empty filter compiles to a
+/// disabled holder, so an unconfigured run never touches a path.
+StartLocationFilterRuntime buildStartLocationFilterRuntime(StartLocationLimits limits) @safe {
+    auto rt = StartLocationFilterRuntime(ReFilter(limits.filter.include,
+            limits.filter.exclude), true);
+    rt.enabled = !(limits.filter.include.empty && limits.filter.exclude.empty);
+    return rt;
+}
+
 /// A named group of tools. The group name is the activation key, the
 /// description feeds discovery, and `tools` lists the member tool names. A
 /// tool may be listed in multiple groups.
@@ -1587,6 +1646,9 @@ private LlmConfig readConfigInternal(Path path, bool silent = false, bool noCwdC
         validateConfig(conf);
     }
     conf.toolLimits.filesystemFilterRuntime = buildFilesystemFilterRuntime(conf.toolLimits);
+    // after validateConfig: the regex validators must name a bad pattern before
+    // ReFilter's constructor can throw the keyless RegexException
+    conf.startLocation.filterRuntime = buildStartLocationFilterRuntime(conf.startLocation);
 
     conf.resolvePaths(!noCwdConfig);
     conf.loadState();
@@ -2070,10 +2132,17 @@ void validateConfig(LlmConfig conf) {
 
     // An invalid regex aborts startup: the compile check throws here,
     // outside applyConfig's per-member warning path.
-    foreach (w; validateFilesystemCategory("read", conf.toolLimits.filesystem.read))
-        logger.warningf("%s", w);
-    foreach (w; validateFilesystemCategory("write", conf.toolLimits.filesystem.write))
-        logger.warningf("%s", w);
+    foreach (w; validateCategoryFilter("toolLimits.filesystem", "read",
+            conf.toolLimits.filesystem.read))
+        logger.warning(w);
+    foreach (w; validateCategoryFilter("toolLimits.filesystem", "write",
+            conf.toolLimits.filesystem.write))
+        logger.warning(w);
+
+    // Empty patterns in the start-location block warn here; an invalid regex
+    // aborts the load before the preflight can run.
+    foreach (w; validateStartLocation(conf))
+        logger.warning(w);
 
     if (conf.tui.maxWidth != 0 && (conf.tui.maxWidth < 40 || conf.tui.maxWidth > 10_000))
         throw new Exception(i"tui.maxWidth must be 0 or in [40, 10000], got $(conf.tui.maxWidth)"
@@ -2113,48 +2182,61 @@ void validateConfig(LlmConfig conf) {
     // each stage's warnings go out before the next validation can throw -
     // the emission order holds on failure paths too.
     foreach (w; validateNudgeConfig("nudges", conf.nudges))
-        logger.warningf("%s", w);
+        logger.warning(w);
     foreach (i, model; conf.codeModels)
         if (!model.nudges.isNull)
             foreach (w; validateNudgeConfig(i"codeModels[$(i)].nudges".text, model.nudges.get))
-                logger.warningf("%s", w);
+                logger.warning(w);
     foreach (w; checkApiKeyWarnings(conf))
-        logger.warningf("%s", w);
+        logger.warning(w);
     foreach (w; validateDragDropConfig(conf.dragDrop))
-        logger.warningf("%s", w);
+        logger.warning(w);
 }
 
-private string[] validateFilesystemCategory(string category, FilesystemLimits.CategoryFilter cat) {
+/// Validate one include/exclude category. Every message names `keyPrefix`,
+/// plus `subKey` when it is non-empty (`toolLimits.filesystem` + `read`,
+/// `startLocation.filter` + `""`).
+private string[] validateCategoryFilter(string keyPrefix, string subKey, CategoryFilter cat) {
+    const key = subKey.empty ? keyPrefix : keyPrefix ~ "." ~ subKey;
     string[] warnings;
 
-    foreach (p; cat.include) {
-        if (p.empty)
-            warnings ~= format!"toolLimits.filesystem.%s.include: empty pattern matches everything (include = allow-all)"(
-                    category);
-    }
-    foreach (p; cat.exclude) {
-        if (p.empty)
-            warnings ~= format!"toolLimits.filesystem.%s.exclude: empty pattern matches everything (exclude = deny-all)"(
-                    category);
-    }
+    foreach (_; cat.include.filter!(a => a.empty))
+        warnings ~= key ~ ".include: empty pattern matches everything (include = allow-all)";
+    foreach (_; cat.exclude.filter!(a => a.empty))
+        warnings ~= key ~ ".exclude: empty pattern matches everything (exclude = deny-all)";
 
-    // Compile each pattern individually so the abort names the category,
-    // sub-key, and offending pattern
+    // Compile each pattern individually so the abort names the key and pattern
     void compileCheck(string where, string pattern) {
         try {
             ReFilter([pattern], []);
         } catch (Exception e) {
-            throw new Exception(format!"toolLimits.filesystem.%s: invalid regex '%s': %s"(where,
-                    pattern, e.msg));
+            throw new Exception(where ~ ": invalid regex '" ~ pattern ~ "': " ~ e.msg);
         }
     }
 
     foreach (p; cat.include)
-        compileCheck(category ~ ".include", p);
+        compileCheck(key ~ ".include", p);
     foreach (p; cat.exclude)
-        compileCheck(category ~ ".exclude", p);
+        compileCheck(key ~ ".exclude", p);
 
     ReFilter(cat.include, cat.exclude); // full construction, discarded
+    return warnings;
+}
+
+/// Start-location rules: empty patterns warn (an empty include allows everything,
+/// an empty exclude denies everything) and so does an empty configured subject,
+/// which the preflight skips instead of substituting the CWD. Subject warnings need
+/// a configured filter - without one the preflight never runs. An invalid regex
+/// throws, outside applyConfig's per-member warning path.
+private string[] validateStartLocation(LlmConfig conf) {
+    string[] warnings = validateCategoryFilter("startLocation.filter", "",
+            conf.startLocation.filter);
+    const enabled = !(conf.startLocation.filter.include.empty
+            && conf.startLocation.filter.exclude.empty);
+    if (enabled && conf.workArea.empty)
+        warnings ~= "startLocation: the configured workArea is empty - the start-location preflight skips it (no CWD substitution)";
+    if (enabled && conf.dataDir.empty)
+        warnings ~= "startLocation: the configured dataDir is empty - the start-location preflight skips it (no CWD substitution)";
     return warnings;
 }
 
@@ -3142,9 +3224,7 @@ tui:
 
 @("filesystem include region minus excludes; exclude wins over include") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter(["^/wa/plan/"], [
-        "/\\.git/"
-    ]);
+    tl.filesystem.read = CategoryFilter(["^/wa/plan/"], ["/\\.git/"]);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.enabled);
     assert(rt.allows(PathCategory.read, AbsolutePath("/wa/plan/a.md")));
@@ -3158,7 +3238,7 @@ tui:
 
 @("include: [] with excludes still applies the excludes") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], ["/\\.git/"]);
+    tl.filesystem.read = CategoryFilter([], ["/\\.git/"]);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.enabled);
     assert(rt.allows(PathCategory.read, AbsolutePath("/home/user/file.md")));
@@ -3196,7 +3276,8 @@ tui:
     string[] warnings;
     bool threw;
     try {
-        warnings = validateFilesystemCategory("write", conf.toolLimits.filesystem.write);
+        warnings = validateCategoryFilter("toolLimits.filesystem", "write",
+                conf.toolLimits.filesystem.write);
     } catch (Exception e) {
         threw = true;
     }
@@ -3213,6 +3294,148 @@ tui:
         threw = true;
     }
     assert(!threw, "validateConfig must not throw for an empty-string pattern");
+}
+
+@("the filesystem category warnings and abort messages are unchanged") unittest {
+    import std.algorithm : startsWith;
+
+    auto conf = nudgesValidateTestConfig();
+    conf.toolLimits.filesystem.read.include = [""];
+    conf.toolLimits.filesystem.write.exclude = [""];
+
+    auto readWarnings = validateCategoryFilter("toolLimits.filesystem", "read",
+            conf.toolLimits.filesystem.read);
+    assert(readWarnings.length == 1, readWarnings.to!string);
+    assert(
+            readWarnings[0] == "toolLimits.filesystem.read.include: empty pattern matches everything (include = allow-all)",
+            readWarnings[0]);
+
+    auto writeWarnings = validateCategoryFilter("toolLimits.filesystem",
+            "write", conf.toolLimits.filesystem.write);
+    assert(writeWarnings.length == 1, writeWarnings.to!string);
+    assert(writeWarnings[0]
+            == "toolLimits.filesystem.write.exclude: empty pattern matches everything (exclude = deny-all)",
+            writeWarnings[0]);
+
+    conf.toolLimits.filesystem.read.include = ["*"];
+    bool threw;
+    string msg;
+    try {
+        validateCategoryFilter("toolLimits.filesystem", "read", conf.toolLimits.filesystem.read);
+    } catch (Exception e) {
+        threw = true;
+        msg = e.msg;
+    }
+    assert(threw, "an invalid filesystem regex must abort");
+    assert(msg.startsWith("toolLimits.filesystem.read.include: invalid regex '*': "), msg);
+}
+
+@("an invalid startLocation pattern aborts naming the key and the pattern") unittest {
+    import std.algorithm : startsWith;
+
+    auto includeConf = nudgesValidateTestConfig();
+    includeConf.startLocation.filter.include = ["*"];
+    bool includeThrew;
+    string includeMsg;
+    try {
+        validateStartLocation(includeConf);
+    } catch (Exception e) {
+        includeThrew = true;
+        includeMsg = e.msg;
+    }
+    assert(includeThrew, "an invalid startLocation include pattern must abort the config load");
+    assert(includeMsg.startsWith("startLocation.filter.include: invalid regex '*': "), includeMsg);
+
+    auto excludeConf = nudgesValidateTestConfig();
+    excludeConf.startLocation.filter.exclude = ["("];
+    bool excludeThrew;
+    string excludeMsg;
+    try {
+        validateStartLocation(excludeConf);
+    } catch (Exception e) {
+        excludeThrew = true;
+        excludeMsg = e.msg;
+    }
+    assert(excludeThrew, "an invalid startLocation exclude pattern must abort the config load");
+    assert(excludeMsg.startsWith("startLocation.filter.exclude: invalid regex '(': "), excludeMsg);
+}
+
+@("empty startLocation patterns warn as allow-all and deny-all") unittest {
+    auto includeConf = nudgesValidateTestConfig();
+    includeConf.startLocation.filter.include = [""];
+    auto includeWarnings = validateStartLocation(includeConf);
+    assert(includeWarnings.length == 1, includeWarnings.to!string);
+    assert(includeWarnings[0] == "startLocation.filter.include: empty pattern matches everything (include = allow-all)",
+            includeWarnings[0]);
+
+    auto excludeConf = nudgesValidateTestConfig();
+    excludeConf.startLocation.filter.exclude = [""];
+    auto excludeWarnings = validateStartLocation(excludeConf);
+    assert(excludeWarnings.length == 1, excludeWarnings.to!string);
+    assert(excludeWarnings[0] == "startLocation.filter.exclude: empty pattern matches everything (exclude = deny-all)",
+            excludeWarnings[0]);
+}
+
+@("an empty configured subject warns instead of falling back to the CWD") unittest {
+    auto emptyConf = nudgesValidateTestConfig();
+    emptyConf.startLocation.filter.exclude = ["^/foo$"];
+    emptyConf.workArea = Path("");
+    emptyConf.dataDir = Path("");
+    auto warnings = validateStartLocation(emptyConf);
+    assert(warnings.length == 2, warnings.to!string);
+    assert(warnings[0] == "startLocation: the configured workArea is empty - the start-location preflight skips it (no CWD substitution)",
+            warnings[0]);
+    assert(warnings[1]
+            == "startLocation: the configured dataDir is empty - the start-location preflight skips it (no CWD substitution)",
+            warnings[1]);
+
+    // Without a configured filter the preflight never runs, so the same empty
+    // subjects must stay silent.
+    auto inertConf = nudgesValidateTestConfig();
+    inertConf.workArea = Path("");
+    inertConf.dataDir = Path("");
+    assert(validateStartLocation(inertConf).empty,
+            "an unconfigured startLocation block must not warn about an empty subject");
+
+    auto configuredConf = nudgesValidateTestConfig();
+    assert(configuredConf.workArea.length != 0, "the default workArea must be non-empty");
+    assert(configuredConf.dataDir.length != 0, "the default dataDir must be non-empty");
+    assert(validateStartLocation(configuredConf).empty,
+            "two configured subjects must warn about nothing");
+}
+
+@("readConfig aborts on an invalid startLocation regex before any check") unittest {
+    import std.algorithm : startsWith;
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto area = testArea("config_start_location_invalid_regex");
+    scope (exit)
+        area.cleanup;
+    auto configFile = buildPath(area, "test.yaml");
+    File(configFile, "w").write(`startLocation:
+  filter:
+    exclude: ['(']
+codeModels:
+  - modelName: test
+    display: test42
+    server:
+      url: http://localhost:8080
+`);
+
+    bool threw;
+    string msg;
+    try {
+        readConfig(configFile.Path, silent: true, noCwdConfig: true,
+                trustedConfig: false, includeSystemConfig: false);
+    } catch (Exception e) {
+        threw = true;
+        msg = e.msg;
+    }
+    assert(threw, "readConfig must abort the load on an invalid startLocation regex");
+    assert(msg.startsWith("startLocation.filter.exclude: invalid regex '(': "), msg);
 }
 
 @("unknown keys under toolLimits.filesystem produce the unknown-key warning") unittest {
@@ -3293,8 +3516,8 @@ codeModels:
 
 @("the runtime holder survives ToolLimits struct copies") unittest {
     FilesystemLimits limits;
-    limits.read = FilesystemLimits.CategoryFilter(["^/wa/plan/"], []);
-    limits.write = FilesystemLimits.CategoryFilter([], ["/\\.git/"]);
+    limits.read = CategoryFilter(["^/wa/plan/"], []);
+    limits.write = CategoryFilter([], ["/\\.git/"]);
 
     ToolLimits tl;
     tl.filesystem = limits;
@@ -3351,16 +3574,172 @@ codeModels:
     assert(tl.filesystemFilterRuntime.allows(PathCategory.write, AbsolutePath("/repo/.git/config")));
 }
 
+@("startLocation.filter parses into the config and draws no unknown-key warning") unittest {
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto area = testArea("config_start_location_parse");
+    scope (exit)
+        area.cleanup;
+    auto configFile = buildPath(area, "test.yaml");
+    File(configFile, "w").write(`startLocation:
+  filter:
+    exclude: ['^/foo$']
+`);
+
+    // Explicit collector instead of a sharedLog swap (AGENTS.md Testing rule).
+    string[] warnings;
+    auto conf = applyConfig!LlmConfig(LlmConfig.init,
+            loadYamlValue(Path(configFile)), (logger.LogLevel lvl, string msg) {
+        warnings ~= msg;
+    });
+    assert(conf.startLocation.filter.exclude == ["^/foo$"],
+            conf.startLocation.filter.exclude.to!string);
+    assert(conf.startLocation.filter.include.empty, "an unconfigured include list must stay empty");
+    assert(warnings.empty, warnings.to!string);
+}
+
+@("a later config layer can empty an earlier startLocation exclude") unittest {
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    // The config layer is the trust root, so the last layer wins.
+    auto area = testArea("config_start_location_layers");
+    scope (exit)
+        area.cleanup;
+    auto configFile = buildPath(area, "test.yaml");
+
+    File(configFile, "w").write(`startLocation:
+  filter:
+    exclude: ['^/foo$']
+codeModels:
+  - modelName: test
+    display: test42
+    server:
+      url: http://localhost:8080
+`);
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(configFile)));
+    assert(conf.startLocation.filter.exclude == ["^/foo$"],
+            conf.startLocation.filter.exclude.to!string);
+
+    File(configFile, "w").write(`startLocation:
+  filter:
+    exclude: []
+`);
+    conf = applyLlmConfig(conf, loadYamlValue(Path(configFile)));
+    assert(conf.startLocation.filter.exclude.empty,
+            "the last layer wins - documented override, not a gap");
+}
+
+@("the start-location holder is enabled only when a pattern exists") unittest {
+    StartLocationLimits unconfigured;
+    assert(!buildStartLocationFilterRuntime(unconfigured).enabled,
+            "an empty filter must compile to a disabled holder (allow-all)");
+
+    StartLocationLimits includeOnly;
+    includeOnly.filter.include = ["^/wa/"];
+    assert(buildStartLocationFilterRuntime(includeOnly).enabled,
+            "an include-only filter must be enabled");
+
+    StartLocationLimits excludeOnly;
+    excludeOnly.filter.exclude = ["^/foo$"];
+    assert(buildStartLocationFilterRuntime(excludeOnly).enabled,
+            "an exclude-only filter must be enabled");
+}
+
+@(
+        "allows reports the include rule for an allow-list miss and exclude[i] for the first matching pattern") unittest {
+    StartLocationLimits includeOnly;
+    includeOnly.filter.include = ["^/wa/"];
+    auto includeRt = buildStartLocationFilterRuntime(includeOnly);
+
+    string deniedBy;
+    assert(includeRt.allows("/wa/plan", deniedBy), "a path inside the include region must pass");
+    assert(deniedBy.empty, deniedBy);
+    assert(!includeRt.allows("/elsewhere", deniedBy),
+            "a path outside the include region must be refused");
+    assert(deniedBy == "include", deniedBy);
+
+    StartLocationLimits excludeOnly;
+    excludeOnly.filter.exclude = ["^/foo$", "^/bar$"];
+    auto excludeRt = buildStartLocationFilterRuntime(excludeOnly);
+    assert(excludeRt.allows("/baz", deniedBy), "an unmatched path must pass");
+    assert(!excludeRt.allows("/bar", deniedBy), "the second exclude pattern must refuse its match");
+    assert(deniedBy == "exclude[1]", deniedBy);
+}
+
+@("an exclude match inside the include region denies with exclude[i] (exclude wins)") unittest {
+    StartLocationLimits both;
+    both.filter.include = ["^/wa/"];
+    both.filter.exclude = ["^/wa/plan"];
+    auto rt = buildStartLocationFilterRuntime(both);
+
+    string deniedBy;
+    assert(!rt.allows("/wa/plan/x", deniedBy),
+            "an exclude match inside the include region must deny");
+    assert(deniedBy == "exclude[0]", deniedBy);
+    assert(rt.allows("/wa/other", deniedBy), "the rest of the region still passes");
+}
+
+@("the start-location holder survives a struct copy") unittest {
+    LlmConfig conf;
+    conf.startLocation.filter.exclude = ["^/foo$"];
+    conf.startLocation.filterRuntime = buildStartLocationFilterRuntime(conf.startLocation);
+
+    auto copy = conf; // by-value handoff (the entry points pass LlmConfig around)
+    assert(copy.startLocation.filterRuntime.enabled);
+    string deniedBy;
+    assert(!copy.startLocation.filterRuntime.allows("/foo", deniedBy));
+    assert(deniedBy == "exclude[0]", deniedBy);
+    assert(copy.startLocation.filterRuntime.allows("/bar", deniedBy),
+            "a path outside the exclude rule must pass");
+}
+
+@("readConfig attaches the compiled start-location holder") unittest {
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto area = testArea("config_start_location_holder_attach");
+    scope (exit)
+        area.cleanup;
+    auto configFile = buildPath(area, "test.yaml");
+    File(configFile, "w").write(`startLocation:
+  filter:
+    exclude: ['^/foo$']
+codeModels:
+  - modelName: test
+    display: test42
+    server:
+      url: http://localhost:8080
+`);
+
+    auto conf = readConfig(configFile.Path, silent: true, noCwdConfig: true,
+            trustedConfig: false, includeSystemConfig: false);
+    auto rt = conf.startLocation.filterRuntime;
+    assert(rt.enabled, "readConfig must attach the compiled start-location holder");
+    string deniedBy;
+    assert(!rt.allows("/foo", deniedBy),
+            "the attached holder must carry the configured exclude rule");
+    assert(deniedBy == "exclude[0]", deniedBy);
+    assert(rt.allows("/bar", deniedBy));
+}
+
 @("include matching and anchoring: unanchored patterns are substring matches") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter(["plan/"], []);
+    tl.filesystem.read = CategoryFilter(["plan/"], []);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.allows(PathCategory.read, AbsolutePath("/x/myplan/y")),
             "an unanchored pattern matches anywhere the substring occurs");
     assert(rt.allows(PathCategory.read, AbsolutePath("/wa/plan/x")),
             "an unanchored pattern matches its literal occurrence");
 
-    tl.filesystem.read = FilesystemLimits.CategoryFilter(["^/wa/plan/"], []);
+    tl.filesystem.read = CategoryFilter(["^/wa/plan/"], []);
     rt = buildFilesystemFilterRuntime(tl);
     assert(!rt.allows(PathCategory.read, AbsolutePath("/x/myplan/y")),
             "the ^ anchor must reject the substring occurrence");
@@ -3370,7 +3749,7 @@ codeModels:
 
 @("patterns are case-insensitive") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter(["plan/"], []);
+    tl.filesystem.read = CategoryFilter(["plan/"], []);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.allows(PathCategory.read, AbsolutePath("/wa/Plan/x")),
             "ReFilter compiles patterns with the \"i\" flag");
@@ -3380,7 +3759,7 @@ codeModels:
 
 @("exclude beats include") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter(["^/wa/"], ["/\\.git/"]);
+    tl.filesystem.read = CategoryFilter(["^/wa/"], ["/\\.git/"]);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(!rt.allows(PathCategory.read, AbsolutePath("/wa/.git/config")),
             "an exclude match must deny a path the include region accepts");
@@ -3399,25 +3778,25 @@ codeModels:
 
     // The allow-all spellings: ".*" and an empty include list.
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([".*"], []);
+    tl.filesystem.read = CategoryFilter([".*"], []);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.allows(PathCategory.read, AbsolutePath("/any/path/at/all")));
     assert(rt.allows(PathCategory.read, AbsolutePath("no-anchor-at-all")));
 
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], []);
+    tl.filesystem.read = CategoryFilter([], []);
     rt = buildFilesystemFilterRuntime(tl);
     assert(rt.allows(PathCategory.read, AbsolutePath("/any/path/at/all")));
 }
 
 @("an empty-string pattern matches everything") unittest {
     ToolLimits tl;
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([""], []);
+    tl.filesystem.read = CategoryFilter([""], []);
     auto rt = buildFilesystemFilterRuntime(tl);
     assert(rt.allows(PathCategory.read, AbsolutePath("/any/file")),
             "an empty include pattern matches every path");
     assert(rt.allows(PathCategory.read, AbsolutePath("/x/y")));
 
-    tl.filesystem.read = FilesystemLimits.CategoryFilter([], [""]);
+    tl.filesystem.read = CategoryFilter([], [""]);
     rt = buildFilesystemFilterRuntime(tl);
     assert(!rt.allows(PathCategory.read, AbsolutePath("/any/file")),
             "an empty exclude pattern denies every path");
