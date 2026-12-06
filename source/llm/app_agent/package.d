@@ -53,6 +53,7 @@ import llm.rag.reasoning_index : ReasoningIndex, loadReasoningPrompt;
 import llm.rag.access : DependentRecord, DependentStopPort, RagAccessFactory,
     ServiceLifetimeRegistry;
 import llm.session : SessionId, SessionMeta, SessionStore, isValidId;
+import llm.start_location : checkStartLocation;
 import llm.telemetry : sendSyslog;
 import llm.tui;
 import llm.utility;
@@ -1158,6 +1159,10 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
             makeLocalSetupFileStructure(LlmConfig.init);
         app.llmConf = readConfig(uconf.config, false, uconf.noCwdConfig,
                 uconf.trustedConfig, app.conf_.workArea).userToLlmConfig(app.conf_);
+        // The preflight sees the merged config, so `-w` is already folded in.
+        auto startRefusal = checkStartLocation(app.llmConf);
+        if (startRefusal.hasValue)
+            throw new Exception(startRefusal.orElse(""));
         if (app.conf_.setupDirs)
             inheritCentralUiProfile(app.llmConf);
 

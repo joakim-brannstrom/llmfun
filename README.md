@@ -6,7 +6,6 @@ An interactive AI agent with tool calling, RAG (Retrieval-Augmented Generation),
 
 - [Build and Installation](#build-and-installation)
 - [CLI Commands](#cli-commands)
-- [Examples](#examples)
 - [Global CLI Parameters](#global-cli-parameters)
 - [Slash Commands](#slash-commands)
 - [Chat Sessions](#chat-sessions)
@@ -457,68 +456,6 @@ llmfun mcp --list-tools --include "^read.*"
 llmfun mcp --list-tools --exclude "executeCommand"
 ```
 
-## Examples
-
-### Start interactive agent with local setup
-
-```bash
-llmfun agent --local-setup
-```
-
-### Add files to RAG index
-
-```bash
-llmfun rag --add --path ./docs
-```
-
-### Run a one-shot prompt
-
-```bash
-llmfun agent -p "Summarize the codebase"
-```
-
-### List RAG sources
-
-```bash
-llmfun rag --list
-```
-
-### Remove files from RAG by pattern
-
-```bash
-llmfun rag --rm --include ".*deprecated.*"
-```
-
-### Print tool metrics
-
-```bash
-llmfun tool_metrics --data llmfun/data/monitor.jsonl --number 10
-```
-
-### Live monitor tool calls
-
-```bash
-llmfun tool_metrics --data llmfun/data/monitor.jsonl --follow
-```
-
-### Start MCP server over stdio
-
-```bash
-llmfun mcp --stdio
-```
-
-### List available MCP tools
-
-```bash
-llmfun mcp --list-tools
-```
-
-### List tools matching a filter
-
-```bash
-llmfun mcp --list-tools --include "^read.*" --exclude "readMemory"
-```
-
 ## Global CLI Parameters
 
 These parameters apply to all commands:
@@ -603,6 +540,14 @@ Layer 2 values override Layer 1 values. This allows global defaults with project
 
 ### Telemetry
 
+```yaml
+telemetry:
+  syslog:
+    enabled: true # opt-in telemetry; off by default
+    ident: llmfun # tag prefixed to every record, must not be empty
+    facility: user # user | daemon | local0..local7
+```
+
 - When enabled, llmfun sends a JSON record to the system log (syslog) once per
   agent startup: timestamp, hostname, IP address, user name, application name,
   version, and the event name "startup". Every record also carries the process
@@ -611,189 +556,6 @@ Layer 2 values override Layer 1 values. This allows global defaults with project
   and by log-shipping infrastructure. The data never leaves the machine unless
   such forwarding is configured outside llmfun.
 - The feature is off by default.
-
-### Configuration Structure
-
-```yaml
-# Complete configuration reference (a ready-to-use copy lives in config/example.yaml).
-# YAML quoting rules (see "YAML notes" above): quote numeric-looking strings,
-# write empty strings as "", single-quote regexes, quote @-leading values.
-
-dataDir: llmfun/data
-memoryArea: llmfun/data/memory
-promptDir: llmfun/config/prompt
-workArea: llmfun/workarea
-agentPrompt: AGENT.md
-activeCodeModelIndex: 0
-noMemory: false
-warnIfNoApiKey: true
-skillPathsUser: []
-skillPathsSystem: []
-maxManifestSkills: 200
-maxAlwaysApplyTokens: 4000
-disableSkills: false
-consolidationInterval: 10
-
-toolLimits:
-  readFileMaxLines: 20
-  editFileMaxLines: 80
-  maxDirEntries: 50
-  grepMaxResults: 1000
-  maxSummaryLength: 200
-  maxTopicLength: 100
-  maxTopK: 20
-  maxArgLength: 200
-
-tui:
-  maxWidth: 0 # TUI max width in terminal columns (0 = unlimited, default)
-  # GUI font chain, in fallback order (see "TUI Configuration (`tui`)" below).
-  fonts: [] # empty = the builtin chain
-
-telemetry:
-  syslog:
-    enabled: true # opt-in telemetry; off by default
-    ident: llmfun
-    facility: user # user | daemon | local0..local7
-
-sandboxConfig:
-  maxOutputBytes: 1048576
-  # Every value is a CLI argument string. "0.5" and "60" must stay quoted:
-  # unquoted they would parse as decimal/integer and the config merger would
-  # silently drop the whole defaultOptions map (incl. 06_network isolation).
-  defaultOptions:
-    00_subcommand: ["run"]
-    01_cleanup: ["--rm"]
-    02_user: ["--user", "1000:1000"]
-    03_resources: ["--memory", "256m", "--cpus", "0.5"]
-    04_tmpfs: ["--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"]
-    05_timeout: ["--stop-timeout", "60"]
-    06_network: ["--network", "none"]
-    entrypoint_shell: ["sh", "-c"]
-  systemExecutionEnvironmentsFile: "execution_environments.yaml"
-  userExecutionEnvironmentsFile: ""
-
-ragPrimary:
-  path: llmfun/data/rag.sqlite3
-  description: Primary RAG database (read/write)
-
-ragSecondary:
-  user_knowledge:
-    - path: /path/to/knowledge.sqlite3
-      description: Read-only user collected knowledge base
-
-toolFilter:
-  include:
-    - '.*'
-  exclude: []
-
-toolBroker:
-  enabled: false # kill switch, per model overridable
-  groups:
-    workarea:
-      description: "Files in the agent workarea: read/write/list/search"
-      tools: [writeFile, readFile, editFile, listDirectory, grepFiles]
-  hiddenTags: [workarea] # only these groups' members start hidden
-  alwaysOn: [taskDone, listToolTags] # tool names or group names
-  neverHideTools: [taskDone]
-
-ragFilter:
-  include:
-    - '.*\.txt'
-    - '.*\.md'
-    - '.*\.d'
-    - '.*\.json'
-    - '.*\.yaml'
-  exclude:
-    - '.*deprecated.*'
-    - '.*\.git.*'
-
-ragConfig:
-  windowOverlapPercent: 50
-
-codeModels:
-  - server:
-      url: http://127.0.0.1:1234
-      type: llamaCpp
-      promptUrl: v1/completion
-      chatUrl: v1/chat/completions
-      slotUrl: slots
-      embedUrl: v1/embeddings
-      timeoutSeconds: 3600
-      httpVerbosity: 0
-      verifySslCert: true
-      maxRetries: 3
-      backoffMs: 500
-      apiKey: ""
-      jsonFields: '{"chat_template_kwargs": {"reasoning_budget": 4096, "preserve_thinking": true}}'
-    modelName: local-model
-    display: super-coder
-    temp: 0.6
-    contextSize: 128000
-    maxTokens: -1
-    reasoningBudget: 4096
-    preserveThinking: true
-
-summaryModel:
-  server:
-    url: http://127.0.0.1:1234
-    type: llamaCpp
-    promptUrl: v1/completion
-    chatUrl: v1/chat/completions
-    slotUrl: slots
-    embedUrl: v1/embeddings
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKey: ""
-  modelName: summary-model
-  prompt: SUMMARY.md
-  temp: 0.3
-  contextSize: 32768
-  contextChunkSize: 32768
-  maxTokens: 4096
-  reasoningBudget: 0
-  preserveThinking: false
-
-visionModel:
-  server:
-    url: http://127.0.0.1:1234
-    type: llamaCpp
-    promptUrl: v1/completion
-    chatUrl: v1/chat/completions
-    slotUrl: slots
-    embedUrl: v1/embeddings
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKey: ""
-  modelName: vision-model
-  systemPrompt: ""
-  temp: 0.3
-  contextSize: 32768
-  maxTokens: 4096
-  reasoningBudget: 0
-  preserveThinking: false
-  timeoutSecs: 60
-
-embedConfig:
-  type: remote
-  server:
-    url: http://127.0.0.1:1234
-    type: llamaCpp
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKey: ""
-  modelName: nomic-embed-text
-  nBatch: 512
-  dimensions: 768
-```
 
 ### Top-Level Options
 
@@ -951,13 +713,11 @@ environments:
 |-------|------|----------|-------------|
 | `type` | string | yes | Must be `"host"` |
 | `options` | object | no | Shell command prefix options (e.g. `{"00_shell": ["sh", "-c"]}`) |
-| `workingDir` | string | no | Working directory for the subprocess (supports magic words) |
+| `workingDir` | string | no | Working directory for the subprocess (supports magic words); empty means the workarea |
 | `envVars` | object or array | no | Environment variables (map: `{"KEY": "VALUE"}` or list: `["KEY=VALUE"]`) |
 | `allowedCommandPrefixes` | string[] | no | Restrict commands to these prefixes (placeholder, not enforced yet) |
 
-**Magic words** in environment config values:
-- `@{llmfun_workarea}`: Replaced with the configured workarea path
-- `@{llmfun}`: Replaced with the directory of the llmfun executable
+Environment config values accept the magic words listed under [Magic Words](#magic-words).
 
 See `config/execution_environments.yaml` for a complete example with multiple environments.
 
@@ -1132,19 +892,9 @@ Array of LLM model configurations for the agent. At least one model is required.
 
 ```yaml
 codeModels:
-  - server:
+  - server: # url, type and the other server keys: see Server Configuration
       url: http://127.0.0.1:1234
       type: llamaCpp
-      promptUrl: v1/completion
-      chatUrl: v1/chat/completions
-      slotUrl: slots
-      embedUrl: v1/embeddings
-      timeoutSeconds: 3600
-      httpVerbosity: 0
-      verifySslCert: true
-      maxRetries: 3
-      backoffMs: 500
-      apiKeyEnv: env variable to read the API key from
     modelName: local-model
     display: super-coder
     temp: 0.6
@@ -1168,7 +918,7 @@ codeModels:
 
 ### Server Configuration (`server`)
 
-Used by `codeModels`, `summaryModel`, and `embedConfig`.
+Used by `codeModels`, `summaryModel`, `visionModel`, and `embedConfig` (remote mode).
 
 ```yaml
 server:
@@ -1212,19 +962,9 @@ Configuration for the model used to compress chat history.
 
 ```yaml
 summaryModel:
-  server:
+  server: # see Server Configuration above for the full key list
     url: http://127.0.0.1:1234
     type: llamaCpp
-    promptUrl: v1/completion
-    chatUrl: v1/chat/completions
-    slotUrl: slots
-    embedUrl: v1/embeddings
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKeyEnv: "OPENAI_API_KEY"
   modelName: summary-model
   prompt: SUMMARY.md
   temp: 0.3
@@ -1253,19 +993,9 @@ Optional dedicated vision model for image processing. When configured, `loadImag
 
 ```yaml
 visionModel:
-  server:
+  server: # see Server Configuration above for the full key list
     url: http://127.0.0.1:1234
     type: llamaCpp
-    promptUrl: v1/completion
-    chatUrl: v1/chat/completions
-    slotUrl: slots
-    embedUrl: v1/embeddings
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKeyEnv: "OPENAI_API_KEY"
   modelName: vision-model
   systemPrompt: ""
   temp: 0.3
@@ -1278,7 +1008,7 @@ visionModel:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `server` | object | (required) | Server configuration (see Server Configuration) |
+| `server` | object | (required) | Server configuration (see above) |
 | `modelName` | string | (required) | Vision model name (e.g. "llava", "qwen2.5-vl") |
 | `systemPrompt` | string | "" | Custom system prompt for image description. Empty uses built-in prompt |
 | `temp` | double | 0 | Temperature for generation |
@@ -1302,15 +1032,9 @@ Configuration for the embedding backend. Supports both local (llama.cpp) and rem
 ```yaml
 embedConfig:
   type: remote
-  server:
+  server: # see Server Configuration above for the full key list
     url: http://127.0.0.1:1234
     type: llamaCpp
-    timeoutSeconds: 60
-    httpVerbosity: 0
-    verifySslCert: true
-    maxRetries: 3
-    backoffMs: 500
-    apiKeyEnv: "OPENAI_API_KEY"
   modelName: nomic-embed-text
   nBatch: 512
   dimensions: 768
@@ -1352,32 +1076,18 @@ llmfun/
 ├── config/
 │   ├── example.yaml         # Complete configuration reference
 │   ├── execution_environments.yaml   # Curated execution environments
-│   ├── prompt/              # Prompt templates and system prompts
+│   ├── prompt/              # System prompt templates loaded at startup
 │   │   └── *.md             # Markdown prompt files
-│   └── thinking/            # Thinking templates for structured reasoning
+│   └── thinking/            # Thinking templates (the getThinkingTemplate tool)
 │       └── *.md             # Structured reasoning strategy templates
 ├── data/
-│   ├── chat/                # Chat sessions (one JSON file per session)
-│   ├── memory/              # LLM-persisted memory area: one Markdown file per topic
+│   ├── chat/                # Chat sessions, one JSON file per session (doc/sessions.md)
+│   ├── memory/              # Persistent memory: one Markdown file per topic, shared across sessions
 │   ├── monitor.jsonl        # Tool call metrics log (JSONL format)
-│   ├── rag.sqlite3          # RAG database (SQLite with FTS5 and vector search)
-│   └── state.json           # Active model selection and chat session state (auto-saved)
-└── workarea/                # Agent working directory for file operations
+│   ├── rag.sqlite3          # RAG database with FTS5 full-text search and vector embeddings
+│   └── state.json           # Auto-saved: active model index, chat session id, session count, consolidation lock
+└── workarea/                # Sandbox directory where the agent creates and modifies files
 ```
-
-### Directory Details
-
-| Path | Purpose |
-|------|---------|
-| `llmfun/config/` | Configuration files and templates |
-| `llmfun/config/prompt/` | System prompt templates loaded at startup |
-| `llmfun/config/thinking/` | Thinking templates accessible via `getThinkingTemplate()` tool |
-| `llmfun/data/chat/` | Chat sessions: one JSON file per session (see `doc/sessions.md`) |
-| `llmfun/data/memory/` | Persistent memory area: one Markdown file per memory topic (shared across sessions) |
-| `llmfun/data/rag.sqlite3` | SQLite database for RAG with full-text search (FTS5) and vector embeddings |
-| `llmfun/data/state.json` | Auto-saved state (active model index, active chat session id, session count, consolidation lock) |
-| `llmfun/data/monitor.jsonl` | Tool call metrics log (JSONL format) |
-| `llmfun/workarea/` | Sandbox directory where the agent can create and modify files |
 
 ### Path Resolution Priority
 
@@ -1413,15 +1123,8 @@ llmfun requires API keys for LLM providers. These should be configured via:
   llmfun/data/
   .llmfun.yaml
   ```
-- Use environment variables for sensitive credentials when possible
 - The `OPENAI_API_KEY` environment variable is automatically checked as a fallback if no API key is specified in the configuration
-
-### CWD Config Security
-
-When the workarea is set to the current working directory (or `.`), llmfun will NOT load `.llmfun.yaml` from the CWD by default. This prevents malicious projects from injecting configuration. To allow CWD config loading:
-
-- Use `--trusted-config` flag
-- Set workarea to a different directory than CWD
+- CWD config loading (`.llmfun.yaml`) is off whenever the workarea equals the CWD; see [Multi-Layer Configuration](#multi-layer-configuration)
 
 ## Tools
 

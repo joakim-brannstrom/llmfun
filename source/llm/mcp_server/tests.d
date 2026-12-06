@@ -11,7 +11,7 @@ import llm.mcp_server.types : JsonRpcErrorCode;
 import my.filter : ReFilter;
 import my.path : AbsolutePath;
 
-import llm.config : FilesystemLimits, ToolLimits, buildFilesystemFilterRuntime;
+import llm.config : CategoryFilter, ToolLimits, buildFilesystemFilterRuntime;
 import llm.tool_call.io : FileContext, FileDirtyTracking;
 
 // --- Integration tests: MCPServer.handleMessage() ---
@@ -630,9 +630,7 @@ private class FilteredFileContextStub : FileContext {
 
         workAreaDir = dir.AbsolutePath;
         limits_ = ToolLimits();
-        limits_.filesystem.write = FilesystemLimits.CategoryFilter([], [
-            "/\\.git/"
-        ]);
+        limits_.filesystem.write = CategoryFilter([], ["/\\.git/"]);
         limits_.filesystemFilterRuntime = buildFilesystemFilterRuntime(limits_);
         mkdirRecurse(workAreaDir.toString);
     }

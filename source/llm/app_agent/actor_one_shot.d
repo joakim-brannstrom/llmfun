@@ -29,12 +29,14 @@ import llm.composition_services : BackendAdapters, CompositionServices;
 import llm.config : LlmConfig, inheritCentralUiProfile,
     makeDefaultFileStructure, makeLocalSetupFileStructure, readConfig;
 import llm.session : SessionId, SessionMeta, SessionStore, isValidId;
+import llm.start_location : checkStartLocation;
 import llm.subsystem : deinitLlmfunLocalModel, initLlmfunLocalModel;
 import llm.telemetry : sendSyslog;
 import llmfun_tui : TuiTurnState_Done, TuiTurnState_Running;
 import llm.ui.types : UiTurnData;
 import llm.ui.typed : ToolFlags, buildTypedTurns;
 import my.actor : makeSystem, scopedActor;
+import my.optional : hasValue, orElse;
 import my.path : Path;
 
 /// Upper bound for one one-shot turn and for its shutdown handshake. The bound
@@ -338,6 +340,10 @@ int appMainOneShot(UserConfig uconf, UserConfig.AgentChatConfig conf) {
             makeLocalSetupFileStructure(LlmConfig.init);
         auto config = readConfig(uconf.config, !conf.prompt.empty,
                 uconf.noCwdConfig, uconf.trustedConfig, conf.workArea).userToLlmConfig(conf);
+        // The preflight sees the merged config, so `-w` is already folded in.
+        auto startRefusal = checkStartLocation(config);
+        if (startRefusal.hasValue)
+            throw new Exception(startRefusal.orElse(""));
         if (conf.setupDirs)
             inheritCentralUiProfile(config);
         if (config.telemetry.syslog.enabled)

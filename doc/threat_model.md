@@ -166,6 +166,12 @@ MCP stdio, AgentPool) is covered.
   the skill body is read from the skill source directory, which is outside the
   filter's reach by definition (the tool reads it itself).
 
+A root-level control answers a different question and is not part of this
+filter: `startLocation.filter` refuses to *start* when the configured workarea
+or data directory root itself matches a forbidden-root pattern. It never
+narrows a per-call decision and this filter never consults it; see
+`doc/tool_broker.md` section 7 and the row in the Mitigations Summary.
+
 **Mitigation**:
 - The filter can only narrow, never widen, access. For native grep, nested
   non-symlink regular-file candidates receive containment and read-filter
@@ -182,6 +188,7 @@ MCP stdio, AgentPool) is covered.
 | `timeoutSeconds` | Subprocess execution timeout | Denial of service |
 | `maxOutputBytes` | Output stream byte limit | Resource exhaustion |
 | `toolLimits.filesystem` | Regex filter on workarea file-tool paths (see `doc/tool_broker.md`) | Accidental reads/writes outside the intended workarea scope |
+| `startLocation.filter` | Startup refusal when the workarea or dataDir root matches a forbidden-root regex list (see `doc/tool_broker.md`) | Running rooted in a location that should never have been opened |
 | Magic word scoping | Fixed magic-word set, values only; job words (`@{llmfun_src}`/`@{llmfun_dst}`) resolve only at converter invocation time | Option injection |
 
 ## User Responsibilities
@@ -220,3 +227,4 @@ Options map keys are **tag names** (logical groups like `"security"`, `"network"
 - Execution environments format: `execution_environments.yaml`
 - Implementation: `source/llm/config.d`, `source/llm/environment/`
 - Filesystem limits for file tools: `doc/tool_broker.md` (section 6)
+- Start-location preflight: `doc/tool_broker.md` (section 7)

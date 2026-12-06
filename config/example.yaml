@@ -55,6 +55,16 @@
   #     include: []
   #     exclude: []
 
+# startLocation:
+#   # Refuse to START when the workarea or the data directory root matches a
+#   # forbidden-root pattern. Opt-in and shallow: paths below the root stay
+#   # unrestricted (toolLimits.filesystem does that). Matching is case-insensitive
+#   # and unanchored, so anchor both ends: '^/foo$' forbids exactly /foo,
+#   # '^/foo($|/)' forbids it and every root below. Details: doc/tool_broker.md section 7.
+#   filter:
+#     include: []            # empty = allow every root
+#     exclude: ['^/foo$', '^/home/[^/]+/batman-[0-9]+$']
+
 # tui:
 #   # Maximum TUI width in terminal columns. 0 = unlimited (default).
 #   # Values must be 0 or >= 40. On platforms whose terminals cap row width

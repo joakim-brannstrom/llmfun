@@ -352,7 +352,79 @@ errors.
 
 ---
 
-## 7. Known Gaps & Maintenance
+## 7. Start Location Preflight
+
+A second, independent control answers "should this process have been started
+rooted here at all?". It is **not** an extension of the filter in section 6:
+different config key, different code path, different response (refuse to start,
+exit code 1 instead of deny a call and let the model re-plan).
+
+**Configuration.**
+
+```yaml
+startLocation:
+  filter:
+    include: []                                   # empty = allow every root
+    exclude: ['^/foo$', '^/home/[^/]+/batman-[0-9]+$']
+```
+
+**Semantics.**
+
+| Configuration | Effect |
+| :--- | :--- |
+| `startLocation` absent, or `filter: {}` | unrestricted (opt-in, the holder is built disabled) |
+| `exclude` only | allow every root except the matching ones |
+| `include` only | only matching roots may be used; a miss is refused with `startLocation.filter.include` |
+| `include` + `exclude` | include region minus excludes (exclude wins) |
+| `workArea` or `dataDir` denied | the process refuses to start, exit code 1 |
+| both denied | one message: the workarea |
+
+**Subjects.** Exactly two, evaluated in this fixed order: the configured
+`workArea`, then the configured `dataDir`. Each is resolved to a real absolute
+path first (tilde expanded, relative resolved, symlinks resolved); a subject
+that does not exist yet is matched as its nearest existing ancestor plus the
+lexical remainder. `workArea` and `dataDir` may be the same directory.
+
+**Anchoring rule (the trap this control invites).** Exactly one path is matched
+and nothing is descended, so patterns must anchor both ends:
+
+- `^/foo$` forbids the root `/foo` and nothing else - `/foobar` still runs.
+- `^/foo($|/)` forbids `/foo` and any root below it.
+- `^/foo/` does **not** forbid `/foo` (it would only match `/foo/<something>`).
+- A pattern written for a descendant (e.g. `/\.ssh/`) fires only if the root
+  itself is such a descendant path. Subtree protection is section 6's job.
+
+Matching is case-insensitive and unanchored (`my.filter.ReFilter`), and the
+message quotes the path that was matched, so a tilde or symlink surprise is
+distinguishable from a pattern mistake.
+
+**Refusal surface.** One line at error level, therefore on stderr - stdout stays
+clean for `mcp --stdio` JSON-RPC:
+
+```
+error: workarea '/resolved/path' is forbidden (startLocation.filter.exclude[0]). Refusing to start.
+error: dataDir '/configured/path' cannot be resolved (startLocation.realpath: EACCES). Refusing to start.
+```
+
+Resolution is fail-closed: any error other than "does not exist yet" refuses the
+start. The preflight runs once per process, on the config each entry point
+considers final (`agent` after the `-w`/`--workarea` merge, `mcp` as read;
+`rag` deliberately does not run it - that subcommand opens a database and
+exits). There is no CLI flag that bypasses it, and a new production subcommand
+that reads configuration must decide the same question explicitly.
+
+**Limits.** This is not a sandbox: `execute_command` reaches whatever the mount
+set exposes, paths below the root are out of scope, a dangling symlink root is
+matched under its own name, a symlink created after the check is not re-checked,
+and `--local-setup` may create the empty default-relative data and workarea
+directories before the refusal (no data file is written). Configuration is the
+trust root - the last config layer wins, so a project `.llmfun.yaml` can relax a
+system-level rule; run with `--no-cwd-config` plus `LLMFUN_SYSTEM_CONFIG` to make
+the rule operator-owned.
+
+---
+
+## 8. Known Gaps & Maintenance
 
 - **Cache-hit reporting is dropped on the floor:** the OpenAI-style and DeepSeek
   usage payloads carry per-request cache-hit fields, and llama.cpp exposes a

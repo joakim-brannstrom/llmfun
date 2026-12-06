@@ -97,7 +97,7 @@ string loadReasoningPrompt(LlmConfig conf) {
     string[] warnings;
     auto prompt = loadReasoningPrompt(conf, warnings);
     foreach (w; warnings)
-        logger.warningf("%s", w);
+        logger.warning(w);
     return prompt;
 }
 

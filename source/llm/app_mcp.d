@@ -37,6 +37,7 @@ import llm.app_config : UserConfig;
 import llm.config : LlmConfig, readConfig;
 import llm.mcp_server.transport : StdioTransport, Transport;
 import llm.mcp_server : McpServerActor, ReadyReply, StdioReaderActor;
+import llm.start_location : checkStartLocation, reportStartLocationRefusal;
 
 int appMain(UserConfig uconf, UserConfig.Mcp conf) {
     import colorlog;
@@ -58,6 +59,11 @@ int appMain(UserConfig uconf, UserConfig.Mcp conf) {
         logger.errorf("Failed to read configuration: %s", e.msg).collectException;
         return 1;
     }
+
+    // stderr only: the stdio transport owns stdout, so the success line is
+    // suppressed there at any verbosity.
+    if (reportStartLocationRefusal(checkStartLocation(llmConf, trace: !conf.stdio)))
+        return 1;
 
     if (conf.listTools) {
         listTools(uconf, conf, llmConf);
