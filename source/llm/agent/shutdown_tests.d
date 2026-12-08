@@ -513,7 +513,7 @@ version (unittest) {
             this.trace = trace;
         }
 
-        protected override void publishTerminal(TurnTerminal terminal) {
+        override void publishTerminal(TurnTerminal terminal) {
             trace.record("terminal");
             super.publishTerminal(terminal);
         }
@@ -521,8 +521,11 @@ version (unittest) {
         // The global stop flag is process-wide; recording the request on this
         // actor's trace keeps an assertion about "did THIS actor ask to stop"
         // deterministic while other tests drive the same flag.
-        override void requestStop() {
-            trace.record("stopRequest");
+        override void requestStop() nothrow {
+            try
+                trace.record("stopRequest");
+            catch (Exception e)
+                assert(false, "stop-request trace failed: " ~ e.msg);
             super.requestStop();
         }
     }

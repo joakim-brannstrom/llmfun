@@ -670,8 +670,30 @@ struct AgentApp {
         actorPipelineDisplayActive_ = false;
     }
 
-    // TODO: make the method nothrow to ensure it never accidentally exited
-    package AgentStatus runAgent(string query) {
+    /// One submitted line. The shell's read loop outlives every input, so the
+    /// dispatch below cannot throw: an Exception becomes a notice to the user
+    /// and the loop keeps running.
+    package AgentStatus runAgent(string query) nothrow {
+        try
+            return dispatchInput(query);
+        catch (Exception e) {
+            reportInputFailure(e.msg);
+            return AgentStatus.active;
+        }
+    }
+
+    /// A notice is best effort: if even the notice cannot be delivered, the
+    /// failure goes to the log and the read loop still survives.
+    private void reportInputFailure(string message) nothrow {
+        try
+            sendChatMessage("error: input dispatch failed: %s", message);
+        catch (Exception e)
+            logger.errorf("input dispatch failed: %s (notice failed: %s)",
+                    message, e.msg).collectException;
+    }
+
+    /// Route one submitted line: a slash command, or a turn for the agent.
+    private AgentStatus dispatchInput(string query) {
         if (pipelineInvocationActive_ && query != "/quit" && query != "/q" && query != "/exit") {
             sendChatMessage(
                     "error: input submitted during a pipeline invocation was not run; resubmit it after close");

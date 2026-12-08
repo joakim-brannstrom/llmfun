@@ -7,6 +7,7 @@ version (unittest) {
     import core.thread : Thread;
     import core.time : Duration;
     import std.algorithm : canFind, filter, map;
+    import std.traits : Parameters;
     import std.array : array;
     import std.datetime : dur;
     import std.json : JSONValue, parseJSON;
@@ -37,6 +38,7 @@ version (unittest) {
     import llm.types : IStreamCallback, ProcessResult;
     import my.actor;
     import my.actor.channel : Channel;
+    import my.actor.registration : isMessageMethod;
     import my.actor.system_msg : DownMsg;
     import my.filter : ReFilter;
     import my.path : AbsolutePath, Path;
@@ -397,15 +399,15 @@ version (unittest) {
     private final class ControlledCancellation {
         bool requested;
 
-        void request() {
+        void request() nothrow {
             requested = true;
         }
 
-        void clear() {
+        void clear() nothrow {
             requested = false;
         }
 
-        bool isRequested() {
+        bool isRequested() nothrow {
             return requested;
         }
     }
@@ -712,25 +714,30 @@ version (unittest) {
             this.deferStart = deferStart;
         }
 
-        protected override void requestStop() {
+        override void requestStop() nothrow {
             observedFactory.cancellation.request();
         }
 
-        protected override void clearStopRequest() {
+        override void clearStopRequest() nothrow {
             observedFactory.cancellation.clear();
         }
 
-        protected override bool stopRequested() {
+        override bool stopRequested() nothrow {
             return observedFactory.cancellation.isRequested();
         }
 
-        override void onSpawn(ActorRef self) {
+        override void onSpawn(ActorRef self) nothrow {
             if (!deferStart) {
                 super.onSpawn(self);
                 return;
             }
-            captureSelf(self);
-            sendTest(observer, "controlledSpawned", ControlledSpawned(true));
+            // A harness that cannot arm its own controlled spawn cannot run
+            // the scenario, so the failure is fatal to this thread.
+            try {
+                captureSelf(self);
+                sendTest(observer, "controlledSpawned", ControlledSpawned(true));
+            } catch (Exception e)
+                assert(false, "controlled spawn failed: " ~ e.msg);
         }
 
         void startAfterMonitor() {
@@ -772,7 +779,7 @@ version (unittest) {
             sendTest(observer, "controlledScheduleArmed", ControlledScheduleArmed(0));
         }
 
-        protected override void beforeContinuationSend() {
+        override void beforeContinuationSend() {
             ++scheduleCount;
             if (failContinuationSend) {
                 failContinuationSend = false;
@@ -833,7 +840,7 @@ version (unittest) {
             observedFactory.trace.events = null;
         }
 
-        protected override void publishStats(AgentStats stats) {
+        override void publishStats(AgentStats stats) {
             ++statsPublicationCount;
             lastStats = stats;
             if (failStats) {
@@ -843,7 +850,7 @@ version (unittest) {
             super.publishStats(stats);
         }
 
-        protected override void publishTerminal(TurnTerminal terminal) {
+        override void publishTerminal(TurnTerminal terminal) {
             ++terminalCount;
             if (failHost) {
                 failHost = false;
