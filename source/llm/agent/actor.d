@@ -773,6 +773,8 @@ class AgentActor {
         bool lastResultAvailable;
         bool resumeAllowed;
         bool viewRecoveryRequired;
+        /// Set once `self` holds this actor's own handle.
+        bool spawned;
     }
 
     this(AgentResourceFactory resources, AgentSessionPort sessions, AgentBootstrap bootstrap, WeakAddress supervisor,
@@ -792,12 +794,184 @@ class AgentActor {
         this.telemetry = telemetry;
     }
 
-    void onSpawn(ActorRef self) {
+    // Message handlers are `nothrow`: this actor ends when the shell asks it
+    // to, never because a handler met an Exception. An `Error` still ends the
+    // thread - it is not an exception and nothing here catches it. A handler
+    // body therefore stays an ordinary method that may throw, and the boundary
+    // around it converts the failure into the typed result the protocol
+    // already carries for that exchange. No conversion swallows: the failure
+    // reaches the host as a `CommandResult`, an `ActiveSessionChanged`, an
+    // `AttachmentUnavailable`, a `PipelineMetricResult` or the run's
+    // `ProcessResult`, and the line stays in the log.
+
+    /// Diagnostics for a handler failure. The logger is the only thing here
+    /// that can throw, so whatever it raises is collected.
+    private void logDispatchFailure(string handler, string detail) nothrow {
+        logger.errorf("agent %s %s failed: %s", bootstrap.agentId, handler,
+                detail).collectException;
+    }
+
+    /// Answer a correlated command with the protocol's refusal.
+    private void refuseDispatch(string handler, string requestId, string detail) nothrow {
+        if (requestId.length == 0) {
+            logDispatchFailure(handler, detail);
+            return;
+        }
+        sendCommandResult(CommandResult(requestId, CommandResultKind.rejected,
+                handler ~ ": " ~ detail));
+    }
+
+    /// Answer a pipeline-display command on the port the pipeline reads.
+    private void refusePipelineDispatch(string handler, string requestId, string detail) nothrow {
+        if (requestId.length == 0) {
+            logDispatchFailure(handler, detail);
+            return;
+        }
+        sendPipelineDisplayResult(CommandResult(requestId,
+                CommandResultKind.rejected, handler ~ ": " ~ detail));
+    }
+
+    /// Answer a successor activation or recovery: the session host correlates
+    /// it on the delete `operationId` and additionally requires the inner
+    /// result to carry the activation/recovery `requestId`, which is a
+    /// different value (`<operationId>-activate`). `newActiveId` stays empty -
+    /// the assignment did not change - and the real error is what the host
+    /// reports.
+    private void refuseActivation(string handler, string operationId,
+            string requestId, string expectedActiveId, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        ActiveSessionChanged changed;
+        changed.operationId = operationId;
+        changed.oldActiveId = expectedActiveId;
+        changed.result = CommandResult(requestId, CommandResultKind.failed, handler ~ ": " ~ detail);
+        changed.session = snapshotOrEmpty(handler);
+        publishActiveSessionChanged(changed);
+    }
+
+    /// Answer active metadata: the host correlates on the request id and
+    /// requires the identity to be unchanged, so an unchanged `oldActiveId`
+    /// and `newActiveId` are what carries the failure instead of masking it as
+    /// a different session.
+    private void refuseMetadata(string handler, string requestId, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        auto current = snapshotOrEmpty(handler);
+        ActiveSessionChanged changed;
+        changed.operationId = requestId;
+        changed.oldActiveId = current.descriptor.sessionId;
+        changed.newActiveId = current.descriptor.sessionId;
+        changed.result = CommandResult(requestId, CommandResultKind.failed, handler ~ ": " ~ detail);
+        changed.session = current;
+        publishActiveSessionChanged(changed);
+    }
+
+    /// Answer a session assignment: the host correlates on the request id, and
+    /// an empty `newActiveId` is how it tells "not activated" from "activated".
+    private void refuseAssignment(string handler, string requestId, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        auto current = snapshotOrEmpty(handler);
+        publishActiveSessionChanged(requestId, current.descriptor.sessionId,
+                null, current, CommandResultKind.failed, handler ~ ": " ~ detail);
+    }
+
+    /// The session snapshot a failure reply carries. An unusable controller
+    /// reports an empty one rather than hiding the failure behind it.
+    private SessionMetaSnapshot snapshotOrEmpty(string handler) nothrow {
+        try
+            return sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
+        catch (Exception e) {
+            logDispatchFailure(handler, "session snapshot unavailable: " ~ e.msg);
+            return SessionMetaSnapshot.init;
+        }
+    }
+
+    /// Tell the supervisor the view can no longer be trusted, so it asks for a
+    /// recovery instead of believing an ack that never landed.
+    private void refuseAttachment(string handler, AttachmentUnavailable unavailable, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        unavailable.error = handler ~ ": " ~ detail;
+        try
+            publishAttachmentUnavailable(unavailable);
+        catch (Exception e)
+            logDispatchFailure(handler, "attachment failure publication failed: " ~ e.msg);
+    }
+
+    /// Reject a fence the display could not apply: the pipeline must not read
+    /// an unapplied fence as satisfied.
+    private void refuseLaneFence(string handler, LaneFenceAck ack, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        if (pipelineReplies is null) {
+            logDispatchFailure(handler, "a rejected fence has no pipeline host");
+            return;
+        }
+        auto rejected = ack;
+        rejected.accepted = false;
+        rejected.error = handler ~ ": " ~ detail;
+        try
+            pipelineReplies.pipelineFenceAck(rejected);
+        catch (Exception e)
+            logDispatchFailure(handler, "fence reply failed: " ~ e.msg);
+    }
+
+    /// Reject a metric delta the display could not ingest.
+    private void refuseMetricDelta(string handler, string deltaId, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        PipelineMetricResult result;
+        result.deltaId = deltaId;
+        result.error = handler ~ ": " ~ detail;
+        try {
+            if (pipelineReplies !is null)
+                pipelineReplies.pipelineMetricResult(result);
+            else if (!supervisor.empty)
+                dynSend(supervisor, "pipelineMetricResult", result);
+        } catch (Exception e)
+            logDispatchFailure(handler, "metric result publication failed: " ~ e.msg);
+    }
+
+    /// End the active run with a typed failure instead of dying mid-turn.
+    /// Without an active run there is no terminal to end, so the failure is
+    /// answered on the command port the request came from, if it had one.
+    private void refuseRunStep(string handler, string detail, string requestId = null) nothrow {
+        logDispatchFailure(handler, detail);
+        if (activeRunId.length == 0) {
+            refuseDispatch(handler, requestId, detail);
+            return;
+        }
+        try
+            failAdvance(handler ~ ": " ~ detail);
+        catch (Exception e)
+            logDispatchFailure(handler, "run failure publication failed: " ~ e.msg);
+    }
+
+    /// A control notification that could not be applied leaves its graceful
+    /// path wedged, so the agent ends here. The supervisor's missing
+    /// `AgentStopped` accounting is the honest record of that outcome.
+    private void abortDispatch(string handler, string detail) nothrow {
+        logDispatchFailure(handler, detail);
+        notifyPipelineAgentDied(handler ~ ": " ~ detail);
+        if (spawned)
+            self.forceShutdown();
+    }
+
+    void onSpawn(ActorRef self) nothrow {
+        try
+            handleSpawn(self);
+        catch (Exception e)
+            failBootstrap("agent spawn failed: " ~ e.msg);
+    }
+
+    private void handleSpawn(ActorRef self) {
         captureSelf(self);
         start();
     }
 
-    void start() {
+    void start() nothrow {
+        try
+            handleStart();
+        catch (Exception e)
+            failBootstrap("agent start failed: " ~ e.msg);
+    }
+
+    private void handleStart() {
         if (state != AgentLifecycleState.construction) {
             logger.tracef("agent %s ignored start in state %s", bootstrap.agentId, state);
             return;
@@ -895,7 +1069,14 @@ class AgentActor {
         }
     }
 
-    void attachView(AttachView command) {
+    void attachView(AttachView command) nothrow {
+        try
+            handleAttachView(command);
+        catch (Exception e)
+            refuseDispatch("attachView", command.requestId, e.msg);
+    }
+
+    private void handleAttachView(AttachView command) {
         const attachable = state == AgentLifecycleState.waiting || state == AgentLifecycleState.running
             || state == AgentLifecycleState.stopping || state == AgentLifecycleState.blocked;
         if (attachment is null || localResources is null || !attachable || shutdownRequested
@@ -924,7 +1105,14 @@ class AgentActor {
         attachment.attach(command, continuationOutstanding);
     }
 
-    void detachView(DetachView command) {
+    void detachView(DetachView command) nothrow {
+        try
+            handleDetachView(command);
+        catch (Exception e)
+            refuseDispatch("detachView", command.requestId, e.msg);
+    }
+
+    private void handleDetachView(DetachView command) {
         const deferredMatch = hasDeferredPipelineAttachment && command.agentId == deferredPipelineAttachment.agentId
             && command.attachmentEpoch == deferredPipelineAttachment.attachmentEpoch;
         const currentMatch = attachment !is null && command.agentId == attachment.currentAgentId
@@ -947,7 +1135,20 @@ class AgentActor {
                     CommandResultKind.succeeded, null));
     }
 
-    void snapshotAck(SnapshotAck ack) {
+    void snapshotAck(SnapshotAck ack) nothrow {
+        try
+            handleSnapshotAck(ack);
+        catch (Exception e) {
+            AttachmentUnavailable unavailable;
+            unavailable.agentId = ack.agentId;
+            unavailable.attachmentEpoch = ack.attachmentEpoch;
+            unavailable.operationId = ack.operationId;
+            unavailable.snapshotId = ack.snapshotId;
+            refuseAttachment("snapshotAck", unavailable, e.msg);
+        }
+    }
+
+    private void handleSnapshotAck(SnapshotAck ack) {
         if (attachment is null)
             return;
         sampleCommandMailbox();
@@ -966,7 +1167,22 @@ class AgentActor {
         recordSnapshotExhaustion(pendingBefore);
     }
 
-    void readyAck(ReadyAck ack) {
+    void readyAck(ReadyAck ack) nothrow {
+        try
+            handleReadyAck(ack);
+        catch (Exception e) {
+            AttachmentUnavailable unavailable;
+            unavailable.agentId = ack.agentId;
+            unavailable.attachmentEpoch = ack.attachmentEpoch;
+            unavailable.operationId = ack.operationId;
+            unavailable.runId = ack.runId;
+            unavailable.terminalId = ack.terminalId;
+            unavailable.displayId = ack.displayId;
+            refuseAttachment("readyAck", unavailable, e.msg);
+        }
+    }
+
+    private void handleReadyAck(ReadyAck ack) {
         if (attachment !is null)
             attachment.acknowledge(ack);
         if (pipelineDisplay !is null)
@@ -976,14 +1192,28 @@ class AgentActor {
             finishPipelineRestoration();
     }
 
-    void laneFenceAck(LaneFenceAck ack) {
+    void laneFenceAck(LaneFenceAck ack) nothrow {
+        try
+            handleLaneFenceAck(ack);
+        catch (Exception e)
+            refuseLaneFence("laneFenceAck", ack, e.msg);
+    }
+
+    private void handleLaneFenceAck(LaneFenceAck ack) {
         if (pipelineDisplay !is null)
             pipelineDisplay.acknowledgeFence(ack);
         if (pipelineReplies !is null)
             pipelineReplies.pipelineFenceAck(ack);
     }
 
-    void pipelineMetricDelta(PipelineMetricDelta delta) {
+    void pipelineMetricDelta(PipelineMetricDelta delta) nothrow {
+        try
+            handlePipelineMetricDelta(delta);
+        catch (Exception e)
+            refuseMetricDelta("pipelineMetricDelta", delta.deltaId, e.msg);
+    }
+
+    private void handlePipelineMetricDelta(PipelineMetricDelta delta) {
         PipelineMetricResult result;
         if (pipelineDisplay is null) {
             result.deltaId = delta.deltaId.idup;
@@ -1004,7 +1234,23 @@ class AgentActor {
             logger.errorf("pipeline metric result publication failed: %s", e.msg);
     }
 
-    void viewAckTimeout(ViewAckTimeout timeout) {
+    void viewAckTimeout(ViewAckTimeout timeout) nothrow {
+        try
+            handleViewAckTimeout(timeout);
+        catch (Exception e) {
+            AttachmentUnavailable unavailable;
+            unavailable.agentId = timeout.agentId;
+            unavailable.attachmentEpoch = timeout.attachmentEpoch;
+            unavailable.operationId = timeout.operationId;
+            unavailable.snapshotId = timeout.snapshotId;
+            unavailable.runId = timeout.runId;
+            unavailable.terminalId = timeout.terminalId;
+            unavailable.displayId = timeout.displayId;
+            refuseAttachment("viewAckTimeout", unavailable, e.msg);
+        }
+    }
+
+    private void handleViewAckTimeout(ViewAckTimeout timeout) {
         sampleCommandMailbox();
         const pendingBefore = attachment !is null
             && attachment.state == AttachmentState.snapshotPending;
@@ -1020,7 +1266,14 @@ class AgentActor {
             pipelineDisplay.expire(timeout);
     }
 
-    void beginPipelineDisplay(BeginPipelineDisplay command) {
+    void beginPipelineDisplay(BeginPipelineDisplay command) nothrow {
+        try
+            handleBeginPipelineDisplay(command);
+        catch (Exception e)
+            refusePipelineDispatch("beginPipelineDisplay", command.requestId, e.msg);
+    }
+
+    private void handleBeginPipelineDisplay(BeginPipelineDisplay command) {
         if (pipelineDisplay is null) {
             sendPipelineDisplayResult(CommandResult(command.requestId.idup,
                     CommandResultKind.rejected, "pipeline display support is unavailable"));
@@ -1045,7 +1298,14 @@ class AgentActor {
         sendPipelineDisplayResult(result);
     }
 
-    void endPipelineDisplay(EndPipelineDisplay command) {
+    void endPipelineDisplay(EndPipelineDisplay command) nothrow {
+        try
+            handleEndPipelineDisplay(command);
+        catch (Exception e)
+            refusePipelineDispatch("endPipelineDisplay", command.requestId, e.msg);
+    }
+
+    private void handleEndPipelineDisplay(EndPipelineDisplay command) {
         if (pipelineDisplay is null) {
             sendPipelineDisplayResult(CommandResult(command.requestId.idup,
                     CommandResultKind.rejected, "pipeline display support is unavailable"));
@@ -1056,7 +1316,14 @@ class AgentActor {
             sendPipelineDisplayResult(result);
     }
 
-    void subscribeStats(SubscribeStats command) {
+    void subscribeStats(SubscribeStats command) nothrow {
+        try
+            handleSubscribeStats(command);
+        catch (Exception e)
+            refuseDispatch("subscribeStats", command.requestId, e.msg);
+    }
+
+    private void handleSubscribeStats(SubscribeStats command) {
         if (statsPublisher is null || command.subscriber.empty || shutdownRequested) {
             rejectCommand(command.requestId, "stats subscription requires a live subscriber");
             return;
@@ -1067,7 +1334,14 @@ class AgentActor {
         sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
     }
 
-    void startTurn(StartTurn command) {
+    void startTurn(StartTurn command) nothrow {
+        try
+            handleStartTurn(command);
+        catch (Exception e)
+            refuseRunStep("startTurn", e.msg, command.requestId);
+    }
+
+    private void handleStartTurn(StartTurn command) {
         sampleCommandMailbox();
         if (!canAcceptRun || command.runId.length == 0 || command.query.length == 0) {
             rejectCommand(command.requestId,
@@ -1095,7 +1369,14 @@ class AgentActor {
         }
     }
 
-    void resumeTurn(ResumeTurn command) {
+    void resumeTurn(ResumeTurn command) nothrow {
+        try
+            handleResumeTurn(command);
+        catch (Exception e)
+            refuseRunStep("resumeTurn", e.msg, command.requestId);
+    }
+
+    private void handleResumeTurn(ResumeTurn command) {
         if (!canAcceptRun || !resumeAllowed || command.runId.length == 0) {
             rejectCommand(command.requestId,
                     "resume requires waiting state, a stable resumable boundary and a run id");
@@ -1120,7 +1401,14 @@ class AgentActor {
         }
     }
 
-    void stageSuccessor(StageSuccessor command) {
+    void stageSuccessor(StageSuccessor command) nothrow {
+        try
+            handleStageSuccessor(command);
+        catch (Exception e)
+            refuseDispatch("stageSuccessor", command.requestId, e.msg);
+    }
+
+    private void handleStageSuccessor(StageSuccessor command) {
         if (!sessionDeletionAllowed) {
             rejectCommand(command.requestId,
                     "active deletion requires waiting state without pipeline display or pending lifecycle");
@@ -1129,7 +1417,15 @@ class AgentActor {
         sendCommandResult(sessions.stageSuccessor(command));
     }
 
-    void recoverActiveDelete(RecoverActiveDelete command) {
+    void recoverActiveDelete(RecoverActiveDelete command) nothrow {
+        try
+            handleRecoverActiveDelete(command);
+        catch (Exception e)
+            refuseActivation("recoverActiveDelete", command.operationId,
+                    command.requestId, command.expectedActiveId, e.msg);
+    }
+
+    private void handleRecoverActiveDelete(RecoverActiveDelete command) {
         const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
         CommandResultKind kind;
         string error;
@@ -1154,7 +1450,15 @@ class AgentActor {
         publishActiveSessionChanged(changed);
     }
 
-    void activateSuccessor(ActivateSuccessor command) {
+    void activateSuccessor(ActivateSuccessor command) nothrow {
+        try
+            handleActivateSuccessor(command);
+        catch (Exception e)
+            refuseActivation("activateSuccessor", command.operationId,
+                    command.requestId, command.expectedActiveId, e.msg);
+    }
+
+    private void handleActivateSuccessor(ActivateSuccessor command) {
         ActiveSessionChanged cached;
         if (sessions !is null && sessions.cachedSuccessorActivation(command.operationId, cached)) {
             publishActiveSessionChanged(cached);
@@ -1183,7 +1487,14 @@ class AgentActor {
         publishActiveSessionChanged(changed);
     }
 
-    void renameActive(RenameActive command) {
+    void renameActive(RenameActive command) nothrow {
+        try
+            handleRenameActive(command);
+        catch (Exception e)
+            refuseMetadata("renameActive", command.requestId, e.msg);
+    }
+
+    private void handleRenameActive(RenameActive command) {
         const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
         auto kind = CommandResultKind.succeeded;
         string error;
@@ -1208,7 +1519,14 @@ class AgentActor {
         publishActiveSessionChanged(changed);
     }
 
-    void setActivePin(SetActivePin command) {
+    void setActivePin(SetActivePin command) nothrow {
+        try
+            handleSetActivePin(command);
+        catch (Exception e)
+            refuseMetadata("setActivePin", command.requestId, e.msg);
+    }
+
+    private void handleSetActivePin(SetActivePin command) {
         const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
         const allowed = activeMetadataAllowed;
         ActiveSessionChanged changed;
@@ -1224,7 +1542,14 @@ class AgentActor {
         publishActiveSessionChanged(changed);
     }
 
-    void assignSession(AssignSession command) {
+    void assignSession(AssignSession command) nothrow {
+        try
+            handleAssignSession(command);
+        catch (Exception e)
+            refuseAssignment("assignSession", command.requestId, e.msg);
+    }
+
+    private void handleAssignSession(AssignSession command) {
         const current = sessions is null ? SessionMetaSnapshot.init : sessions.snapshot();
         const assignable = localResources !is null && projection !is null
             && runFinalizer !is null && !runFinalizer.active
@@ -1328,7 +1653,14 @@ class AgentActor {
                 ? CommandResultKind.succeeded : CommandResultKind.failed, failures.join("; "));
     }
 
-    void stopTurn(StopTurn command) {
+    void stopTurn(StopTurn command) nothrow {
+        try
+            handleStopTurn(command);
+        catch (Exception e)
+            refuseDispatch("stopTurn", command.requestId, e.msg);
+    }
+
+    private void handleStopTurn(StopTurn command) {
         if (activeRunId.length != 0 && command.runId.length != 0 && command.runId != activeRunId) {
             rejectCommand(command.requestId, "stop identifies a different active run");
             return;
@@ -1344,7 +1676,14 @@ class AgentActor {
         }
     }
 
-    void shutdown(Shutdown command) {
+    void shutdown(Shutdown command) nothrow {
+        try
+            handleShutdown(command);
+        catch (Exception e)
+            refuseDispatch("shutdown", command.requestId, e.msg);
+    }
+
+    private void handleShutdown(Shutdown command) {
         if (shutdownController is null) {
             rejectCommand(command.requestId, "shutdown controller is unavailable");
             return;
@@ -1367,18 +1706,39 @@ class AgentActor {
         beginShutdownSafePoint();
     }
 
-    void diDrained(DiDrained outcome) {
+    void diDrained(DiDrained outcome) nothrow {
+        try
+            handleDiDrained(outcome);
+        catch (Exception e)
+            abortDispatch("diDrained", e.msg);
+    }
+
+    private void handleDiDrained(DiDrained outcome) {
         if (shutdownController !is null)
             shutdownController.diDrained(outcome);
     }
 
-    void agentShutdownTimeout(AgentShutdownTimeout timeout) {
+    void agentShutdownTimeout(AgentShutdownTimeout timeout) nothrow {
+        try
+            handleAgentShutdownTimeout(timeout);
+        catch (Exception e)
+            abortDispatch("agentShutdownTimeout", e.msg);
+    }
+
+    private void handleAgentShutdownTimeout(AgentShutdownTimeout timeout) {
         telemetryOrCreate().recordDrainTimeout();
         if (shutdownController !is null)
             shutdownController.deadline(timeout);
     }
 
-    void clearChat(ClearChat command) {
+    void clearChat(ClearChat command) nothrow {
+        try
+            handleClearChat(command);
+        catch (Exception e)
+            refuseDispatch("clearChat", command.requestId, e.msg);
+    }
+
+    private void handleClearChat(ClearChat command) {
         if (!waitingWithResources) {
             rejectCommand(command.requestId, "clear is waiting-only");
             return;
@@ -1423,7 +1783,14 @@ class AgentActor {
         finishHistoryCommand(command.requestId, failures);
     }
 
-    void forceCompact(ForceCompact command) {
+    void forceCompact(ForceCompact command) nothrow {
+        try
+            handleForceCompact(command);
+        catch (Exception e)
+            refuseDispatch("forceCompact", command.requestId, e.msg);
+    }
+
+    private void handleForceCompact(ForceCompact command) {
         if (!waitingWithResources) {
             rejectCommand(command.requestId, "compact is waiting-only");
             return;
@@ -1473,7 +1840,14 @@ class AgentActor {
         finishHistoryCommand(command.requestId, failures);
     }
 
-    void changeModel(ChangeModel command) {
+    void changeModel(ChangeModel command) nothrow {
+        try
+            handleChangeModel(command);
+        catch (Exception e)
+            refuseDispatch("changeModel", command.requestId, e.msg);
+    }
+
+    private void handleChangeModel(ChangeModel command) {
         if (!waitingWithResources || pipelineDisplayActive) {
             rejectCommand(command.requestId,
                     "model change requires waiting state without pipeline display");
@@ -1508,7 +1882,14 @@ class AgentActor {
         sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
     }
 
-    void refreshPrompt(RefreshPrompt command) {
+    void refreshPrompt(RefreshPrompt command) nothrow {
+        try
+            handleRefreshPrompt(command);
+        catch (Exception e)
+            refuseDispatch("refreshPrompt", command.requestId, e.msg);
+    }
+
+    private void handleRefreshPrompt(RefreshPrompt command) {
         if (!waitingWithResources || pipelineDisplayActive) {
             rejectCommand(command.requestId,
                     "prompt refresh requires waiting state without pipeline display");
@@ -1525,7 +1906,14 @@ class AgentActor {
         sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
     }
 
-    void continueRun(ContinueRun message) {
+    void continueRun(ContinueRun message) nothrow {
+        try
+            handleContinueRun(message);
+        catch (Exception e)
+            refuseRunStep("continueRun", e.msg);
+    }
+
+    private void handleContinueRun(ContinueRun message) {
         if ((state != AgentLifecycleState.running && state != AgentLifecycleState.stopping) || !continuationOutstanding
                 || !runFinalizer.active || message.runId != activeRunId
                 || message.continuationId != expectedContinuationId) {
@@ -1573,7 +1961,14 @@ class AgentActor {
         finishStableRun();
     }
 
-    void onExit(ExitMsg _) {
+    void onExit(ExitMsg msg) nothrow {
+        try
+            handleExit(msg);
+        catch (Exception e)
+            abortDispatch("onExit", e.msg);
+    }
+
+    private void handleExit(ExitMsg msg) {
         if (shutdownController is null || shutdownController.state != AgentLifecycleState.stopped)
             telemetryOrCreate().recordAgentStopped(false);
         notifyPipelineAgentDied("agent terminated during pipeline control");
@@ -1592,8 +1987,9 @@ class AgentActor {
         self.forceShutdown();
     }
 
-    final void captureSelf(ActorRef self) {
+    package final void captureSelf(ActorRef self) {
         this.self = self;
+        spawned = true;
         telemetryOrCreate();
         if (runFinalizer is null)
             runFinalizer = new RunFinalizer;
@@ -1608,7 +2004,7 @@ class AgentActor {
             viewSink = new ActorViewSink(this);
     }
 
-    final AgentInitialState initialStateSnapshot() {
+    package final AgentInitialState initialStateSnapshot() {
         assert(localResources !is null);
         return localResources.initialStateSnapshot();
     }
@@ -1623,13 +2019,13 @@ class AgentActor {
 
     /// Value-only agent counters for a process-level reader; empty until the
     /// collector exists.
-    AgentTelemetrySnapshot telemetrySnapshot() {
+    package AgentTelemetrySnapshot telemetrySnapshot() {
         return telemetry is null ? AgentTelemetrySnapshot.init : telemetry.snapshot();
     }
 
     /// Sends the counters to the shell so the process snapshot and this actor
     /// describe the same measurements. Diagnostics never fail the caller.
-    void publishTelemetryValue() {
+    package void publishTelemetryValue() {
         if (telemetry is null || supervisor.empty)
             return;
         try
@@ -1641,7 +2037,7 @@ class AgentActor {
 
     /// One value-only summary line at the stop boundary, so a production log
     /// still exposes degradation when no shell reader consumed the counters.
-    void publishTelemetrySummary() {
+    package void publishTelemetrySummary() {
         if (telemetry is null)
             return;
         auto t = telemetry.snapshot();
@@ -1654,14 +2050,14 @@ class AgentActor {
         publishTelemetryValue();
     }
 
-    final LlmConfig invocationConfigSnapshot() {
+    package final LlmConfig invocationConfigSnapshot() {
         auto source = localResources.configurationSnapshot();
         auto copy = resourceFactory.copyConfigOnAgentThread(source);
         source = LlmConfig.init;
         return copy;
     }
 
-    final bool beginRun(string runId) {
+    package final bool beginRun(string runId) {
         if (!canAcceptRun || !acceptRunIdentity(runId))
             return false;
         try {
@@ -1674,13 +2070,13 @@ class AgentActor {
         }
     }
 
-    final void drainAfterCurrentAdvance() {
+    package final void drainAfterCurrentAdvance() {
         if ((state == AgentLifecycleState.running
                 || state == AgentLifecycleState.stopping) && runFinalizer.active)
             drainAfterAdvance = true;
     }
 
-    final void beginDraining() {
+    package final void beginDraining() {
         if (runFinalizer.active) {
             drainAfterAdvance = true;
             return;
@@ -1688,20 +2084,20 @@ class AgentActor {
         closeCurrentRun(AgentLifecycleState.draining);
     }
 
-    final AgentActorStatus statusSnapshot() const {
+    package final AgentActorStatus statusSnapshot() const {
         return AgentActorStatus(state, activeRunId, expectedContinuationId, continuationOutstanding,
                 resumeAllowed, viewRecoveryRequired, sessions is null ? false : sessions.dirty);
     }
 
-    void requestStop() {
+    void requestStop() nothrow {
         stopAgent();
     }
 
-    void clearStopRequest() {
+    void clearStopRequest() nothrow {
         clearStopAgent();
     }
 
-    bool stopRequested() {
+    bool stopRequested() nothrow {
         return isStopAgentTriggered();
     }
 
@@ -2111,7 +2507,7 @@ class AgentActor {
             sendCommandResult(CommandResult(requestId.idup, CommandResultKind.succeeded, null));
     }
 
-    private void publishSessionSwitchFinalization(SessionSwitchFinalization outcome) {
+    private void publishSessionSwitchFinalization(SessionSwitchFinalization outcome) nothrow {
         try {
             if (supervisor.empty)
                 throw new Exception("session finalization host is unavailable");
@@ -2229,19 +2625,19 @@ class AgentActor {
                 CommandResultKind.failed, failures.join("; ").idup));
     }
 
-    private void rejectCommand(string requestId, string error) {
+    private void rejectCommand(string requestId, string error) nothrow {
         sendCommandResult(CommandResult(requestId.idup, CommandResultKind.rejected, error.idup));
     }
 
     private void publishActiveSessionChanged(string operationId, string oldActiveId,
-            string newActiveId, SessionMetaSnapshot session, CommandResultKind kind, string error) {
+            string newActiveId, SessionMetaSnapshot session, CommandResultKind kind, string error) nothrow {
         ActiveSessionChanged changed;
         changed.operationId = operationId;
         changed.oldActiveId = oldActiveId;
         changed.newActiveId = newActiveId;
         changed.result = CommandResult(operationId, kind, error);
-        changed.session = ownedSessionSnapshot(session);
         try {
+            changed.session = ownedSessionSnapshot(session);
             if (supervisor.empty)
                 throw new Exception("session host is unavailable");
             dynSend(supervisor, "activeSessionChanged", changed);
@@ -2251,9 +2647,9 @@ class AgentActor {
         }
     }
 
-    private void publishActiveSessionChanged(ActiveSessionChanged changed) {
-        changed = ownedActiveSessionChanged(changed);
+    private void publishActiveSessionChanged(ActiveSessionChanged changed) nothrow {
         try {
+            changed = ownedActiveSessionChanged(changed);
             if (supervisor.empty)
                 throw new Exception("session host is unavailable");
             dynSend(supervisor, "activeSessionChanged", changed);
@@ -2263,7 +2659,7 @@ class AgentActor {
         }
     }
 
-    private void sendPipelineDisplayResult(CommandResult result) {
+    private void sendPipelineDisplayResult(CommandResult result) nothrow {
         if (pipelineReplies !is null) {
             try
                 pipelineReplies.pipelineCommandResult(result);
@@ -2275,7 +2671,7 @@ class AgentActor {
         sendCommandResult(result);
     }
 
-    private void sendCommandResult(CommandResult result) {
+    private void sendCommandResult(CommandResult result) nothrow {
         try {
             if (supervisor.empty)
                 throw new Exception("command host is unavailable");
@@ -2310,7 +2706,7 @@ class AgentActor {
         dynSend(supervisor, "agentBootstrapReady", ready);
     }
 
-    private void failBootstrap(string error) {
+    private void failBootstrap(string error) nothrow {
         notifyPipelineAgentDied("agent bootstrap failed during pipeline control: " ~ error);
         state = AgentLifecycleState.stopped;
         localResources = null;
@@ -2321,11 +2717,16 @@ class AgentActor {
         statsPublisher = null;
         closeOwnedRag();
         auto failure = AgentBootstrapFailed(bootstrap.agentId.idup, state, error.idup);
-        dynSend(supervisor, "agentBootstrapFailed", failure);
-        self.forceShutdown();
+        try
+            dynSend(supervisor, "agentBootstrapFailed", failure);
+        catch (Exception e)
+            logger.errorf("agent %s bootstrap failure publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        if (spawned)
+            self.forceShutdown();
     }
 
-    private void notifyPipelineAgentDied(string error) {
+    private void notifyPipelineAgentDied(string error) nothrow {
         if (pipelineReplies is null)
             return;
         try
@@ -2336,7 +2737,7 @@ class AgentActor {
         pipelineReplies = null;
     }
 
-    private string closeOwnedRag() {
+    private string closeOwnedRag() nothrow {
         if (ownedRag is null)
             return null;
         string error;
@@ -2366,6 +2767,7 @@ version (unittest) {
         size_t promptBuilds;
         bool lastForceRefresh;
         bool failSkillManifest;
+        bool failCurrentStats;
 
         this(Agent agent, LlmConfig config, RagAccess ragAccess) {
             super(agent, config, ragAccess);
@@ -2384,6 +2786,12 @@ version (unittest) {
             if (failSkillManifest)
                 throw new Exception("injected skill manifest failure");
             return super.skillManifest(agentId);
+        }
+
+        override AgentStats currentStats() {
+            if (failCurrentStats)
+                throw new Exception("injected stats failure");
+            return super.currentStats();
         }
 
         void parkPromptRebuild() {
@@ -2492,6 +2900,38 @@ version (unittest) {
         actor.projection = new AgentViewProjection(resources,
                 &actor.projectionHostState, new ModelProbeViewSink);
         return actor;
+    }
+
+    /// Records every pipeline reply and can throw once, so a handler body can
+    /// be driven into the dispatch boundary from the reply port itself.
+    private final class TestPipelineReplies : PipelineControlReplyPort {
+        LaneFenceAck[] fences;
+        PipelineMetricResult[] metrics;
+        CommandResult[] commands;
+        size_t throwOnFence;
+        size_t throwOnMetric;
+
+        void pipelineGrant(PipelineDisplayGrant grant) {
+        }
+
+        void pipelineFenceAck(LaneFenceAck ack) {
+            fences ~= ack;
+            if (throwOnFence == fences.length)
+                throw new Exception("injected fence failure");
+        }
+
+        void pipelineMetricResult(PipelineMetricResult result) {
+            metrics ~= result;
+            if (throwOnMetric == metrics.length)
+                throw new Exception("injected metric failure");
+        }
+
+        void pipelineCommandResult(CommandResult result) {
+            commands ~= result;
+        }
+
+        void pipelineAgentDied(string error) {
+        }
     }
 }
 
@@ -2898,4 +3338,123 @@ unittest {
             }));
         assert(rejected.requestId == expected && rejected.kind == CommandResultKind.rejected);
     }
+}
+
+@("a handler failure reaches its protocol's refusal channel instead of ending the actor")
+unittest {
+    import std.algorithm : canFind;
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    auto replies = new TestPipelineReplies;
+    actor.pipelineReplies = replies;
+    const currentId = actor.sessions.snapshot().descriptor.sessionId;
+
+    // A metadata command whose stats publication fails: the host must see the
+    // unchanged identity and the real error, not a "different session" guess.
+    resources.failCurrentStats = true;
+    actor.setActivePin(SetActivePin("pin-failure", true));
+    actor.renameActive(RenameActive("rename-failure", "renamed"));
+    foreach (expected; ["pin-failure", "rename-failure"]) {
+        ActiveSessionChanged changed;
+        assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+                changed = value;
+            }), expected ~ ": no metadata refusal was published");
+        assert(changed.operationId == expected && changed.result.requestId == expected);
+        assert(changed.result.kind == CommandResultKind.failed);
+        assert(changed.result.error.canFind("injected stats failure"), changed.result.error);
+        assert(changed.oldActiveId == currentId && changed.newActiveId == currentId,
+                "the refusal must report an unchanged identity");
+        assert(changed.session.descriptor.sessionId == currentId);
+    }
+    resources.failCurrentStats = false;
+
+    // A fence and a metric the display cannot apply are rejected on the port
+    // the pipeline reads, so neither can be read as satisfied.
+    replies.throwOnFence = 1;
+    actor.laneFenceAck(LaneFenceAck("agent-a", 1, "display-1", 7, true, null));
+    assert(replies.fences.length == 2, "the rejected fence was not published");
+    assert(replies.fences[0].accepted && replies.fences[0].lastSequence == 7);
+    assert(!replies.fences[1].accepted);
+    assert(replies.fences[1].error.canFind("injected fence failure"), replies.fences[1].error);
+
+    replies.throwOnMetric = replies.metrics.length + 1;
+    actor.pipelineMetricDelta(PipelineMetricDelta("agent-a", 1, "display-1", "delta-1", null));
+    assert(replies.metrics.length == 2, "the rejected metric was not published");
+    assert(replies.metrics[1].deltaId == "delta-1" && !replies.metrics[1].accepted);
+    assert(replies.metrics[1].error.canFind("injected metric failure"), replies.metrics[1].error);
+
+    // The actor is still alive and still answers after four converted failures.
+    actor.stopTurn(StopTurn("stop-after-failures", null));
+    CommandResult stopped;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            stopped = value;
+        }));
+    assert(stopped.requestId == "stop-after-failures" && stopped.kind == CommandResultKind
+            .succeeded);
+    actor.clearStopRequest();
+
+    // The remaining conversions are driven directly: their bodies catch every
+    // stage failure themselves - that is why the boundary is a backstop - so no
+    // injected collaborator reaches it from the message.
+    actor.refuseDispatch("attachView", "attach-failure", "injected attach failure");
+    CommandResult rejected;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            rejected = value;
+        }));
+    assert(rejected.requestId == "attach-failure" && rejected.kind == CommandResultKind.rejected);
+    assert(rejected.error.canFind("injected attach failure"), rejected.error);
+
+    actor.refusePipelineDispatch("endPipelineDisplay", "display-end", "injected display failure");
+    assert(replies.commands.length == 1, "the pipeline refusal was not published");
+    assert(replies.commands[0].requestId == "display-end"
+            && replies.commands[0].kind == CommandResultKind.rejected);
+    assert(replies.commands[0].error.canFind("injected display failure"));
+
+    AttachmentUnavailable unavailable;
+    unavailable.agentId = "agent-a";
+    unavailable.attachmentEpoch = 3;
+    unavailable.operationId = "op-1";
+    unavailable.snapshotId = "snap-1";
+    actor.refuseAttachment("viewAckTimeout", unavailable, "injected ack failure");
+    AttachmentUnavailable reported;
+    assert(host.receiveTimeout(1.dur!"seconds", (AttachmentUnavailable value) {
+            reported = value;
+        }));
+    assert(reported.agentId == "agent-a" && reported.attachmentEpoch == 3);
+    assert(reported.operationId == "op-1" && reported.snapshotId == "snap-1");
+    assert(reported.error.canFind("injected ack failure"), reported.error);
+
+    actor.refuseActivation("recoverActiveDelete", "delete-op",
+            "delete-op-activate", "deleted-session", "injected activation failure");
+    ActiveSessionChanged activation;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            activation = value;
+        }));
+    assert(activation.operationId == "delete-op");
+    assert(activation.result.requestId == "delete-op-activate",
+            "the activation result must carry the activation request id");
+    assert(activation.result.kind == CommandResultKind.failed);
+    assert(activation.oldActiveId == "deleted-session" && activation.newActiveId.length == 0);
+    assert(activation.result.error.canFind("injected activation failure"), activation.result.error);
+
+    actor.refuseAssignment("assignSession", "assign-1", "injected assignment failure");
+    ActiveSessionChanged assignment;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            assignment = value;
+        }));
+    assert(assignment.operationId == "assign-1" && assignment.result.requestId == "assign-1");
+    assert(assignment.result.kind == CommandResultKind.failed && assignment.newActiveId.length == 0);
+    assert(assignment.result.error.canFind("injected assignment failure"));
+
+    // No active run: the backstop answers the request instead of inventing a
+    // terminal for a run that does not exist.
+    actor.refuseRunStep("startTurn", "injected run failure", "run-request");
+    CommandResult runRefusal;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            runRefusal = value;
+        }));
+    assert(runRefusal.requestId == "run-request" && runRefusal.kind == CommandResultKind.rejected);
+    assert(runRefusal.error.canFind("injected run failure"), runRefusal.error);
 }
