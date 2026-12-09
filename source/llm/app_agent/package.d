@@ -30,7 +30,6 @@ import llm.app_agent.pipeline_invocation : ActorPipelineControlPort,
 import llm.app_agent.actor_session_host;
 import llm.app_agent.host_view : HostView;
 import llm.app_agent.operational_metrics : OperationalMetrics, OperationalSnapshot;
-import llm.app_agent.recovery_supervisor;
 import llm.app_agent.session_port_adapter : SessionPortAdapter;
 import llm.app_agent.shutdown_supervisor : ShutdownCleanupKind, ShutdownResult,
     ShutdownSupervisor, ShutdownSupervisorHost;
@@ -97,7 +96,7 @@ struct AgentApp {
         UiMessenger uiMsg;
         SlashCommandRegistry slashCommands_;
 
-        // From LlmConfig so the recovery bootstrap hands the agent the same
+        // From LlmConfig so the startup bootstrap hands the agent the same
         // no-CWD input the shell started with.
         bool noCwdConfig_;
 
@@ -212,7 +211,6 @@ struct AgentApp {
         return hasSkillManifest_ ? acknowledgedSkillManifest_.entries : null;
     }
 
-    package void delegate() actorWorkSubmitted;
     package void delegate() actorCommandsInstalled;
 
     package void installActorCommandClient(ActorCommandClient client)
@@ -718,11 +716,8 @@ struct AgentApp {
         }
 
         if (!query.empty) {
-            if (auto commands = actorCommandsOrNotify()) {
-                if (actorWorkSubmitted !is null)
-                    actorWorkSubmitted();
+            if (auto commands = actorCommandsOrNotify())
                 commands.startTurn(query);
-            }
         }
         return AgentStatus.active;
     }
@@ -773,13 +768,9 @@ struct AgentApp {
     }
 
     /// `/continue`: submit the correlated ResumeTurn for the interrupted run.
-    /// The stable resume point is invalidated before the send, so no stale checkpoint survives the request.
     package void resumeActorTurn() {
-        if (auto commands = actorCommandsOrNotify()) {
-            if (actorWorkSubmitted !is null)
-                actorWorkSubmitted();
+        if (auto commands = actorCommandsOrNotify())
             commands.resumeTurn();
-        }
     }
 
     /// `/compact`: submit the correlated ForceCompact for the active session.
@@ -864,7 +855,8 @@ struct AgentDone {
     ShutdownResult shutdown;
 }
 
-private final class RecoveryViewAckScheduler : ViewAckScheduler {
+/// Schedules the view-acknowledgment timeouts of the shell's one attachment.
+private final class InitialViewAckScheduler : ViewAckScheduler {
     import my.actor : dynDelayedSend;
 
     WeakAddress destination;
@@ -887,7 +879,7 @@ private final class RecoveryViewAckScheduler : ViewAckScheduler {
     }
 }
 
-class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
+class AppAgentActor : DropOwner, ShutdownSupervisorHost {
     import my.actor;
     import llm.tui;
 
@@ -902,21 +894,7 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         bool rootBackendFinalized_;
         RagAccessFactory ragFactory_;
         ServiceLifetimeRegistry dependents_;
-        RecoverySupervisor recoverySupervisor_;
-        RecoveryReplacementFactory recoveryFactory_;
         ActorPipelineControlPort actorPipelineControl_;
-        AgentSessionDescriptor acknowledgedRecoverySession_;
-        string acknowledgedRecoveryAgentId_;
-        StableResumeCheckpoint stableResume_;
-        string stableResumeAgentId_;
-        string stableResumeTerminalId_;
-        bool hasStableResume_;
-        RecoveryReady pendingRecoveryView_;
-        HostView recoveryView_;
-        void delegate(RecoveryReady) recoveryViewPrepare_;
-        bool hasAcknowledgedRecoverySession_;
-        bool recoveryInputBlocked_;
-        string[] recoveryUnconfirmedErrors_;
         UserConfig uconf;
         System* sys;
         WeakAddress supervisor;
@@ -964,12 +942,11 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
             dynSend(self_.address, "releasePipelineInvocationInputBarrier");
         };
         app.actorCommandsInstalled = &watchMainAgentTransport;
-        app.actorWorkSubmitted = &invalidateStableResumeCheckpoint;
         watchMainAgentTransport();
     }
 
-    /// Probes and recovery fixtures drive handlers without a spawn, so the
-    /// process collector is created on first use rather than only in onSpawn.
+    /// Probe fixtures drive handlers without a spawn, so the process collector
+    /// is created on first use rather than only in onSpawn.
     private OperationalMetrics operationalMetricsOrCreate() {
         if (operationalMetrics_ is null)
             operationalMetrics_ = new OperationalMetrics;
@@ -1006,39 +983,11 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         if (source.empty || source == mainAgentSource_)
             return;
         mainAgentSource_ = source;
-        // A new incarnation must not inherit the dead one's counters.
-        operationalMetricsOrCreate().clearAgentSnapshot();
         operationalMetricsOrCreate().recordRuntimeMode(AgentRuntimeMode.actor);
         sampleMailboxes();
         monitor(self_.address, source);
         if (shutdownSupervisor_ !is null)
             shutdownSupervisor_.watchAgent(source);
-        if (recoverySupervisor_ !is null && !recoverySupervisor_.watches(source))
-            recoverySupervisor_.watchPrimary(acknowledgedRecoveryAgentId_.length
-                    ? acknowledgedRecoveryAgentId_ : "main", source);
-    }
-
-    RecoveryReplacementFactory createRecoveryReplacementFactory() {
-        import llm.app_agent.production_recovery : ProductionRecoveryReplacementFactory;
-
-        if (sys is null || ragFactory_ is null || self_.address.empty)
-            return null;
-        return new ProductionRecoveryReplacementFactory(sys, self_.address, ragFactory_,
-                &prepareActorPipelineRuntime, () => app.dialogueIndex, () => app.reasoningIndex);
-    }
-
-    private void prepareRecoverySupervisor() {
-        if (recoverySupervisor_ !is null || composition_ is null)
-            return;
-        if (recoveryFactory_ is null)
-            recoveryFactory_ = createRecoveryReplacementFactory();
-        recoverySupervisor_ = new RecoverySupervisor(composition_,
-                recoveryFactory_, this, self_.address);
-        if (!mainAgentSource_.empty)
-            recoverySupervisor_.watchPrimary(acknowledgedRecoveryAgentId_.length
-                    ? acknowledgedRecoveryAgentId_ : "main", mainAgentSource_);
-        if (!tui_.empty)
-            recoverySupervisor_.watchTui(tui_.weakRef);
     }
 
     private void prepareShutdownSupervisor() {
@@ -1054,26 +1003,12 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         }
     }
 
-    package void setRecoveryViewPreparation(void delegate(RecoveryReady) prepare) {
-        recoveryViewPrepare_ = prepare;
-    }
-
     version (unittest) {
         package ShutdownSupervisor prepareTestShutdownSupervisor(CompositionServices services) {
             composition_ = services;
             dependents_ = services.dependents;
             prepareShutdownSupervisor();
             return shutdownSupervisor_;
-        }
-
-        package RecoverySupervisor prepareTestRecoverySupervisor(CompositionServices services,
-                RecoveryReplacementFactory factory) {
-            composition_ = services;
-            dependents_ = services.dependents;
-            recoveryFactory_ = factory;
-            prepareShutdownSupervisor();
-            prepareRecoverySupervisor();
-            return recoverySupervisor_;
         }
 
         /// Probe handler: starts a shutdown on this shell's strand so a real
@@ -1089,8 +1024,8 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
             return shutdownSupervisor_ !is null && shutdownSupervisor_.snapshot.agentStopped;
         }
 
-        /// Probe handler: installs another incarnation's transport on this
-        /// shell's strand and reports whether the new source was adopted.
+        /// Probe handler: installs a transport for `source` on this shell's
+        /// strand and reports whether that source was adopted.
         public bool probeInstallTransport(WeakAddress source) {
             app.actorCommands_ = new ActorCommandClient(new ActorAgentRequestPort(source),
                     self_.address);
@@ -1197,13 +1132,11 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         ragFactory_ = composition_.ragFactory();
         dependents_ = composition_.dependents();
         prepareShutdownSupervisor();
-        prepareRecoverySupervisor();
         dependents_.register(mainAgentDependentId, new MainAgentStopPort);
 
         // The shell is body-free: the AgentActor constructs the Agent, chat,
         // tools, monitor, prompt, skills and its owner-local RAG on its own
         // execution path. Nothing in this actor's body owns such a handle.
-        // The recovery bootstrap reuses the startup input.
         app.noCwdConfig_ = uconf.noCwdConfig;
         auto dialogueRagCfg = RagConfig(windowOverlapPercent: 10, nBatch: 1,
                 maxChunksPerTopic: 512);
@@ -1327,8 +1260,6 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
                 app.llmConf.tui.idleParkMs, app.llmConf.tui.fonts, dropWorker_);
         app.uiMsg = new UiMessenger(new TuiChannelSink(tui_));
         monitor(self_.address(), tui_);
-        if (recoverySupervisor_ !is null)
-            recoverySupervisor_.watchTui(tui_.weakRef);
         app.sendSessionList();
         if (!startActorAgentRuntime())
             return;
@@ -1348,7 +1279,7 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         }
         initialInputBlocked_ = true;
         try {
-            auto bootstrap = acknowledgedRecoveryBootstrap("main");
+            auto bootstrap = initialAgentBootstrap();
             AgentResourceFactory resources = new StandardAgentResourceFactory(ragFactory_,
                     app.dialogueIndex, app.reasoningIndex);
             auto sessions = new SessionPortAdapter(app.llmConf.chatDir);
@@ -1367,8 +1298,9 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         }
     }
 
-    /// Installs the correlated command/session transport for the initial agent
-    /// incarnation, exactly as a recovery installation does.
+    /// Installs the correlated command and session transport for the agent, and
+    /// attaches the pipeline control to the same address. It is the only
+    /// transport attach path in the shell.
     private void installActorAgentTransport(WeakAddress address) {
         auto commands = new ActorCommandClient(new ActorAgentRequestPort(address), self_.address);
         commands.callbacks.acceptsInput = () => acceptsActorInput();
@@ -1388,7 +1320,7 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         if (initialViewPrepare_ !is null) {
             view = initialViewPrepare_(agent);
         } else if (!tui_.empty && !self_.address.empty) {
-            auto scheduler = new RecoveryViewAckScheduler;
+            auto scheduler = new InitialViewAckScheduler;
             scheduler.destination = self_.address;
             view = new HostView(Channel!TUICommands(tui_.weakRef, self_), (AttachView command) {
                 dynSend(agent, "attachView", command);
@@ -1457,18 +1389,6 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
                 app.uiMsg.ready();
             }
         }
-        if (recoveryView_ !is null) {
-            const previousUnavailable = recoveryView_.unavailable;
-            recoveryView_.commandResult(result);
-            auto view = recoveryView_.status;
-            if (recoverySupervisor_ !is null && view.inputEnabled
-                    && recoverySupervisor_.status.awaitingView)
-                recoverySupervisor_.acceptRecoveredSnapshot(view.agentId, view.attachmentEpoch);
-            const currentUnavailable = recoveryView_.unavailable;
-            if (currentUnavailable != previousUnavailable)
-                routeRecoveryViewUnavailable(currentUnavailable);
-        }
-        invalidateStableResumeCheckpoint();
         if (app.actorSessions_ !is null && app.actorSessions_.commandResult(result))
             return;
         if (app.actorCommands_ !is null)
@@ -1478,8 +1398,6 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
     void viewAckTimeout(ViewAckTimeout timeout) {
         if (initialView_ !is null)
             initialView_.expire(timeout);
-        if (recoveryView_ !is null)
-            recoveryView_.expire(timeout);
     }
 
     void attachmentUnavailable(AttachmentUnavailable outcome) {
@@ -1490,16 +1408,6 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
                 app.uiMsg.busy();
             }
         }
-        if (recoveryView_ !is null)
-            recoveryView_.attachmentUnavailable(outcome);
-        routeRecoveryViewUnavailable(outcome);
-    }
-
-    private void routeRecoveryViewUnavailable(AttachmentUnavailable outcome) {
-        if (recoverySupervisor_ is null)
-            return;
-        if (!recoverySupervisor_.rejectReplacementView(outcome))
-            recoverySupervisor_.currentViewLost(outcome);
     }
 
     void sessionAckTimeout(ActorSessionAckTimeout timeout) {
@@ -1508,272 +1416,38 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
     }
 
     void turnTerminal(TurnTerminal terminal) {
-        if (app.actorCommands_ is null)
-            return;
-        const previousTerminalId = app.actorCommands_.status.lastTerminalId;
-        app.actorCommands_.turnTerminal(terminal);
-        auto status = app.actorCommands_.status;
-        if (status.lastTerminalId.length != 0 && status.lastTerminalId != previousTerminalId) {
-            rememberRecoveryAcknowledgment(acknowledgedRecoveryAgentId_, terminal.session);
-            recordStableResumeCheckpoint(terminal);
-        }
+        if (app.actorCommands_ !is null)
+            app.actorCommands_.turnTerminal(terminal);
     }
 
     void agentBootstrapReady(AgentBootstrapReady ready) {
-        if (recoverySupervisor_ !is null) {
-            if (recoverySupervisor_.replacementReady(ready))
-                return;
-            auto status = recoverySupervisor_.status;
-            if (status.agentId.length && ready.agentId != status.agentId) {
-                if (status.replacementAttempts != 0 || status.source != mainAgentSource_)
-                    return;
-                recoverySupervisor_.watchPrimary(ready.agentId, status.source,
-                        status.attachmentEpoch);
-            }
-        }
         if (app.actorSessions_ is null) {
             app.sendChatMessage("error: Agent session host is unavailable.");
             return;
         }
-        rememberRecoveryAcknowledgment(ready.agentId, ready.session);
         app.actorSessions_.initialize(ready.session, ready.state, ready.error);
     }
 
     void agentBootstrapFailed(AgentBootstrapFailed failed) {
-        if (recoverySupervisor_ !is null && recoverySupervisor_.replacementFailed(failed))
-            return;
         markMainAgentUnavailable("Agent startup failed before transport monitoring: " ~ failed
                 .error);
         app.sendChatMessage("error: Agent startup failed: %s", failed.error);
     }
 
-    AgentBootstrap acknowledgedRecoveryBootstrap(string newAgentId) {
+    /// Builds the one bootstrap this shell ever hands to an agent: the merged
+    /// config, the no-CWD input the shell started with, and the session identity
+    /// the shell selected at startup.
+    package AgentBootstrap initialAgentBootstrap() {
         import llm.agent.production_resources : cloneAgentBootstrap;
 
         AgentBootstrap bootstrap;
-        bootstrap.agentId = newAgentId.idup;
+        bootstrap.agentId = "main";
         bootstrap.config = app.llmConf;
         bootstrap.noCwdConfig = app.noCwdConfig_;
-        if (hasAcknowledgedRecoverySession_) {
-            bootstrap.initialSession = acknowledgedRecoverySession_;
-        } else if (app.actorInitialSession_.sessionId.length != 0) {
-            bootstrap.initialSession = app.actorInitialSession_;
-        } else {
-            throw new Exception("no acknowledged complete session snapshot is available");
-        }
+        bootstrap.initialSession = app.actorInitialSession_;
         if (bootstrap.initialSession.sessionId.length == 0)
-            throw new Exception("acknowledged recovery session has no session identity");
-        if (hasStableResume_) {
-            bootstrap.stableResume = stableResume_;
-            bootstrap.stableResume.session = ownedSessionSnapshot(stableResume_.session);
-        }
+            throw new Exception("no startup session snapshot is available");
         return cloneAgentBootstrap(bootstrap);
-    }
-
-    void recoveryWorkLost(RecoveryIncident incident) {
-        captureStableResumeCheckpoint();
-        if (app.actorCommands_ !is null)
-            app.actorCommands_.abandonIncarnation(incident.reason);
-        app.actorCommands_ = null;
-        app.runBracketDepth_ = 0;
-        app.runInFlight = false;
-        app.hasAcknowledgedStats_ = false;
-        app.hasSkillManifest_ = false;
-        if (app.actorSessions_ !is null)
-            app.actorSessions_.shutdown();
-        recoveryInputBlocked_ = true;
-    }
-
-    void recoveryPipelineStop(RecoveryIncident incident) {
-        if (actorPipelineControl_ !is null)
-            actorPipelineControl_.pipelineAgentDied(incident.reason);
-        stopAgent();
-    }
-
-    void recoveryDisplayInvalidated(RecoveryIncident incident) {
-        recoveryView_ = null;
-        app.actorPipelineDisplayActive_ = false;
-        app.pipelineInvocationActive_ = false;
-        app.releasePipelineInvocationInput();
-    }
-
-    void recoveryOwnerUnconfirmed(RecoveryIncident incident) {
-        recoveryUnconfirmedErrors_ ~= text(incident.agentId, ": ", incident.reason).idup;
-        if (shutdownSupervisor_ is null)
-            prepareShutdownSupervisor();
-        shutdownSupervisor_.previousIncarnationUnconfirmed(incident.agentId,
-                incident.source, incident.reason);
-    }
-
-    void recoveryUnavailable(RecoveryIncident incident) {
-        recoveryInputBlocked_ = true;
-        app.actorCommands_ = null;
-        app.uiMsg.busy();
-        app.sendChatMessage("error: primary agent interrupted: %s", incident.reason);
-    }
-
-    void recoveryInstall(RecoveryReplacement replacement) {
-        if (replacement.address.empty || self_.address.empty)
-            throw new Exception("replacement lacks a transport or subscription address");
-        if (app.sessionStore is null)
-            throw new Exception("replacement requires the live session store");
-        // The replacement transport replaces the initial view's receiver, which
-        // must not keep the input gate closed.
-        initialView_ = null;
-        initialInputBlocked_ = false;
-        auto commands = new ActorCommandClient(new ActorAgentRequestPort(replacement.address),
-                self_.address);
-        commands.callbacks.acceptsInput = () => !recoveryInputBlocked_ && !exiting_;
-        app.installActorCommandClient(commands);
-        app.installActorSessionHost(new ActorSessionHost(
-                new ActorAgentSessionRequestPort(replacement.address), app.sessionStore));
-        if (ragFactory_ !is null && !tui_.empty) {
-            if (actorPipelineControl_ is null)
-                throw new Exception("replacement pipeline control is unavailable");
-            actorPipelineControl_.attachAgent(replacement.address);
-        }
-        app.actorCommands_.subscribeStats();
-    }
-
-    void recoveryPrepareView(RecoveryReady ready) {
-        if (!recoveryInputBlocked_ || exiting_)
-            throw new Exception("input is not blocked for view replacement");
-        if (app.actorSessions_ is null || app.actorCommands_ is null)
-            throw new Exception("replacement transport and session host are not installed");
-        // A fresh-view recovery takes over from the initial view: the stale
-        // receiver would otherwise re-block input on a late outcome.
-        initialView_ = null;
-        initialInputBlocked_ = false;
-        rememberRecoveryAcknowledgment(ready.replacement.agentId, ready.session);
-        app.actorSessions_.initialize(ready.session, ready.state, ready.error);
-        pendingRecoveryView_ = ready;
-        if (recoveryViewPrepare_ !is null) {
-            recoveryViewPrepare_(ready);
-            return;
-        }
-        if (tui_.empty || self_.address.empty)
-            throw new Exception("no live TUI and host acknowledgment route is available");
-        auto scheduler = new RecoveryViewAckScheduler;
-        scheduler.destination = self_.address;
-        auto view = new HostView(Channel!TUICommands(tui_.weakRef, self_), (AttachView command) {
-            if (command.agentId != ready.replacement.agentId)
-                throw new Exception("stale attach request reached the replacement host");
-            dynSend(ready.replacement.address, "attachView", command);
-        }, (DetachView command) {
-            // A recovery view starts detached from every dead incarnation.
-        }, scheduler, (AttachmentUnavailable outcome) {
-            dynSend(self_.address, "attachmentUnavailable", outcome);
-        });
-        scheduler.view = view;
-        recoveryView_ = view;
-        view.attachAtEpoch(ready.replacement.agentId,
-                ready.replacement.address, ready.replacement.attachmentEpoch);
-    }
-
-    void recoveryUnlock(RecoveryReady ready) {
-        if (!recoveryInputBlocked_ || exiting_)
-            throw new Exception("cannot unlock an exiting or already available host");
-        app.uiMsg.ready();
-        recoveryInputBlocked_ = false;
-        initialInputBlocked_ = false;
-        pendingRecoveryView_ = RecoveryReady.init;
-        app.sendChatMessage(
-                "Primary agent restarted from the last acknowledged session; interrupted work was not replayed.");
-    }
-
-    void recoveryViewLost(AttachmentUnavailable outcome) {
-        scope (exit)
-            startExit(1, ExitReason.kill);
-        recoveryInputBlocked_ = true;
-        recoveryView_ = null;
-        pendingRecoveryView_ = RecoveryReady.init;
-        app.actorPipelineDisplayActive_ = false;
-        app.releasePipelineInvocationInput();
-        app.uiMsg.busy();
-        app.sendChatMessage("error: primary agent view was lost; stopping without replay: %s",
-                outcome.error.length ? outcome.error : "attachment is unavailable");
-    }
-
-    void recoveryAbort(RecoveryFailure failure) {
-        if (failure.bootstrapFailed)
-            operationalMetricsOrCreate().recordReplacementFailure(failure.attempt);
-        recoveryInputBlocked_ = true;
-        recoveryUnconfirmedErrors_ ~= (failure.agentId ~ ": " ~ failure.error).idup;
-        scope (exit)
-            startExit(1, ExitReason.kill);
-        try
-            markMainAgentUnavailable(failure.error);
-        catch (Exception e)
-            logger.errorf("agent recovery unavailable state could not be recorded: %s",
-                    e.msg).collectException;
-        try
-            app.sendChatMessage("error: primary agent recovery failed: %s", failure.error);
-        catch (Exception e)
-            logger.errorf("agent recovery UI failure notification failed: %s",
-                    e.msg).collectException;
-    }
-
-    private void invalidateStableResumeCheckpoint() {
-        stableResume_ = StableResumeCheckpoint.init;
-        stableResumeAgentId_ = null;
-        stableResumeTerminalId_ = null;
-        hasStableResume_ = false;
-    }
-
-    private static bool sameResumeSession(SessionMetaSnapshot left, SessionMetaSnapshot right) {
-        return left.descriptor.sessionId == right.descriptor.sessionId
-            && left.descriptor.absolutePath == right.descriptor.absolutePath
-            && left.descriptor.writeBlocked == right.descriptor.writeBlocked && left.documentRevision.length != 0
-            && left.documentRevision == right.documentRevision && left.title == right.title
-            && left.createdAt == right.createdAt && left.updatedAt == right.updatedAt
-            && left.messageCount == right.messageCount && left.userMessageCount == right.userMessageCount
-            && left.preview == right.preview && left.extra == right.extra;
-    }
-
-    private bool cleanStableResumeBoundary() {
-        return app.actorCommands_ !is null && app.actorSessions_ !is null
-            && !app.actorCommands_.hasOutstandingRun && !app.actorCommands_.status.incarnationAbandoned
-            && !app.actorSessions_.selectionPending && !app.actorSessions_.activeOperationPending;
-    }
-
-    private void recordStableResumeCheckpoint(TurnTerminal terminal) {
-        invalidateStableResumeCheckpoint();
-        if (acknowledgedRecoveryAgentId_.length == 0 || terminal.runId.length == 0
-                || terminal.terminalId.length == 0 || !terminal.resumeAllowed || terminal.persistence.dirty
-                || terminal.persistence.kind == PersistenceKind.error
-                || terminal.session.descriptor.sessionId.length == 0
-                || terminal.session.descriptor.writeBlocked || terminal.session.documentRevision.length == 0
-                || !cleanStableResumeBoundary() || !sameResumeSession(terminal.session,
-                    app.actorSessions_.currentSnapshot())) {
-            return;
-        }
-        stableResume_.session = ownedSessionSnapshot(terminal.session);
-        stableResume_.resumeAllowed = true;
-        stableResumeAgentId_ = acknowledgedRecoveryAgentId_.idup;
-        stableResumeTerminalId_ = terminal.terminalId.idup;
-        hasStableResume_ = true;
-    }
-
-    private void captureStableResumeCheckpoint() {
-        if (!hasStableResume_)
-            return;
-        if (!stableResume_.resumeAllowed || stableResume_.session.documentRevision.length == 0
-                || stableResumeAgentId_ != acknowledgedRecoveryAgentId_
-                || !cleanStableResumeBoundary() || app.actorCommands_.status.lastTerminalId != stableResumeTerminalId_
-                || !sameResumeSession(stableResume_.session, app.actorSessions_.currentSnapshot())) {
-            invalidateStableResumeCheckpoint();
-        }
-    }
-
-    private void rememberRecoveryAcknowledgment(string agentId, SessionMetaSnapshot session) {
-        if (agentId.length == 0 || session.descriptor.sessionId.length == 0)
-            return;
-        if (acknowledgedRecoveryAgentId_.length != 0 && acknowledgedRecoveryAgentId_ != agentId) {
-            invalidateStableResumeCheckpoint();
-        }
-        acknowledgedRecoveryAgentId_ = agentId.idup;
-        acknowledgedRecoverySession_ = session.descriptor;
-        hasAcknowledgedRecoverySession_ = true;
     }
 
     private void markMainAgentUnavailable(string error) {
@@ -1790,12 +1464,8 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
     }
 
     void activeSessionChanged(ActiveSessionChanged changed) {
-        if (app.actorSessions_ is null)
-            return;
-        invalidateStableResumeCheckpoint();
-        if (app.actorSessions_.activeSessionChanged(changed)
-                && changed.result.kind == CommandResultKind.succeeded)
-            rememberRecoveryAcknowledgment(acknowledgedRecoveryAgentId_, changed.session);
+        if (app.actorSessions_ !is null)
+            app.actorSessions_.activeSessionChanged(changed);
     }
 
     void agentStats(AgentStats stats) {
@@ -1877,42 +1547,42 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
                 reason);
     }
 
+    /// Delivers a deferred main-agent Down after the agent's own last
+    /// publication. A Down is a system message and is handled ahead of queued
+    /// typed results, so an inline death would mask the specific reason (for
+    /// example `agentBootstrapFailed`) with the reason-less system message.
     void agentDownAfterMailbox(DownMsg d) {
         if (d.source != deferredMainAgentDown_)
             return;
         deferredMainAgentDown_ = WeakAddress.init;
-        if (shutdownSupervisor_ !is null)
+        if (shutdownSupervisor_ !is null && shutdownSupervisor_.exiting) {
             shutdownSupervisor_.onDown(d);
+            return;
+        }
+        terminateOnMainAgentDown(d);
     }
 
+    /// A Down is terminal for the main agent: there is no replacement
+    /// incarnation, so an unexpected death is recorded as "agent unavailable"
+    /// and the shell stops instead of waiting for an acknowledgment that can
+    /// never arrive.
     void onDownMessage(DownMsg d) {
         sampleMailboxes();
         const actorExiting = shutdownSupervisor_ !is null ? shutdownSupervisor_.exiting : false;
-        if (!actorExiting && recoverySupervisor_ !is null && recoverySupervisor_.watches(d.source)) {
-            final switch (recoverySupervisor_.onDown(d)) {
-            case RecoveryAction.consumed:
-            case RecoveryAction.replacementStarted:
-            case RecoveryAction.terminalFailure:
-                operationalMetricsOrCreate().observeRecovery(recoverySupervisor_.status);
-                return;
-            case RecoveryAction.tuiFailure:
-                logger.warningf("TUI actor terminated unexpectedly: %s", d.reason.to!string);
-                startExit(1, ExitReason.kill);
-                return;
-            case RecoveryAction.workerFailure:
-                logger.warningf("registered worker terminated unexpectedly: %s",
-                        d.reason.to!string);
-                startExit(1, ExitReason.kill);
-                return;
-            case RecoveryAction.unhandled:
-                startExit(1, ExitReason.kill);
-                return;
-            }
-        }
-        if (actorExiting && d.source == mainAgentSource_
-                && shutdownSupervisor_ !is null && shutdownSupervisor_.handlesDown(d)
+        const mainAgentDown = !mainAgentSource_.empty && d.source == mainAgentSource_;
+        if (actorExiting && mainAgentDown && shutdownSupervisor_ !is null && shutdownSupervisor_.handlesDown(d)
                 && !shutdownSupervisor_.completed && !shutdownSupervisor_.snapshot.agentStopped) {
             // Priority Down must not overtake the agent's typed terminal and stopped results.
+            if (deferredMainAgentDown_.empty) {
+                deferredMainAgentDown_ = d.source;
+                dynSend(self_.address, "agentDownAfterMailbox", d);
+            }
+            return;
+        }
+        if (mainAgentDown && !actorExiting) {
+            // The agent's last typed publication (a bootstrap failure, say) is
+            // still queued behind this system message: defer the death one hop
+            // so the specific reason wins over the reason-less Down.
             if (deferredMainAgentDown_.empty) {
                 deferredMainAgentDown_ = d.source;
                 dynSend(self_.address, "agentDownAfterMailbox", d);
@@ -1928,11 +1598,23 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
             shutdownSupervisor_.onDown(d);
             return;
         }
-        if (actorExiting || (recoverySupervisor_ !is null && recoverySupervisor_.status.exiting)) {
+        if (actorExiting) {
             logger.tracef("ignored Down during actor shutdown: %s", d.reason.to!string);
             return;
         }
         logger.warningf("TUI actor terminated unexpectedly: %s", d.reason.to!string);
+        startExit(1, ExitReason.kill);
+    }
+
+    /// Records a main-agent death as "agent unavailable" and stops the shell.
+    /// An already latched reason (the agent's own last publication) wins over
+    /// the reason-less Down, so the shutdown result names the real cause.
+    private void terminateOnMainAgentDown(DownMsg d) {
+        logger.warningf("main agent terminated unexpectedly: %s", d.reason.to!string);
+        markMainAgentUnavailable(text("main agent terminated unexpectedly (",
+                d.reason.to!string, "); commit, drain and owner closure are unconfirmed"));
+        app.sendChatMessage("error: main agent terminated unexpectedly (%s); stopping",
+                d.reason.to!string);
         startExit(1, ExitReason.kill);
     }
 
@@ -1952,6 +1634,12 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
     }
 
     void interruptAgent() {
+        // A dead agent has no run left to interrupt. The stop flag is a
+        // process-global latch, so setting it here would outlive the shutdown and
+        // be visible to whatever runs next, while interrupting a live agent is
+        // the shutdown's fastest lever.
+        if (mainAgentUnavailableError_.length != 0)
+            return;
         stopAgent();
     }
 
@@ -2011,8 +1699,6 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost, RecoveryHost {
         if (exiting_)
             return;
         exiting_ = true;
-        if (recoverySupervisor_ !is null)
-            recoverySupervisor_.beginExit();
         exitReason_ = reason;
         // The supervisor always exists; with no composed root it records the
         // unconfirmed owner closure and still drives the typed shutdown.

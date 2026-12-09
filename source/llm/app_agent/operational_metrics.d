@@ -1,14 +1,13 @@
 /// Process-level operational sampling for the real agent and view mailboxes,
-/// the shared-user stop and destruction order, the observed runtime mode and
-/// the replacement count.
+/// the shared-user stop and the destruction order, and the observed runtime
+/// mode.
 /// Values are diagnostics: a sampled send is never treated as a delivered one.
 module llm.app_agent.operational_metrics;
 
 import logger = std.logger;
 import std.exception : collectException;
 
-import llm.agent.telemetry : AgentRestartReason, AgentRuntimeMode, AgentTelemetrySnapshot;
-import llm.app_agent.recovery_supervisor : RecoveryStatus;
+import llm.agent.telemetry : AgentRuntimeMode, AgentTelemetrySnapshot;
 import llm.app_agent.shutdown_supervisor : ShutdownCleanupKind, ShutdownResult;
 import llm.rag.access : DependentState;
 import my.actor : MailboxSample, WeakAddress;
@@ -38,16 +37,12 @@ struct MailboxPressureSample {
 
 struct OperationalSnapshot {
     /// Last value snapshot published by the current agent incarnation; false
-    /// until it reports one and false again when a replacement transport
-    /// installs, so no counter is reported as an observed zero or stale
-    /// incarnation data.
+    /// until it reports one, so no counter is reported as an observed zero.
     AgentTelemetrySnapshot agent;
     bool hasAgentSnapshot;
     MailboxPressureSample agentMailbox;
     MailboxPressureSample tuiMailbox;
     AgentRuntimeMode runtimeMode;
-    size_t restarts;
-    AgentRestartReason lastRestartReason;
     size_t sharedUserStops;
     bool agentStoppedBeforeFinalization;
     size_t dependentBarriersResolved;
@@ -70,8 +65,6 @@ final class OperationalMetrics {
         MailboxPressureSample agentMailbox;
         MailboxPressureSample tuiMailbox;
         AgentRuntimeMode runtimeMode;
-        size_t restarts;
-        AgentRestartReason lastRestartReason;
         size_t sharedUserStops;
         bool agentStoppedBeforeFinalization;
         size_t dependentBarriersResolved;
@@ -81,7 +74,6 @@ final class OperationalMetrics {
         ShutdownCleanupKind cleanup;
         int exitCode;
         size_t unconfirmedOwners;
-        size_t observedReplacementAttempts;
     }
 
     /// Adopts the agent's own counters so the process report and the agent
@@ -93,41 +85,6 @@ final class OperationalMetrics {
 
     void recordRuntimeMode(AgentRuntimeMode mode) {
         runtimeMode = mode;
-    }
-
-    /// Records one recovery lifecycle event. A started replacement and a
-    /// failure after it started are distinct events; an abort with no started
-    /// replacement is not a restart.
-    void recordRestart(AgentRestartReason reason) {
-        ++restarts;
-        lastRestartReason = reason;
-    }
-
-    /// Records each newly started replacement attempt once, whatever the
-    /// caller samples the supervisor status at.
-    void observeRecovery(in RecoveryStatus status) {
-        if (status.replacementAttempts <= observedReplacementAttempts)
-            return;
-        observedReplacementAttempts = status.replacementAttempts;
-        recordRestart(AgentRestartReason.replacementStarted);
-    }
-
-    /// A replacement attempt failed: either spawn/install never produced a
-    /// live actor, or a started replacement later failed. The attempt is
-    /// marked observed so the host's trailing status read cannot count the
-    /// same attempt again or overwrite the failure reason.
-    void recordReplacementFailure(size_t attempt) {
-        recordRestart(AgentRestartReason.replacementFailure);
-        if (attempt > observedReplacementAttempts)
-            observedReplacementAttempts = attempt;
-    }
-
-    /// Drops the adopted agent snapshot when a new incarnation's transport is
-    /// installed, so a replacement cannot report the dead incarnation's
-    /// counters as current.
-    void clearAgentSnapshot() {
-        agent_ = AgentTelemetrySnapshot.init;
-        hasAgentSnapshot_ = false;
     }
 
     /// Samples the main agent and view mailboxes; a closed, released or
@@ -166,8 +123,6 @@ final class OperationalMetrics {
         result.agentMailbox = agentMailbox;
         result.tuiMailbox = tuiMailbox;
         result.runtimeMode = runtimeMode;
-        result.restarts = restarts;
-        result.lastRestartReason = lastRestartReason;
         result.sharedUserStops = sharedUserStops;
         result.agentStoppedBeforeFinalization = agentStoppedBeforeFinalization;
         result.dependentBarriersResolved = dependentBarriersResolved;

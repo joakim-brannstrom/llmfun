@@ -19,14 +19,6 @@ enum AgentRuntimeMode : ubyte {
     actor
 }
 
-/// Why one recovery lifecycle event was observed: a replacement attempt
-/// started, or a started replacement failed. A no-start abort is not an event.
-enum AgentRestartReason : ubyte {
-    none,
-    replacementStarted,
-    replacementFailure
-}
-
 /// Why a required snapshot offer was built again.
 enum SnapshotResendReason : ubyte {
     none,

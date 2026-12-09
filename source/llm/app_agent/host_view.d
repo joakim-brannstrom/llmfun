@@ -91,7 +91,8 @@ final class HostView {
         return attachAtEpoch(agentId, agent, epochSequence + 1);
     }
 
-    /// Recovery supplies the never-reused attachment identity allocated by its supervisor.
+    /// Attaches with a caller-supplied, never-reused attachment identity; the
+    /// identity must be higher than every epoch this view already issued.
     ulong attachAtEpoch(string agentId, WeakAddress agent, ulong epoch)
     in (agentId.length != 0)
     in (!agent.empty)
