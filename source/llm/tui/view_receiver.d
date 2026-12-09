@@ -155,33 +155,33 @@ final class ViewReceiver {
 
     CommandResult selectView(SelectView selection) {
         if (selection.operationId.length == 0)
-            return CommandResult(selection.requestId.idup, CommandResultKind.rejected,
-                    "view selection requires an operation id".idup);
+            return CommandResult(selection.requestId, CommandResultKind.rejected,
+                    "view selection requires an operation id");
         if (selectionOperationId == selection.operationId && selectedAgentId == selection.agentId
                 && selectedAttachmentEpoch == selection.attachmentEpoch)
-            return CommandResult(selection.requestId.idup, CommandResultKind.succeeded);
+            return CommandResult(selection.requestId, CommandResultKind.succeeded);
         if (selection.agentId.length == 0 && selection.attachmentEpoch != 0)
-            return CommandResult(selection.requestId.idup, CommandResultKind.rejected,
-                    "detached selection cannot carry an attachment epoch".idup);
+            return CommandResult(selection.requestId, CommandResultKind.rejected,
+                    "detached selection cannot carry an attachment epoch");
         if (selection.agentId.length != 0 && selection.attachmentEpoch == 0)
-            return CommandResult(selection.requestId.idup, CommandResultKind.rejected,
-                    "selected view requires a non-zero attachment epoch".idup);
+            return CommandResult(selection.requestId, CommandResultKind.rejected,
+                    "selected view requires a non-zero attachment epoch");
         if (selection.agentId == selectedAgentId
                 && selection.attachmentEpoch == selectedAttachmentEpoch)
-            return CommandResult(selection.requestId.idup, CommandResultKind.rejected,
-                    "attachment identity cannot be reused with another operation".idup);
+            return CommandResult(selection.requestId, CommandResultKind.rejected,
+                    "attachment identity cannot be reused with another operation");
 
         try
             target.setReady(false);
         catch (Exception e)
-            return CommandResult(selection.requestId.idup, CommandResultKind.failed, e.msg.idup);
+            return CommandResult(selection.requestId, CommandResultKind.failed, e.msg);
 
         clearSelectedProjection();
-        selectionOperationId = selection.operationId.idup;
-        selectedAgentId = selection.agentId.idup;
+        selectionOperationId = selection.operationId;
+        selectedAgentId = selection.agentId;
         selectedAttachmentEpoch = selection.attachmentEpoch;
         viewSelected = selection.agentId.length != 0;
-        return CommandResult(selection.requestId.idup, CommandResultKind.succeeded);
+        return CommandResult(selection.requestId, CommandResultKind.succeeded);
     }
 
     SnapshotAck applySnapshot(AgentViewSnapshot snapshot) {
@@ -194,14 +194,14 @@ final class ViewReceiver {
             return snapshotAck(snapshot, false,
                     "snapshot operation does not match the selected attachment");
 
-        pendingOperationId = snapshot.operationId.idup;
-        pendingSnapshotId = snapshot.snapshotId.idup;
+        pendingOperationId = snapshot.operationId;
+        pendingSnapshotId = snapshot.snapshotId;
         pendingRevision = snapshot.projectionRevision;
         if (snapshotAccepted && snapshot.projectionRevision < appliedRevision)
             return snapshotAck(snapshot, false,
                     "stale snapshot revision cannot replace newer live state");
         if (snapshotAccepted && snapshot.projectionRevision == appliedRevision) {
-            currentSnapshotId = snapshot.snapshotId.idup;
+            currentSnapshotId = snapshot.snapshotId;
             return snapshotAck(snapshot, true, null);
         }
 
@@ -212,13 +212,13 @@ final class ViewReceiver {
             target.replaceSnapshot(visibleSnapshot);
             seedInputHistory(visibleSnapshot);
         } catch (Exception e) {
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return snapshotAck(snapshot, false, e.msg);
         }
 
         const hadSelectionSnapshot = snapshotAccepted;
-        currentOperationId = snapshot.operationId.idup;
-        currentSnapshotId = snapshot.snapshotId.idup;
+        currentOperationId = snapshot.operationId;
+        currentSnapshotId = snapshot.snapshotId;
         appliedRevision = snapshot.projectionRevision;
         snapshotAccepted = true;
         adoptSnapshotLifecycle(snapshot, hadSelectionSnapshot);
@@ -251,7 +251,7 @@ final class ViewReceiver {
                 target.setReady(false);
         } catch (Exception e) {
             ++failedDeltaCount;
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return ViewDeltaDisposition.failed;
         }
 
@@ -259,7 +259,7 @@ final class ViewReceiver {
         ++appliedDeltaCount;
         lastError = null;
         if (startsRun) {
-            currentRunId = delta.runId.idup;
+            currentRunId = delta.runId;
             currentTerminalId = null;
             finalOperationId = null;
             finalRunId = null;
@@ -272,7 +272,7 @@ final class ViewReceiver {
             ready = false;
         }
         if (delta.terminalId.length != 0 && delta.terminalId != currentTerminalId) {
-            currentTerminalId = delta.terminalId.idup;
+            currentTerminalId = delta.terminalId;
             finalOperationId = null;
             finalRunId = null;
             finalTerminalId = null;
@@ -321,7 +321,7 @@ final class ViewReceiver {
         auto pipelineTarget = cast(PipelineViewTarget) target;
         if (pipelineTarget is null) {
             ++failedDeltaCount;
-            lastError = "the selected view target cannot receive pipeline lanes".idup;
+            lastError = "the selected view target cannot receive pipeline lanes";
             return ViewDeltaDisposition.failed;
         }
         try {
@@ -329,7 +329,7 @@ final class ViewReceiver {
             ++appliedDeltaCount;
         } catch (Exception e) {
             ++failedDeltaCount;
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return ViewDeltaDisposition.failed;
         }
         displayLaneSequence = envelope.sequence;
@@ -341,7 +341,7 @@ final class ViewReceiver {
         if (auto completed = fence.displayId in completedFences) {
             if (completed.agentId == fence.agentId && completed.attachmentEpoch == fence.attachmentEpoch
                     && completed.lastSequence == fence.lastSequence)
-                return ownedLaneFenceAck(*completed);
+                return *completed;
         }
         if (!liveApplicability(fence.agentId, fence.attachmentEpoch) || displayId.length == 0
                 || !displayStartAccepted || fence.displayId != displayId
@@ -358,25 +358,18 @@ final class ViewReceiver {
 
     private static LaneFenceAck laneFenceAck(PipelineLaneFence fence, bool accepted, string error) {
         LaneFenceAck ack;
-        ack.agentId = fence.agentId.idup;
+        ack.agentId = fence.agentId;
         ack.attachmentEpoch = fence.attachmentEpoch;
-        ack.displayId = fence.displayId.idup;
+        ack.displayId = fence.displayId;
         ack.lastSequence = fence.lastSequence;
         ack.accepted = accepted;
-        ack.error = error.idup;
-        return ack;
-    }
-
-    private static LaneFenceAck ownedLaneFenceAck(LaneFenceAck ack) {
-        ack.agentId = ack.agentId.idup;
-        ack.displayId = ack.displayId.idup;
-        ack.error = ack.error.idup;
+        ack.error = error;
         return ack;
     }
 
     private void rememberCompletedFence(LaneFenceAck ack) {
-        completedFenceOrder ~= ack.displayId.idup;
-        completedFences[ack.displayId.idup] = ownedLaneFenceAck(ack);
+        completedFenceOrder ~= ack.displayId;
+        completedFences[ack.displayId] = ack;
         if (completedFenceOrder.length <= 8)
             return;
         const evicted = completedFenceOrder[0];
@@ -386,28 +379,28 @@ final class ViewReceiver {
 
     private SnapshotAck snapshotAck(AgentViewSnapshot snapshot, bool accepted, string error) {
         SnapshotAck ack;
-        ack.agentId = snapshot.agentId.idup;
+        ack.agentId = snapshot.agentId;
         ack.attachmentEpoch = snapshot.attachmentEpoch;
-        ack.operationId = snapshot.operationId.idup;
-        ack.snapshotId = snapshot.snapshotId.idup;
+        ack.operationId = snapshot.operationId;
+        ack.snapshotId = snapshot.snapshotId;
         ack.projectionRevision = snapshot.projectionRevision;
         ack.accepted = accepted;
-        ack.error = error.idup;
+        ack.error = error;
         return ack;
     }
 
     private ReadyAck lifecycleAck(LifecycleControl control, bool accepted, string error) {
         ReadyAck ack;
-        ack.agentId = control.agentId.idup;
+        ack.agentId = control.agentId;
         ack.attachmentEpoch = control.attachmentEpoch;
-        ack.operationId = control.operationId.idup;
-        ack.runId = control.runId.idup;
-        ack.terminalId = control.terminalId.idup;
-        ack.displayId = control.displayId.idup;
+        ack.operationId = control.operationId;
+        ack.runId = control.runId;
+        ack.terminalId = control.terminalId;
+        ack.displayId = control.displayId;
         ack.projectionRevision = control.projectionRevision;
         ack.kind = control.kind;
         ack.accepted = accepted;
-        ack.error = error.idup;
+        ack.error = error;
         return ack;
     }
 
@@ -428,14 +421,14 @@ final class ViewReceiver {
         catch (Exception e) {
             recoveryRequired = true;
             ready = false;
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return lifecycleAck(control, false, e.msg);
         }
-        currentTerminalId = control.terminalId.idup;
-        finalOperationId = control.operationId.idup;
-        finalRunId = control.runId.idup;
-        finalTerminalId = control.terminalId.idup;
-        finalDisplayId = control.displayId.idup;
+        currentTerminalId = control.terminalId;
+        finalOperationId = control.operationId;
+        finalRunId = control.runId;
+        finalTerminalId = control.terminalId;
+        finalDisplayId = control.displayId;
         finalRevision = control.projectionRevision;
         readyOperationId = null;
         readyRunId = null;
@@ -464,13 +457,13 @@ final class ViewReceiver {
         catch (Exception e) {
             ready = false;
             recoveryRequired = true;
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return lifecycleAck(control, false, e.msg);
         }
-        readyOperationId = control.operationId.idup;
-        readyRunId = control.runId.idup;
-        readyTerminalId = control.terminalId.idup;
-        readyDisplayId = control.displayId.idup;
+        readyOperationId = control.operationId;
+        readyRunId = control.runId;
+        readyTerminalId = control.terminalId;
+        readyDisplayId = control.displayId;
         readyRevision = control.projectionRevision;
         ready = true;
         recoveryRequired = false;
@@ -489,15 +482,15 @@ final class ViewReceiver {
                 pipelineTarget.resetPipeline();
             target.setReady(false);
         } catch (Exception e) {
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return lifecycleAck(control, false, e.msg);
         }
-        displayId = control.displayId.idup;
+        displayId = control.displayId;
         displayStartAccepted = true;
         displayLaneSequence = 0;
         displayFenceAccepted = false;
-        startedPipelineOperationId = control.operationId.idup;
-        startedDisplayId = control.displayId.idup;
+        startedPipelineOperationId = control.operationId;
+        startedDisplayId = control.displayId;
         closedPipelineOperationId = null;
         closedDisplayId = null;
         ready = false;
@@ -528,13 +521,13 @@ final class ViewReceiver {
         } catch (Exception e) {
             ready = false;
             recoveryRequired = true;
-            lastError = e.msg.idup;
+            lastError = e.msg;
             return lifecycleAck(control, false, e.msg);
         }
         displayId = null;
         displayStartAccepted = false;
-        closedPipelineOperationId = control.operationId.idup;
-        closedDisplayId = control.displayId.idup;
+        closedPipelineOperationId = control.operationId;
+        closedDisplayId = control.displayId;
         ready = !restorationExpected;
         if (!restorationExpected)
             recoveryRequired = false;
@@ -585,7 +578,7 @@ final class ViewReceiver {
         if (sameSession)
             return;
         target.replaceInputHistory(snapshot.inputHistory);
-        historySessionId = snapshot.sessionId.idup;
+        historySessionId = snapshot.sessionId;
         historySeeded = true;
     }
 
@@ -614,8 +607,8 @@ final class ViewReceiver {
     }
 
     private void adoptSnapshotLifecycle(AgentViewSnapshot snapshot, bool preserveRecovery) {
-        currentRunId = snapshot.currentRunId.idup;
-        currentTerminalId = snapshot.currentTerminalId.idup;
+        currentRunId = snapshot.currentRunId;
+        currentTerminalId = snapshot.currentTerminalId;
         ready = snapshot.ready && snapshot.pipeline.status != PipelineAssociationStatus.active;
         finalOperationId = null;
         finalRunId = currentRunId;
@@ -646,7 +639,7 @@ final class ViewReceiver {
         const replacingDisplay = displayId != snapshot.pipeline.lastDisplayId
             || snapshot.pipeline.status != PipelineAssociationStatus.active;
         displayId = snapshot.pipeline.status == PipelineAssociationStatus.active
-            ? snapshot.pipeline.lastDisplayId.idup : null;
+            ? snapshot.pipeline.lastDisplayId : null;
         if (replacingDisplay) {
             displayLaneSequence = snapshot.pipeline.lastLaneSequence;
             displayFenceAccepted = false;
@@ -655,7 +648,7 @@ final class ViewReceiver {
         startedDisplayId = displayId;
         closedPipelineOperationId = null;
         closedDisplayId = snapshot.pipeline.status == PipelineAssociationStatus.active
-            ? null : snapshot.pipeline.lastDisplayId.idup;
+            ? null : snapshot.pipeline.lastDisplayId;
     }
 
     private void clearSelectedProjection() {

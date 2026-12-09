@@ -146,7 +146,7 @@ final class HostView {
                 || timeout.operationId != pendingSelection.operationId
                 || timeout.snapshotId.length != 0)
             return;
-        retrySelection(selectionSequence, "view selection acknowledgment timed out".idup);
+        retrySelection(selectionSequence, "view selection acknowledgment timed out");
     }
 
     ViewAckTimeout timeoutFor(string operationId, string snapshotId) const {
@@ -178,7 +178,7 @@ final class HostView {
         pendingSelection.requestId = text(agentId, "-", attachmentEpoch,
                 "-select-request-", selectionSequence);
         pendingSelection.operationId = "select-operation-" ~ selectionSequence.to!string;
-        pendingSelection.agentId = agentId.idup;
+        pendingSelection.agentId = agentId;
         pendingSelection.attachmentEpoch = attachmentEpoch;
         pendingAgent = agent;
         detachAfterSelection = detachCurrent;
@@ -204,7 +204,7 @@ final class HostView {
             });
             scheduler.schedule(offered.operationId, null, RequiredAckTimeout);
         } catch (Exception e) {
-            retrySelection(serial, e.msg.idup);
+            retrySelection(serial, e.msg);
         }
     }
 
@@ -214,7 +214,7 @@ final class HostView {
             return;
         if (result.kind != CommandResultKind.succeeded) {
             retrySelection(serial, result.error.length == 0
-                    ? "selected view rejected the selection".idup : result.error.idup);
+                    ? "selected view rejected the selection" : result.error);
             return;
         }
         selectionPending = false;
@@ -224,7 +224,7 @@ final class HostView {
         detachAfterSelection = false;
         clearPendingDetach();
         selected = pendingSelection.agentId.length != 0;
-        currentAgentId = pendingSelection.agentId.idup;
+        currentAgentId = pendingSelection.agentId;
         currentAttachmentEpoch = pendingSelection.attachmentEpoch;
         currentAgent = pendingAgent;
         if (selected)
@@ -235,9 +235,9 @@ final class HostView {
         attachRequestId = text(currentAgentId, "-", currentAttachmentEpoch,
                 "-attach-request-", selectionSequence);
         AttachView command;
-        command.requestId = attachRequestId.idup;
+        command.requestId = attachRequestId;
         command.destination = tui.target;
-        command.agentId = currentAgentId.idup;
+        command.agentId = currentAgentId;
         command.attachmentEpoch = currentAttachmentEpoch;
         try
             attachAgent(command);
@@ -254,7 +254,7 @@ final class HostView {
             return;
         DetachView command;
         command.requestId = "detach-request-" ~ selectionSequence.to!string;
-        command.agentId = pendingDetachAgentId.idup;
+        command.agentId = pendingDetachAgentId;
         command.attachmentEpoch = pendingDetachEpoch;
         try
             detachAgent(command);
@@ -269,7 +269,7 @@ final class HostView {
     private bool prepareDetach(string nextAgentId, WeakAddress nextAgent) {
         const hasCurrent = currentAgentId.length != 0 && !currentAgent.empty;
         if (hasCurrent && (currentAgentId != nextAgentId || currentAgent != nextAgent)) {
-            pendingDetachAgentId = currentAgentId.idup;
+            pendingDetachAgentId = currentAgentId;
             pendingDetachEpoch = currentAttachmentEpoch;
             pendingDetachAgent = currentAgent;
             return true;
@@ -316,13 +316,13 @@ final class HostView {
     private AttachmentUnavailable makeUnavailable(string requestId, string agentId,
             ulong attachmentEpoch, string operationId, string snapshotId, string error) {
         AttachmentUnavailable outcome;
-        outcome.requestId = requestId.idup;
-        outcome.agentId = agentId.idup;
+        outcome.requestId = requestId;
+        outcome.agentId = agentId;
         outcome.attachmentEpoch = attachmentEpoch;
-        outcome.operationId = operationId.idup;
-        outcome.snapshotId = snapshotId.idup;
+        outcome.operationId = operationId;
+        outcome.snapshotId = snapshotId;
         outcome.presentation = PresentationKind.recoveryRequired;
-        outcome.error = error.idup;
+        outcome.error = error;
         return outcome;
     }
 

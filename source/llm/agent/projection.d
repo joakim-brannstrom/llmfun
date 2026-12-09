@@ -104,7 +104,7 @@ final class AgentViewProjection : AgentSnapshotBuilder {
 
     void enableLive(string agentId, ulong attachmentEpoch, WeakAddress destination)
     in (agentId.length != 0) {
-        liveAgentId = agentId.idup;
+        liveAgentId = agentId;
         liveAttachmentEpoch = attachmentEpoch;
         liveDestination = destination;
         liveEnabled = true;
@@ -251,8 +251,8 @@ final class AgentViewProjection : AgentSnapshotBuilder {
     }
 
     void closeRun(bool stopped, string runId, string terminalId) {
-        currentRunId = runId.idup;
-        currentTerminalId = terminalId.idup;
+        currentRunId = runId;
+        currentTerminalId = terminalId;
         auto context = typedContext;
         if (context is null) {
             ++revision;
@@ -322,7 +322,6 @@ final class AgentViewProjection : AgentSnapshotBuilder {
 
     void closePipeline(PipelineAssociation association) {
         pipelineAssociation = association;
-        pipelineAssociation.lastDisplayId = pipelineAssociation.lastDisplayId.idup;
         ++pipelineGeneration;
         replaceCurrent();
     }
@@ -405,7 +404,7 @@ final class AgentViewProjection : AgentSnapshotBuilder {
     }
 
     private void setCurrentRun() {
-        currentRunId = hostState().activeRunId.idup;
+        currentRunId = hostState().activeRunId;
         currentTerminalId = null;
         hasLiveRuntimeStatus = false;
     }
@@ -445,12 +444,12 @@ final class AgentViewProjection : AgentSnapshotBuilder {
     private UiRuntimeStatus runtimeStatusFrom(AgentStats stats, TuiPhase phase, string detail) @safe pure {
         UiRuntimeStatus status;
         status.phase = phase;
-        status.detail = detail.idup;
+        status.detail = detail;
         status.contextUsed = stats.contextUsed;
         status.contextMax = stats.contextMax;
         status.compactAt = stats.compactAt;
         status.tokensPerSecond = stats.tokensPerSecond;
-        status.model = stats.model.idup;
+        status.model = stats.model;
         return status;
     }
 
@@ -459,10 +458,10 @@ final class AgentViewProjection : AgentSnapshotBuilder {
         auto current = source.initialStateSnapshot();
         auto host = hostState();
         AgentViewSnapshot snapshot;
-        snapshot.agentId = agentId.idup;
+        snapshot.agentId = agentId;
         snapshot.attachmentEpoch = attachmentEpoch;
-        snapshot.operationId = operationId.idup;
-        snapshot.snapshotId = snapshotId.idup;
+        snapshot.operationId = operationId;
+        snapshot.snapshotId = snapshotId;
         snapshot.projectionRevision = snapshotRevision;
         snapshot.turns = current.projection.turns;
         snapshot.blocks = current.projection.blocks;
@@ -508,15 +507,12 @@ final class AgentViewProjection : AgentSnapshotBuilder {
                 ? TuiPhase.thinking : TuiPhase.idle, null);
         if (running && hasLiveRuntimeStatus) {
             snapshot.runtimeStatus = liveRuntimeStatus;
-            snapshot.runtimeStatus.detail = snapshot.runtimeStatus.detail.idup;
-            snapshot.runtimeStatus.model = snapshot.runtimeStatus.model.idup;
         }
-        snapshot.currentRunId = currentRunId.idup;
-        snapshot.currentTerminalId = currentTerminalId.idup;
+        snapshot.currentRunId = currentRunId;
+        snapshot.currentTerminalId = currentTerminalId;
         snapshot.ready = host.lifecycle == AgentLifecycleState.waiting;
         snapshot.noticeGeneration = noticeCursor;
         snapshot.pipeline = pipelineAssociation;
-        snapshot.pipeline.lastDisplayId = snapshot.pipeline.lastDisplayId.idup;
         current = AgentInitialState.init;
         return snapshot;
     }
@@ -574,16 +570,16 @@ final class AgentViewProjection : AgentSnapshotBuilder {
         if (!liveEnabled)
             return;
         AgentViewDelta delta;
-        delta.agentId = liveAgentId.idup;
+        delta.agentId = liveAgentId;
         delta.attachmentEpoch = liveAttachmentEpoch;
         delta.projectionRevision = deltaRevision;
-        delta.runId = currentRunId.idup;
-        delta.terminalId = currentTerminalId.idup;
+        delta.runId = currentRunId;
+        delta.terminalId = currentTerminalId;
         delta.payload = payload;
         auto outgoing = ownedViewDelta(delta);
         scope (exit)
             outgoing = AgentViewDelta.init;
-        sink.sendViewDelta(liveDestination, ownedViewDelta(outgoing));
+        sink.sendViewDelta(liveDestination, outgoing);
         delta = AgentViewDelta.init;
     }
 }
@@ -612,7 +608,7 @@ private final class AgentProjectionStreamCallback : IStreamCallback {
     this(AgentViewProjection projection, long contextSize, string modelName) {
         this.projection = projection;
         this.contextSize = contextSize;
-        this.modelName = modelName.idup;
+        this.modelName = modelName;
     }
 
     override void messageUpdate(StreamMessage message, StreamToolCall[] tools, ServerStat stats) {
@@ -631,43 +627,25 @@ private final class AgentProjectionStreamCallback : IStreamCallback {
     }
 }
 
+// Gives a published delta its own array shells; immutable string data is shared.
+// Only the block-upsert and replacement payloads carry arrays, so the remaining kinds pass through.
 AgentViewDelta ownedViewDelta(AgentViewDelta source) {
-    source.agentId = source.agentId.idup;
-    source.runId = source.runId.idup;
-    source.terminalId = source.terminalId.idup;
     auto payload = source.payload;
-    payload.match!((UiTurnUpsert value) {
-        source.payload = AgentViewDeltaPayload(value);
-    }, (UiBlockUpsert value) {
+    payload.match!((UiBlockUpsert value) {
         value.block = ownedUiBlock(value.block);
-        source.payload = AgentViewDeltaPayload(value);
-    }, (UiTurnRemove value) { source.payload = AgentViewDeltaPayload(value); },
-            (UiRuntimeStatus value) {
-        value.detail = value.detail.idup;
-        value.model = value.model.idup;
         source.payload = AgentViewDeltaPayload(value);
     }, (AgentViewReplacement value) {
         value.turns = value.turns.dup;
         value.blocks = value.blocks.map!(ownedUiBlock).array;
-        value.inputHistory = value.inputHistory.map!(entry => entry.idup).array;
-        value.sessionId = value.sessionId;
-        value.runtimeStatus.detail = value.runtimeStatus.detail.idup;
-        value.runtimeStatus.model = value.runtimeStatus.model.idup;
-        value.pipeline.lastDisplayId = value.pipeline.lastDisplayId.idup;
+        value.inputHistory = value.inputHistory.dup;
         source.payload = AgentViewDeltaPayload(value);
-    });
+    }, (_) {});
     return source;
 }
 
 private UiBlockData ownedUiBlock(UiBlockData source) {
-    source.id = source.id.idup;
-    source.batchId = source.batchId.idup;
-    source.title = source.title.idup;
-    source.meta = source.meta.idup;
-    source.body = source.body.idup;
-    source.resultKeys = source.resultKeys.map!(value => value.idup).array;
-    source.resultValues = source.resultValues.map!(value => value.idup).array;
-    source.resultRaw = source.resultRaw.idup;
+    source.resultKeys = source.resultKeys.dup;
+    source.resultValues = source.resultValues.dup;
     return source;
 }
 

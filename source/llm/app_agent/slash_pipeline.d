@@ -167,36 +167,36 @@ version (unittest) {
 
         override CommandResult begin(BeginPipelineDisplay command) {
             trace.entries ~= "begin";
-            return CommandResult(command.requestId.idup, CommandResultKind.accepted);
+            return CommandResult(command.requestId, CommandResultKind.accepted);
         }
 
         override PipelineGrantOutcome awaitGrant(string displayId) {
             trace.entries ~= "grant";
             return PipelineGrantOutcome(PipelineDisplayGrant("pipeline-agent",
-                    1, displayId.idup, 4096, invocationConfig, "pipeline-model"));
+                    1, displayId, 4096, invocationConfig, "pipeline-model"));
         }
 
         override void lane(PipelineLaneEnvelope envelope) {
         }
 
         override PipelineMetricResult ingest(PipelineMetricDelta delta) {
-            return PipelineMetricResult(delta.deltaId.idup, true);
+            return PipelineMetricResult(delta.deltaId, true);
         }
 
         override LaneFenceAck fence(PipelineLaneFence fence) {
             trace.entries ~= "fence";
-            return LaneFenceAck(fence.agentId.idup, fence.attachmentEpoch,
-                    fence.displayId.idup, fence.lastSequence, true);
+            return LaneFenceAck(fence.agentId, fence.attachmentEpoch,
+                    fence.displayId, fence.lastSequence, true);
         }
 
         override CommandResult end(EndPipelineDisplay command) {
             trace.entries ~= "end";
-            return CommandResult(command.requestId.idup, CommandResultKind.accepted);
+            return CommandResult(command.requestId, CommandResultKind.accepted);
         }
 
         override CommandResult awaitClose(string requestId) {
             trace.entries ~= "close";
-            return CommandResult(requestId.idup, CommandResultKind.succeeded);
+            return CommandResult(requestId, CommandResultKind.succeeded);
         }
     }
 

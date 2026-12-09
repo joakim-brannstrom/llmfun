@@ -13,6 +13,8 @@ import llm.ui.types : UiBlockData;
 import my.actor : WeakAddress;
 
 interface AgentSnapshotBuilder {
+    /// Returns a snapshot that owns its mutable array shells: the offer path sends
+    /// the value on unchanged, so the builder must not retain a shell it may rewrite.
     AgentViewSnapshot build(string agentId, ulong attachmentEpoch,
             string operationId, string snapshotId);
     ulong projectionRevision();
@@ -166,7 +168,7 @@ final class AgentAttachment {
     }
 
     LifecycleControl currentLifecycleControl() const {
-        return ownedLifecycleControl(lifecycleControl);
+        return lifecycleControl;
     }
 
     void attach(AttachView command, bool continuationDue = false) {
@@ -354,7 +356,7 @@ final class AgentAttachment {
             outgoing.snapshotId = snapshotId;
             offeredRevision = outgoing.projectionRevision;
             reportSnapshotBuild(outgoing, watch.peek.total!"nsecs");
-            sink.sendSnapshot(destination, ownedSnapshot(outgoing));
+            sink.sendSnapshot(destination, outgoing);
             scheduler.schedule(operationId, snapshotId, RequiredAckTimeout);
         } catch (Exception e)
             failSnapshot(e.msg);
@@ -406,7 +408,7 @@ final class AgentAttachment {
             ? nextOperation("lifecycle") : nextOperation(operationPrefix);
         lifecycleControl.runId = runId;
         lifecycleControl.terminalId = terminalId;
-        lifecycleControl.displayId = restorationDisplayId.idup;
+        lifecycleControl.displayId = restorationDisplayId;
         lifecycleControl.projectionRevision = builder.projectionRevision();
         lifecycleControl.kind = kind;
         lifecycleAttempts = 1;
@@ -414,7 +416,7 @@ final class AgentAttachment {
         readyAfterFinal = chainReady;
         LifecycleStartResult result;
         try {
-            sink.sendLifecycleControl(destination, ownedLifecycleControl(lifecycleControl));
+            sink.sendLifecycleControl(destination, lifecycleControl);
             scheduler.schedule(lifecycleControl.operationId, null, RequiredAckTimeout);
         } catch (Exception e) {
             failLifecycle(e.msg);
@@ -431,7 +433,7 @@ final class AgentAttachment {
         }
         ++lifecycleAttempts;
         try {
-            sink.sendLifecycleControl(destination, ownedLifecycleControl(lifecycleControl));
+            sink.sendLifecycleControl(destination, lifecycleControl);
             scheduler.schedule(lifecycleControl.operationId, null, RequiredAckTimeout);
         } catch (Exception e)
             failLifecycle(e.msg);
@@ -531,7 +533,7 @@ final class AgentAttachment {
     }
 
     private void cancelCurrentControls() {
-        const canceledLifecycle = ownedLifecycleControl(lifecycleControl);
+        const canceledLifecycle = lifecycleControl;
         const settleSwitch = lifecyclePending;
         if (operationId.length != 0)
             cancelOperation(operationId);
@@ -585,39 +587,17 @@ size_t agentViewSnapshotUtf8Bytes(AgentViewSnapshot snapshot) @safe pure nothrow
     return result;
 }
 
+// Copies the mutable array shells so a retained builder array cannot change an
+// offered snapshot; immutable string data is shared.
 AgentViewSnapshot ownedSnapshot(AgentViewSnapshot source) {
-    source.agentId = source.agentId.idup;
-    source.operationId = source.operationId.idup;
-    source.snapshotId = source.snapshotId.idup;
     source.turns = source.turns.dup;
     source.blocks = source.blocks.map!(ownedBlock).array;
-    source.inputHistory = source.inputHistory.map!(value => value.idup).array;
-    source.sessionId = source.sessionId;
-    source.runtimeStatus.detail = source.runtimeStatus.detail.idup;
-    source.runtimeStatus.model = source.runtimeStatus.model.idup;
-    source.currentRunId = source.currentRunId.idup;
-    source.currentTerminalId = source.currentTerminalId.idup;
-    source.pipeline.lastDisplayId = source.pipeline.lastDisplayId.idup;
+    source.inputHistory = source.inputHistory.dup;
     return source;
 }
 
 private UiBlockData ownedBlock(UiBlockData source) {
-    source.id = source.id.idup;
-    source.batchId = source.batchId.idup;
-    source.title = source.title.idup;
-    source.meta = source.meta.idup;
-    source.body = source.body.idup;
-    source.resultKeys = source.resultKeys.map!(value => value.idup).array;
-    source.resultValues = source.resultValues.map!(value => value.idup).array;
-    source.resultRaw = source.resultRaw.idup;
-    return source;
-}
-
-private LifecycleControl ownedLifecycleControl(LifecycleControl source) {
-    source.agentId = source.agentId.idup;
-    source.operationId = source.operationId.idup;
-    source.runId = source.runId.idup;
-    source.terminalId = source.terminalId.idup;
-    source.displayId = source.displayId.idup;
+    source.resultKeys = source.resultKeys.dup;
+    source.resultValues = source.resultValues.dup;
     return source;
 }

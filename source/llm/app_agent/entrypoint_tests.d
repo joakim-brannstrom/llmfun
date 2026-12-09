@@ -62,7 +62,7 @@ version (unittest) {
         void failBootstrap(string error) {
             AgentBootstrapFailed failure;
             failure.agentId = "main";
-            failure.error = error.idup;
+            failure.error = error;
             dynSend(supervisor, "agentBootstrapFailed", failure);
             self_.forceShutdown();
         }
@@ -85,7 +85,6 @@ version (unittest) {
 
         void publishTelemetry() {
             auto snapshot = telemetry;
-            snapshot.agentId = snapshot.agentId.idup;
             dynSend(shell, "agentTelemetry", snapshot);
         }
     }
@@ -269,15 +268,14 @@ version (unittest) {
 
         void startTurn(StartTurn command) {
             if (settings.rejection.length != 0) {
-                dynSend(supervisor, "commandResult", CommandResult(command.requestId.idup,
-                        CommandResultKind.rejected, settings.rejection.idup));
+                dynSend(supervisor, "commandResult", CommandResult(command.requestId,
+                        CommandResultKind.rejected, settings.rejection));
                 return;
             }
             dynSend(supervisor, "commandResult",
-                    CommandResult(command.requestId.idup, CommandResultKind.accepted));
+                    CommandResult(command.requestId, CommandResultKind.accepted));
             TurnTerminal terminal;
-            terminal.runId = settings.foreignRunId.length
-                ? settings.foreignRunId.idup : command.runId.idup;
+            terminal.runId = settings.foreignRunId.length ? settings.foreignRunId : command.runId;
             terminal.terminalId = terminal.runId ~ "-terminal-1";
             ProcessResult result;
             result.status = ProcessResult.Status.ok;
@@ -286,7 +284,7 @@ version (unittest) {
             ];
             terminal.execution.kind = settings.executionKind;
             terminal.execution.result = result;
-            terminal.execution.error = settings.executionError.idup;
+            terminal.execution.error = settings.executionError;
             terminal.persistence.kind = PersistenceKind.success;
             terminal.presentation.kind = PresentationKind.success;
             dynSend(supervisor, "turnTerminal", terminal);
@@ -295,7 +293,7 @@ version (unittest) {
         void shutdown(Shutdown command) {
             AgentStopped stopped;
             stopped.shutdownId = settings.stoppedShutdownId.length
-                ? settings.stoppedShutdownId.idup : command.shutdownId.idup;
+                ? settings.stoppedShutdownId : command.shutdownId;
             dynSend(supervisor, "agentStopped", stopped);
         }
     }
@@ -412,9 +410,9 @@ version (unittest) {
 
         override CommandResult selectView(SelectView selection, WeakAddress acknowledgments) {
             if (selection.agentId.length == 0 || selection.attachmentEpoch == 0)
-                return CommandResult(selection.requestId.idup, CommandResultKind.rejected,
-                        "selection requires an agent and an epoch".idup);
-            return CommandResult(selection.requestId.idup, CommandResultKind.succeeded);
+                return CommandResult(selection.requestId, CommandResultKind.rejected,
+                        "selection requires an agent and an epoch");
+            return CommandResult(selection.requestId, CommandResultKind.succeeded);
         }
 
         override void snapshotOffer(AgentViewSnapshot snapshot) {

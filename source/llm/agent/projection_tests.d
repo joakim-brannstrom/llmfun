@@ -544,28 +544,21 @@ private size_t turnCount(AgentViewSnapshot snapshot, long turnId) {
     auto source = new RetainedProjectionSource;
     source.current = sourceState("owned", 1);
     source.turnId = 1;
-    auto body = "retained response body".dup;
-    auto history = "retained history".dup;
-    auto model = "retained model".dup;
-    source.current.projection.blocks[1].body = cast(string)
-    body;
-    source.current.inputHistory[0] = cast(string) history;
-    source.current.stats.model = cast(string) model;
+    source.current.projection.blocks[1].body = "retained response body";
+    source.current.inputHistory[0] = "retained history";
+    source.current.stats.model = "retained model";
     auto sink = new RecordingProjectionSink;
     AgentProjectionHostState host;
     host.lifecycle = AgentLifecycleState.waiting;
     auto projection = new AgentViewProjection(source, () => host, sink);
     auto snapshot = projection.build("main", 1, "ownership-op", "ownership-snapshot");
     auto sourceBlockCount = source.buildCount;
-    body[0] = 'X';
-    history[0] = 'X';
-    model[0] = 'X';
+    source.current.projection.blocks[1].body = "mutated body";
+    source.current.inputHistory[0] = "mutated history";
+    source.current.stats.model = "mutated model";
     assert(snapshot.blocks[1].body == "retained response body");
-    assert(snapshot.blocks[1].body.ptr != body.ptr);
     assert(snapshot.inputHistory == ["retained history"]);
-    assert(snapshot.inputHistory[0].ptr != history.ptr);
     assert(snapshot.runtimeStatus.model == "retained model");
-    assert(snapshot.runtimeStatus.model.ptr != model.ptr);
 
     host.lifecycle = AgentLifecycleState.running;
     host.activeRunId = "one-shot-run";
@@ -615,35 +608,31 @@ private size_t turnCount(AgentViewSnapshot snapshot, long turnId) {
     assert(payloadAs!UiRuntimeStatus(sink.deltas[$ - 1]).model == "current-model");
 }
 
-@("live delta ownership includes nested replacement and block arrays")
-@system unittest {
-    auto id = "block-id".dup;
-    auto key = "result-key".dup;
-    auto value = "result-value".dup;
-    auto input = "query-input".dup;
+@("live delta ownership keeps nested replacement and block array shells independent")
+unittest {
     UiBlockData block;
     block.turnId = 1;
-    block.id = cast(string) id;
-    block.resultKeys = [cast(string) key];
-    block.resultValues = [cast(string) value];
+    block.id = "block-id";
+    block.body = "block-body";
+    block.resultKeys = ["result-key"];
+    block.resultValues = ["result-value"];
     AgentViewReplacement replacement;
     replacement.turns = [UiTurnData(1, TuiTurnState_Done, 0)];
     replacement.blocks = [block];
-    replacement.inputHistory = [cast(string) input];
+    replacement.inputHistory = ["query-input"];
     AgentViewDelta source;
     source.payload = AgentViewDeltaPayload(replacement);
     auto owned = ownedViewDelta(source);
-    id[0] = 'X';
-    key[0] = 'X';
-    value[0] = 'X';
-    input[0] = 'X';
+    replacement.turns[0].id = 99;
+    replacement.blocks[0].body = "mutated body";
+    replacement.blocks[0].resultKeys[0] = "mutated key";
+    replacement.blocks[0].resultValues[0] = "mutated value";
+    replacement.inputHistory[0] = "mutated input";
     auto retained = payloadAs!AgentViewReplacement(owned);
+    assert(retained.turns[0].id == 1);
     assert(retained.blocks[0].id == "block-id");
+    assert(retained.blocks[0].body == "block-body");
     assert(retained.blocks[0].resultKeys == ["result-key"]);
     assert(retained.blocks[0].resultValues == ["result-value"]);
     assert(retained.inputHistory == ["query-input"]);
-    assert(retained.blocks[0].id.ptr != id.ptr);
-    assert(retained.blocks[0].resultKeys[0].ptr != key.ptr);
-    assert(retained.blocks[0].resultValues[0].ptr != value.ptr);
-    assert(retained.inputHistory[0].ptr != input.ptr);
 }
