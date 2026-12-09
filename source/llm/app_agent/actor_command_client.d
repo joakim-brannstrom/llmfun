@@ -17,8 +17,8 @@ import llm.agent.stats : ModelChanged, ModelSelectionSnapshot,
     SkillManifestSnapshot, ownedAgentStats, ownedModelSelection;
 import llm.types : ProcessResult;
 
-alias AgentRequest = SumType!(StartTurn, ResumeTurn, StopTurn, ClearChat,
-        ForceCompact, ChangeModel, RefreshPrompt, SubscribeStats, Shutdown);
+alias AgentRequest = SumType!(StartTurn, ResumeTurn, StopTurn, PauseTurn,
+        ClearChat, ForceCompact, ChangeModel, RefreshPrompt, SubscribeStats, Shutdown);
 
 interface AgentRequestPort {
     void send(AgentRequest request);
@@ -58,12 +58,13 @@ final class ActorAgentRequestPort : AgentRequestPort {
         request.match!((StartTurn command) => deliver("startTurn", command),
                 (ResumeTurn command) => deliver("resumeTurn", command),
                 (StopTurn command) => deliver("stopTurn", command),
+                (PauseTurn command) => deliver("pauseTurn", command),
                 (ClearChat command) => deliver("clearChat", command),
                 (ForceCompact command) => deliver("forceCompact", command),
                 (ChangeModel command) => deliver("changeModel", command),
                 (RefreshPrompt command) => deliver("refreshPrompt", command),
-                (SubscribeStats command) => deliver("subscribeStats", command),
-                (Shutdown command) => deliver("shutdown", command));
+                (SubscribeStats command) => deliver("subscribeStats",
+                    command), (Shutdown command) => deliver("shutdown", command));
     }
 
     private void deliver(T)(string method, T command) {
@@ -90,6 +91,7 @@ private enum PendingKind : ubyte {
     start,
     resume,
     stop,
+    pause,
     clear,
     compact,
     model,
@@ -311,8 +313,8 @@ final class ActorCommandClient {
             return;
         }
 
-        if (result.kind == CommandResultKind.accepted
-                && command.kind != PendingKind.stop && command.kind != PendingKind.shutdown)
+        if (result.kind == CommandResultKind.accepted && command.kind != PendingKind.stop
+                && command.kind != PendingKind.shutdown && command.kind != PendingKind.pause)
             return;
 
         if (command.succeeded)
@@ -339,6 +341,8 @@ final class ActorCommandClient {
                     "run commands are handled before ordinary completion");
         case PendingKind.stop:
             emitNotice("harness: Stop requested");
+            break;
+        case PendingKind.pause:
             break;
         case PendingKind.clear:
         case PendingKind.compact:
@@ -560,6 +564,8 @@ final class ActorCommandClient {
             return "resume turn";
         case PendingKind.stop:
             return "stop turn";
+        case PendingKind.pause:
+            return "pause turn";
         case PendingKind.clear:
             return "clear";
         case PendingKind.compact:
@@ -592,6 +598,17 @@ version (unittest) {
                 throw new Exception("recorded send failure");
             }
             sent ~= request;
+        }
+    }
+
+    /// The receiving end of a `pauseTurn` put: the agent's message method, named exactly as `ActorAgentRequestPort.send` dispatches it.
+    package final class PauseTarget {
+        PauseTurn received;
+        size_t calls;
+
+        void pauseTurn(PauseTurn command) {
+            received = command;
+            ++calls;
         }
     }
 }
@@ -951,4 +968,23 @@ unittest {
         assert(command.shutdownId == shutdownId);
         assert(command.requestId.length != 0 && command.reason == "user shutdown");
     }, (_) => assert(false));
+}
+
+@("a PauseTurn sent through ActorAgentRequestPort reaches the agent's pauseTurn handler")
+unittest {
+    import std.datetime : Clock;
+    import my.actor : ActorShell, makeAddress;
+    import my.actor.registration : implActor;
+
+    auto shell = ActorShell(makeAddress);
+    auto target = new PauseTarget;
+    implActor(target, &shell);
+    auto port = new ActorAgentRequestPort(shell.address);
+
+    port.send(AgentRequest(PauseTurn("id-1", 7)));
+    shell.process(Clock.currTime);
+
+    assert(target.calls == 1, "the pause command reached the agent's handler once");
+    assert(target.received.requestId == "id-1", target.received.requestId);
+    assert(target.received.sweepId == 7, text(target.received.sweepId));
 }

@@ -10,10 +10,14 @@ import std.typecons : Nullable;
 import my.actor : WeakAddress;
 import my.path : AbsolutePath, Path;
 
+import llm.agent : Agent;
 import llm.agent.actor : AgentBootstrap, AgentLocalResources,
     AgentResourceFactory, StandardAgentLocalResources;
 import llm.config : LlmConfig;
 import llm.metric.monitor : MetricMonitor;
+import llm.msgbus.client : MessageBusClient;
+import llm.msgbus.tools : withMsgbusExcluded;
+import llm.msgbus.types : ClientToken;
 import llm.rag.access : RagAccess, RagAccessFactory;
 import llm.rag.dialogue_index : DialogueIndex;
 import llm.rag.reasoning_index : ReasoningIndex;
@@ -72,20 +76,31 @@ AgentBootstrap cloneAgentBootstrap(AgentBootstrap source) {
     return result;
 }
 
+/// The agent and the local resources one `createOnAgentThread` call builds.
+/// Package-visible so the tool-visibility contract can be pinned on the agent the production path actually builds: the resources own it privately.
+package struct BuiltAgentResources {
+    Agent agent;
+    StandardAgentLocalResources resources;
+}
+
 /// Root indices are long-lived process workers, and every other resource is new per AgentActor.
 final class StandardAgentResourceFactory : AgentResourceFactory {
     private {
         RagAccessFactory ragFactory_;
         DialogueIndex dialogueIndex;
         ReasoningIndex reasoningIndex;
+        WeakAddress busActor;
+        ClientToken busToken;
     }
 
-    this(RagAccessFactory ragFactory, DialogueIndex dialogueIndex = null,
-            ReasoningIndex reasoningIndex = null)
+    this(RagAccessFactory ragFactory, DialogueIndex dialogueIndex = null, ReasoningIndex reasoningIndex = null,
+            WeakAddress busActor = WeakAddress.init, ClientToken busToken = ClientToken.init)
     in (ragFactory !is null) {
         ragFactory_ = ragFactory;
         this.dialogueIndex = dialogueIndex;
         this.reasoningIndex = reasoningIndex;
+        this.busActor = busActor;
+        this.busToken = busToken;
     }
 
     override RagAccessFactory ragAccessFactory() {
@@ -98,7 +113,15 @@ final class StandardAgentResourceFactory : AgentResourceFactory {
 
     override AgentLocalResources createOnAgentThread(AgentBootstrap bootstrap,
             RagAccess ragAccess, WeakAddress agentAddress) {
-        import llm.agent : Agent;
+        return buildOnAgentThread(bootstrap, ragAccess).resources;
+    }
+
+    /// Builds the agent and its owned local resources on the agent's thread.
+    /// Params:
+    ///   bootstrap = the agent bootstrap (id, config, session, prompt options).
+    ///   ragAccess = the owned RAG access the agent queries. Never null.
+    /// Returns: the built agent and its resources. The bus address and root token are the visibility switch for the ten `msgbus_*` tools: with no bus they are excluded through the same per-agent `toolFilter` that gates advertising and dispatch, and with a bus the one client the agent owns is bound on the tool context as the port the tools call and the attach handle.
+    package BuiltAgentResources buildOnAgentThread(AgentBootstrap bootstrap, RagAccess ragAccess) {
         import llm.skill : makeSkillManager;
 
         if (ragAccess is null)
@@ -107,8 +130,17 @@ final class StandardAgentResourceFactory : AgentResourceFactory {
         auto config = cloneLlmConfig(bootstrap.config);
         auto skills = makeSkillManager(config);
         auto monitor = new MetricMonitor(config.dataDir ~ "monitor.jsonl");
-        auto agent = new Agent(bootstrap.agentId, config, skills, monitor,
-                ragAccess, config.toolFilter.to());
+        const hasBus = !busActor.empty && busToken.valid();
+        auto toolFilter = config.toolFilter.to();
+        if (!hasBus) {
+            toolFilter = withMsgbusExcluded(toolFilter);
+        }
+        auto agent = new Agent(bootstrap.agentId, config, skills, monitor, ragAccess, toolFilter);
+        if (hasBus) {
+            auto client = new MessageBusClient(busActor, busToken);
+            agent.toolContext().setMsgbusClient(client);
+            agent.toolContext().setMsgbusControl(client);
+        }
         if (dialogueIndex !is null) {
             agent.addCompressionCheckpointListener(&dialogueIndex.onCheckpoint);
             agent.toolContext().setDialogueIndex(dialogueIndex);
@@ -119,7 +151,8 @@ final class StandardAgentResourceFactory : AgentResourceFactory {
         }
         agent.setSystemPrompt(config.getPrompt(skillManager: skills,
                 promptName: config.agentPrompt, addSkills: true));
-        return new StandardAgentLocalResources(agent, config, ragAccess, null, null, null, dialogueIndex,
+        auto resources = new StandardAgentLocalResources(agent, config, ragAccess, null, null, null, dialogueIndex,
                 reasoningIndex, null, bootstrap.noCwdConfig, bootstrap.agentsMdFile.Path);
+        return BuiltAgentResources(agent, resources);
     }
 }

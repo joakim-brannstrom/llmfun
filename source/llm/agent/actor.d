@@ -2,8 +2,9 @@
 /// Thread-affine construction is deferred to the actor path and concrete services stay behind generic interfaces.
 module llm.agent.actor;
 
-import logger = std.logger;
 import core.time : Duration;
+import logger = std.logger;
+import std.algorithm : among;
 import std.conv : to;
 import std.datetime : Clock;
 import std.exception : collectException, ifThrown;
@@ -28,19 +29,26 @@ import llm.agent.session_port;
 import llm.agent.shutdown;
 import llm.config : AgentsMdPrompt, LlmConfig, effectiveAgentsMd;
 import llm.metric.monitor : ToolCallEvent;
+
+// The one upward edge to the bus package. The agent actor **is** the participant endpoint and implements `BusEndpoint`, so it imports the contract and the batch type only - never `core`, `tools` or `client`.
+import llm.msgbus.endpoint : BusEndpoint;
+import llm.msgbus.types : BusBatch, BusCounters;
 import llm.rag.access : OwnedRagAccess, RagAccess, RagAccessFactory;
 import llm.rag.dialogue_index : DialogueIndex;
 import llm.rag.dialogue_worker : CompletionGate, DiDrained;
 import llm.rag.reasoning_index : ReasoningIndex;
 import llm.summary_agent : SummaryAgent;
+import llm.tool_call : ExecuteFuncResult;
 import llm.tool_call.announcer : ToolRegistryAnnouncer;
+import llm.tool_call.async_port : MsgbusControl;
 import llm.types : ProcessResult;
 import llm.ui.typed : ToolFlags, buildTypedTurns;
 import llm.ui.types : TuiPhase;
 import llm.utility : clearStopAgent, compressionResultToString, isStopAgentTriggered, stopAgent;
 
-import my.actor : ActorRef, ExitMsg, WeakAddress, dynSend;
+import my.actor : ActorRef, ExitMsg, WeakAddress, dynSend, monitor;
 import my.actor.channel : dynDelayedSend;
+import my.actor.system_msg : DownMsg;
 import my.path : Path;
 
 struct AgentBootstrap {
@@ -72,6 +80,8 @@ struct AgentActorStatus {
     bool resumeAllowed;
     bool viewRecoveryRequired;
     bool dirty;
+    /// The run has a tool batch open and waits for its answers: no terminal has been published and no next request has been built.
+    bool turnSuspended;
 }
 
 interface AgentPresentation {
@@ -110,6 +120,39 @@ interface AgentLocalResources : AgentProjectionSource {
     ProcessResult advance(out bool keepRunning, void delegate(ProcessResult) resultObserver);
     void observeResult(ProcessResult result);
     bool taskDone();
+
+    /// Whether the last step left a tool batch open, i.e. the turn is suspended until the answers arrive.
+    bool hasOpenBatch() const @safe nothrow;
+
+    /// Hands one pending tool call's answer to the agent.
+    /// Params:
+    ///   callId = the model call id the answer belongs to.
+    ///   result = the answer the callee returned for that call.
+    /// Returns: true iff the answer filled the batch's last slot and wrote its pairs - the resume signal, and the only one. A stale or duplicated delivery returns false.
+    bool toolResultArrived(ulong callId, ExecuteFuncResult result) @safe nothrow;
+
+    /// Resolves every still-waiting call with the synthetic failure, so a turn whose callee died (or was stopped) completes instead of hanging.
+    /// Params:
+    ///   reason = the trace detail that names why the calls were abandoned.
+    /// Returns: true iff it wrote the pairs.
+    bool abandonPendingToolCalls(string reason) @safe nothrow;
+
+    /// Installs the view-only "a tool call started" sink. The agent calls it once per dispatched call. Nothing of it reaches the transcript.
+    void observeToolDispatch(void delegate(string name, string callId) nothrow sink) @safe nothrow;
+
+    /// The participant-side bus control handle (`attach`, `pauseAck`, `clear`) the agent's tool context was given, or null when no bus is wired.
+    /// The actor calls it from its own thread: `attach` at start, then the pause ack.
+    MsgbusControl msgbusControl();
+
+    /// Handles the bus's answer to the post-compression query by appending the rendered "what am I waiting for" block as a system message.
+    /// Params:
+    ///   text = the rendered block. Empty when nothing is open, and then nothing is appended.
+    ///   sessionId = the session the query was fired under. An answer whose stamp does not name the session the resources currently run is dropped, so a session switch can never let a stale block into the new chat.
+    void injectPendingRequests(string text, string sessionId);
+
+    /// Publishes the bus counters the agent actor received: one `MetricMonitor` event per arrival, on the agent's thread.
+    /// The monitor is agent-owned and not thread-safe, so the bus actor cannot hold it - this seam is the one path the counters take to the metric file.
+    void publishBusCounters(BusCounters counters);
     SummaryAgent.CompressResult compressHistory(bool force, out bool attempted, out string notice);
     void clearHistory();
     void beginQueryProjection(string query);
@@ -383,6 +426,40 @@ class StandardAgentLocalResources : AgentLocalResources {
 
     override bool taskDone() {
         return agent.taskDone_;
+    }
+
+    override bool hasOpenBatch() const @safe nothrow {
+        return agent.hasOpenBatch();
+    }
+
+    override bool toolResultArrived(ulong callId, ExecuteFuncResult result) @safe nothrow {
+        return agent.addToolResult(callId, result);
+    }
+
+    override bool abandonPendingToolCalls(string reason) @safe nothrow {
+        return agent.abortPending(reason);
+    }
+
+    override void observeToolDispatch(void delegate(string name, string callId) nothrow sink) @safe nothrow {
+        agent.toolDispatched = sink;
+    }
+
+    override MsgbusControl msgbusControl() {
+        auto context = agent is null ? null : agent.toolContext();
+        return context is null ? null : context.msgbusControl();
+    }
+
+    override void injectPendingRequests(string text, string sessionId) {
+        if (sessionId != this.sessionId)
+            return; // the answer names the session the query was fired under; a
+        // switch overtook it in flight, so the new chat gets nothing
+        agent.injectPendingRequests(text);
+    }
+
+    override void publishBusCounters(BusCounters counters) {
+        import llm.msgbus.metrics : publishBusMetrics;
+
+        publishBusMetrics(counters, agent.monitor, agent.name);
     }
 
     override SummaryAgent.CompressResult compressHistory(bool force,
@@ -747,7 +824,12 @@ private enum AdvancePhase {
     decision
 }
 
-class AgentActor {
+/// Why a pending tool call was resolved without an answer. Trace-only: the model always sees `Agent.neverFinishedToolCall`, whatever happened here.
+private enum calleeDiedReason = "the message bus is gone";
+private enum stoppedToolCallReason = "the turn was stopped";
+
+/// The agent actor is the participant's endpoint itself: `busDeliver`, `busPause` and `busResume` arrive in its own mailbox, so it implements the bus's delivery contract directly - no intermediary actor exists.
+class AgentActor : BusEndpoint {
     private {
         AgentResourceFactory resourceFactory;
         AgentSessionPort sessionPort;
@@ -792,8 +874,23 @@ class AgentActor {
         bool lastResultAvailable;
         bool resumeAllowed;
         bool viewRecoveryRequired;
+        /// The run has a tool batch open and waits for its answers: no turn terminal is published, user input stays queued and no next request is built until the delivery that fills the last slot resumes the turn.
+        bool turnSuspended;
+        /// The pause delivery hold: `pauseTurn` sets it and no new run starts while it is set. `busResume` clears it.
+        bool paused;
+        /// The sweep a run stopped by a pause still owes an ack for. The ack is sent when that run has actually stopped (`finishRun`), not on arrival.
+        bool pauseAckOwed;
+        ulong pauseSweepId;
+        /// A run a pause accepted a stop for (it was running, or already stopping when the sweep arrived).
+        /// Its terminal is never resumable through `ResumeTurn` - a resume starts a fresh turn over the queued work - and the latch outlives a `busResume` that lands before the run has finished stopping, which `paused` alone would not.
+        bool pauseStoppedRun;
+        /// The async callee this agent monitors - the bus, learned from the shell's `observeAsyncCallee` message (queued after the spawn, so it is processed after the attach).
+        /// Empty until then. v1 has no other async callee, so a set of monitored callees with per-call attribution is deliberately not built.
+        WeakAddress asyncCallee;
         /// Set once `self` holds this actor's own handle.
         bool spawned;
+        /// The last batch the bus delivered (v1: recorded and dropped - nothing is answered). Read back by the smoke test.
+        BusBatch lastBusBatch_;
     }
 
     this(AgentResourceFactory resources, AgentSessionPort sessions, AgentBootstrap bootstrap, WeakAddress supervisor,
@@ -1026,6 +1123,13 @@ class AgentActor {
             resourceBootstrap = AgentBootstrap.init;
             if (localResources is null)
                 throw new Exception("Agent resource construction failed");
+
+            // The agent actor attaches itself here. `handleStart` is reached from `onSpawn`, so the endpoint is set before any later message (a turn, a tool call, a `busDeliver`) can be dispatched.
+            if (auto control = localResources.msgbusControl())
+                control.attach(self.address);
+
+            // The started tool is a view-only fact: its pair only reaches the transcript when the batch completes, so the actor is what the UI hears it from.
+            localResources.observeToolDispatch(&notifyToolStarted);
 
             sessions = new AgentSessionController(sessionPort);
             string recoveryNotice;
@@ -1390,6 +1494,10 @@ class AgentActor {
 
     private void handleStartTurn(StartTurn command) {
         sampleCommandMailbox();
+        if (paused) {
+            rejectCommand(command.requestId, "the session is paused; wait for the resume");
+            return;
+        }
         if (!canAcceptRun || command.runId.length == 0 || command.query.length == 0) {
             rejectCommand(command.requestId,
                     "a new query requires waiting state, a non-empty query and a fresh run id");
@@ -1428,6 +1536,10 @@ class AgentActor {
     }
 
     private void handleResumeTurn(ResumeTurn command) {
+        if (paused) {
+            rejectCommand(command.requestId, "the session is paused; wait for the resume");
+            return;
+        }
         if (!canAcceptRun) {
             rejectCommand(command.requestId,
                     "resume requires an idle agent (state: " ~ state.to!string ~ ")");
@@ -1651,6 +1763,8 @@ class AgentActor {
                     synchronizeAgentMetadata(true);
                 catch (Exception e)
                     metadataError = "same-session metadata synchronization failed: " ~ e.msg;
+                // The contract's second call site: this branch's guard makes the two ids equal, so the helper returns at once - a same-session assign is not a switch and never clears the bus.
+                clearBusOnSessionSwitch(current.descriptor.sessionId, command.descriptor.sessionId);
                 publishActiveSessionChanged(command.requestId,
                         current.descriptor.sessionId, current.descriptor.sessionId,
                         sessions.snapshot(), metadataError.length == 0
@@ -1704,9 +1818,28 @@ class AgentActor {
         }
 
         const activationFailures = completeAssignedActivation();
+        // A session switch starts a clean bus - the agent's own participant survives, so the live capability is not invalidated.
+        clearBusOnSessionSwitch(current.descriptor.sessionId,
+                sessions.snapshot().descriptor.sessionId);
         publishActiveSessionChanged(command.requestId, current.descriptor.sessionId, sessions.snapshot()
                 .descriptor.sessionId, sessions.snapshot(), activationFailures.length == 0
                 ? CommandResultKind.succeeded : CommandResultKind.failed, activationFailures);
+    }
+
+    /// Resets the bus when a session is assigned: only a different session is a switch, and the same-session metadata path has equal ids and clears nothing.
+    /// Params:
+    ///   previousSessionId = the session the resources ran before.
+    ///   assignedSessionId = the session the assignment names.
+    /// A missing bus control handle (one-shot, a test agent) is not an error: the assignment proceeds without a bus.
+    private void clearBusOnSessionSwitch(string previousSessionId, string assignedSessionId) {
+        if (assignedSessionId == previousSessionId || localResources is null)
+            return;
+        if (auto control = localResources.msgbusControl()) {
+            control.clear();
+            // The switch is the first of the two explicit emission moments: the counters are asked for right after the clear.
+            // They are cumulative history - the clear does not touch them - so this asks for the bus's whole life so far, not the fresh session's state.
+            control.requestCounters();
+        }
     }
 
     void stopTurn(StopTurn command) nothrow {
@@ -1727,7 +1860,137 @@ class AgentActor {
             sendCommandResult(CommandResult(command.requestId, CommandResultKind.accepted, null));
         } else {
             sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
+            return;
         }
+        // A suspended turn has no advance to interrupt, so the stop has to reach it another way: resolving the open batch lets the turn end as stopped instead of waiting for answers nobody will stop asking for.
+        stopSuspendedTurn();
+    }
+
+    void pauseTurn(PauseTurn command) nothrow {
+        try
+            handlePauseTurn(command);
+        catch (Exception e)
+            refuseDispatch("pauseTurn", command.requestId, e.msg);
+    }
+
+    /// The pause transport: the same interrupt path as `stopTurn`, plus the delivery hold.
+    /// `paused` is what makes "delivered, no run starts" true. The ack goes out once the run has actually stopped, not here - and never for a pause that was refused.
+    private void handlePauseTurn(PauseTurn command) {
+        if (state.among(AgentLifecycleState.construction, AgentLifecycleState.loading,
+                AgentLifecycleState.stopped) || shutdownRequested) {
+            rejectCommand(command.requestId,
+                    "pause requires a live agent that is not shutting down");
+            return;
+        }
+        paused = true;
+        requestStop();
+        CommandResultKind kind;
+        if (state == AgentLifecycleState.running) {
+            state = AgentLifecycleState.stopping;
+            pauseAckOwed = true;
+            pauseSweepId = command.sweepId;
+            pauseStoppedRun = true;
+            kind = CommandResultKind.accepted;
+        } else if (state == AgentLifecycleState.stopping) {
+            // On its way out already: the sweep must not wait for a terminal. The run is still one a pause accepted for - it stays unresumable.
+            acknowledgePause(command.sweepId);
+            pauseStoppedRun = true;
+            kind = CommandResultKind.accepted;
+        } else {
+            // Nothing is running: the hold is the whole effect, and the sweep does not wait for a run that does not exist.
+            acknowledgePause(command.sweepId);
+            kind = CommandResultKind.succeeded;
+        }
+        sendCommandResult(CommandResult(command.requestId.idup, kind, null));
+        // The same interrupt path as `stopTurn`: a turn suspended on a tool batch has no advance to interrupt, so its open batch is resolved here instead of waiting for answers nobody will stop asking for.
+        // That is what finishes a paused run. `finishRun` sends the ack it still owes.
+        if (kind == CommandResultKind.accepted)
+            stopSuspendedTurn();
+        logger.tracef("msgbus: agent %s pause sweep %s %s", bootstrap.agentId,
+                command.sweepId, kind.to!string).collectException;
+    }
+
+    /// The bus endpoint's receive side: the bus reaches this actor directly, never through an intermediary. v1 records the last batch for the smoke test and drops it: no reply is ever sent.
+    /// Params:
+    ///   batch = one or more envelopes. Its `items` are borrowed, so the recorded copy owns its own.
+    override void busDeliver(BusBatch batch) nothrow @safe {
+        lastBusBatch_ = BusBatch(batch.items.dup);
+        logger.tracef("msgbus: agent %s received %s item(s), v1 drops them",
+                bootstrap.agentId, batch.items.length).collectException;
+    }
+
+    /// The last batch the bus delivered - the v1 smoke test reads this back.
+    /// Package-only and unsynchronised: `busDeliver` writes it on the actor's thread, so a reader has to be on that thread too.
+    package const(BusBatch) lastBusBatch() const @safe {
+        return lastBusBatch_;
+    }
+
+    /// The bus endpoint's pause: the sweep becomes a `PauseTurn` command on this actor's own thread - the same interrupt path as the UI Stop control.
+    /// It is what a `BusEndpoint.busPause` put reaches, so the signature is exact and the handler is `nothrow` like every other message handler.
+    override void busPause(ulong sweepId) nothrow {
+        try
+            dynSend(self.address, "pauseTurn",
+                    PauseTurn("msgbus-pause-" ~ sweepId.to!string, sweepId));
+        catch (Exception e)
+            logDispatchFailure("busPause", e.msg);
+    }
+
+    /// The bus endpoint's resume: the wake that lifts the hold, scheduled on the actor's own thread like the pause it releases.
+    override void busResume() nothrow {
+        try
+            dynSend(self.address, "resumeFromPause");
+        catch (Exception e)
+            logDispatchFailure("busResume", e.msg);
+    }
+
+    /// The wake `busResume` schedules: clears the pause hold. It does not start a turn by itself - with no queued delivery there is nothing to start.
+    void resumeFromPause() nothrow {
+        try
+            handleResumeFromPause();
+        catch (Exception e)
+            logDispatchFailure("resumeFromPause", e.msg);
+    }
+
+    private void handleResumeFromPause() {
+        paused = false;
+    }
+
+    /// "I have actually stopped": the participant-side call on its own client.
+    /// A pause accepted for a running turn acks here, once, when that run has stopped. One that found nothing to stop acks at once. With no bus wired there is nothing to ack.
+    private void acknowledgePause(ulong sweepId) nothrow {
+        try {
+            if (localResources is null)
+                return;
+            auto control = localResources.msgbusControl();
+            if (control !is null)
+                control.pauseAck(sweepId);
+        } catch (Exception e)
+            logger.errorf("agent %s pause ack failed: %s", bootstrap.agentId,
+                    e.msg).collectException;
+    }
+
+    /// A failure while a delivery or a callee's death is handled must cost the turn, not the agent: while a run is active it goes through the same boundary the run path uses and the turn reports a terminal.
+    /// With no active run there is no turn left to fail, so the dispatch boundary applies - and an `Error` still ends this actor's thread, nothing here catches it.
+    private void failToolDelivery(string handler, string detail) nothrow {
+        if (runFinalizer !is null && runFinalizer.active) {
+            try {
+                advancePhase = AdvancePhase.decision;
+                failAdvance(handler ~ ": " ~ detail);
+                return;
+            } catch (Exception e)
+                detail = detail ~ "; failing the turn failed: " ~ e.msg;
+        }
+        abortDispatch(handler, detail);
+    }
+
+    /// Ends a suspended turn on a stop: the pending calls get the synthetic failure, the pairs are written where the model can see them, and the turn finishes - no further request is built for a turn that is over.
+    private void stopSuspendedTurn() {
+        if (!turnSuspended || localResources is null)
+            return;
+        turnSuspended = false;
+        if (localResources.abandonPendingToolCalls(stoppedToolCallReason) && sessions !is null)
+            sessions.markDirty();
+        finishStableRun();
     }
 
     void shutdown(Shutdown command) nothrow {
@@ -1750,10 +2013,17 @@ class AgentActor {
             return;
 
         state = AgentLifecycleState.stopping;
+        // The shutdown is the second of the two explicit emission moments: the counters are asked for at the first decision, so the answer has the whole drain to travel and be published before the actor is force-stopped.
+        // A drain that outpaces the bus loses the event - the one cost of emission without a timer.
+        if (localResources !is null) {
+            if (auto control = localResources.msgbusControl())
+                control.requestCounters();
+        }
         drainAfterAdvance = runFinalizer !is null && runFinalizer.active;
         if (advanceInProgress)
             return;
         if (runFinalizer !is null && runFinalizer.active) {
+            // A suspended turn ends here too, without resolving its batch: the agent is going away and none of the batch reached the transcript, so there is no caller left to answer and nothing to keep consistent.
             finishStableRun();
             return;
         }
@@ -2002,6 +2272,11 @@ class AgentActor {
         advanceInProgress = false;
         sampleCommandMailbox();
 
+        // A step whose batch is still open has not finished the turn: the answers arrive as messages, so the turn waits in `running` with no terminal and no next request until one resumes it.
+        turnSuspended = localResources.hasOpenBatch();
+        if (turnSuspended)
+            return;
+
         if (keepRunning && !drainAfterAdvance && state == AgentLifecycleState.running
                 && !stopRequested() && !shutdownRequested) {
             try
@@ -2013,6 +2288,79 @@ class AgentActor {
             return;
         }
         finishStableRun();
+    }
+
+    /// One pending tool call's answer, as the bus hands it back.
+    /// The handler never waits and never blocks: the answer either fills the batch's last slot - and the turn resumes through the same entry point a finished batch uses - or changes nothing at all.
+    void toolResultDelivered(ulong callId, ExecuteFuncResult result) nothrow {
+        try
+            handleToolResultDelivered(callId, result);
+        catch (Exception e)
+            failToolDelivery("toolResultDelivered", e.msg);
+    }
+
+    private void handleToolResultDelivered(ulong callId, ExecuteFuncResult result) {
+        if (localResources is null)
+            return;
+        // Only a completed batch is a resume signal: an answer for an id this agent never dispatched - a duplicate, or one whose batch is long written - writes nothing and wakes nothing.
+        if (!localResources.toolResultArrived(callId, result))
+            return;
+        // The pairs landed outside the step that reports new chat, and the turn may end on this very delivery: the session is saved either way.
+        if (sessions !is null)
+            sessions.markDirty();
+        resumeRun();
+    }
+
+    /// The bus's answer to the post-compression "what am I waiting for" query: appends the rendered block as a system message when it says anything and the stamp still names the session the resources run.
+    /// Params:
+    ///   text = the rendered block. Empty when nothing is open, and then nothing is appended.
+    ///   sessionId = the session the query was fired under. An answer that names another session is dropped.
+    /// The answer travels two mailbox hops, so it can land one model request late. The step that opens a batch is what it targets. The append is auxiliary: a failure logs and changes nothing else about the turn.
+    void pendingSummary(string text, string sessionId) nothrow {
+        try
+            handlePendingSummary(text, sessionId);
+        catch (Exception e)
+            logDispatchFailure("pendingSummary", e.msg);
+    }
+
+    private void handlePendingSummary(string text, string sessionId) {
+        if (localResources is null)
+            return;
+        localResources.injectPendingRequests(text, sessionId);
+    }
+
+    /// The bus's answer to the counters query: the emission the session switch and the shutdown path asked for.
+    /// Published at once - the arrival is the event - so the metric file sees the counters without a timer polling the bus. Auxiliary like the pending summary: a failure logs and changes nothing else.
+    void busCountersSnapshot(BusCounters counters) nothrow {
+        try
+            handleBusCountersSnapshot(counters);
+        catch (Exception e)
+            logDispatchFailure("busCountersSnapshot", e.msg);
+    }
+
+    private void handleBusCountersSnapshot(BusCounters counters) {
+        if (localResources is null)
+            return;
+        localResources.publishBusCounters(counters);
+    }
+
+    /// A monitored callee died. Its death is resolution, not a failure of this actor: every call addressed to it gets the synthetic failure, because there is no timeout that could break the wait otherwise.
+    /// An `Error` still ends this actor's thread - nothing here catches it.
+    void onDownMessage(DownMsg message) nothrow {
+        try
+            handleDownMessage(message);
+        catch (Exception e)
+            failToolDelivery("onDownMessage", e.msg);
+    }
+
+    private void handleDownMessage(DownMsg message) {
+        if (localResources is null || !isAsyncCallee(message.source))
+            return;
+        if (!localResources.abandonPendingToolCalls(calleeDiedReason))
+            return;
+        if (sessions !is null)
+            sessions.markDirty();
+        resumeRun();
     }
 
     void onExit(ExitMsg msg) nothrow {
@@ -2142,8 +2490,8 @@ class AgentActor {
     }
 
     package final AgentActorStatus statusSnapshot() const {
-        return AgentActorStatus(state, activeRunId, expectedContinuationId, continuationOutstanding,
-                resumeAllowed, viewRecoveryRequired, sessions is null ? false : sessions.dirty);
+        return AgentActorStatus(state, activeRunId, expectedContinuationId, continuationOutstanding, resumeAllowed,
+                viewRecoveryRequired, sessions is null ? false : sessions.dirty, turnSuspended);
     }
 
     void requestStop() nothrow {
@@ -2219,7 +2567,8 @@ class AgentActor {
     }
 
     private bool canAcceptRun() const {
-        return waitingWithResources && sessions.hasValidAssignment && !sessions.sessionBlocked;
+        return waitingWithResources && sessions.hasValidAssignment
+            && !sessions.sessionBlocked && !paused;
     }
 
     private bool acceptRunIdentity(string runId) {
@@ -2346,6 +2695,11 @@ class AgentActor {
     }
 
     private void finishRun(TurnTerminal terminal) {
+        // A run a pause stopped is not resumable through `ResumeTurn`: a resume starts a fresh turn over the queued work instead.
+        // The latch keeps that true even when the resume lands before the run has finished stopping.
+        if (paused || pauseStoppedRun)
+            terminal.resumeAllowed = false;
+
         // `closeCurrentRun` clears `activeRunId`, so the run being closed is captured here.
         // The close commit names it, and nothing else reads it.
         closingRunId = terminal.runId;
@@ -2374,6 +2728,13 @@ class AgentActor {
             settled.successful = true;
             publishSessionSwitchFinalization(settled);
         }
+        // The interrupted run has actually stopped: the sweep that paused it gets its one ack.
+        if (pauseAckOwed) {
+            pauseAckOwed = false;
+            acknowledgePause(pauseSweepId);
+            pauseSweepId = 0;
+        }
+        pauseStoppedRun = false;
         beginShutdownSafePoint();
     }
 
@@ -2398,7 +2759,10 @@ class AgentActor {
 
     /// Whether the active turn is still unfinished. An uninspectable state counts as unfinished:
     /// retrying an open turn is safe, fabricating a completed one is not.
+    /// A run a pause accepted a stop for is never resumable, so it counts as finished here.
     private bool turnStillOpen() nothrow {
+        if (pauseStoppedRun)
+            return false;
         try
             return !localResources.taskDone();
         catch (Exception e)
@@ -2626,6 +2990,71 @@ class AgentActor {
                     bootstrap.agentId, e.msg).collectException;
     }
 
+    /// The one resume entry point. A batch that completed, a batch abandoned because its callee died and a batch abandoned by a stop all reach the next step through here, so a turn can never have two continuations.
+    private void resumeRun() {
+        if (!turnSuspended)
+            return;
+        turnSuspended = false;
+        if (runFinalizer is null || !runFinalizer.active || activeRunId.length == 0)
+            return;
+        // A completion tool in the batch completed the batch first. It takes effect now, and no further model request is built for the turn.
+        if (localResources.taskDone()) {
+            finishStableRun();
+            return;
+        }
+        // The same gate an ordinary step passes before it schedules the next one: a stop, a drain or a shutdown raised while the turn waited ends it here instead of building one more request that would be interrupted.
+        if (drainAfterAdvance || state != AgentLifecycleState.running
+                || stopRequested() || shutdownRequested) {
+            finishStableRun();
+            return;
+        }
+        try
+            scheduleNextContinuation();
+        catch (Exception e) {
+            advancePhase = AdvancePhase.decision;
+            failAdvance("resumed continuation send failed: " ~ e.msg);
+        }
+    }
+
+    /// View-only: the tool the running step just dispatched, with the model's call id.
+    /// Nothing of it reaches the transcript - the pair is written when the batch completes - so this is how the UI learns that work started while the turn waits.
+    private void notifyToolStarted(string toolName, string callId) nothrow {
+        try {
+            if (supervisor.empty || toolName.length == 0)
+                return;
+            dynSend(supervisor, "toolStarted", toolName, callId);
+        } catch (Exception e)
+            logger.errorf("agent %s tool-started publication failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
+    /// v1 has exactly one async callee: the bus this agent's client attached to.
+    /// Comparing addresses is the whole check - a set of monitored callees with per-call attribution would be untested generality.
+    private bool isAsyncCallee(WeakAddress source) const nothrow {
+        return !asyncCallee.empty && !source.empty && source == asyncCallee;
+    }
+
+    /// Records the async callee this agent answers to and starts monitoring it, so its death resolves the calls addressed to it.
+    /// Params:
+    ///   callee = the bus's weak address. The shell sends it from its transport hook, once, before any call can go pending: a monitor request to an address already gone cannot be honoured.
+    /// The same address twice is a no-op. A different one replaces the record without removing the old monitor.
+    public final void observeAsyncCallee(WeakAddress callee) nothrow {
+        try {
+            if (callee.empty || (!asyncCallee.empty && asyncCallee == callee))
+                return;
+            asyncCallee = callee;
+            if (!spawned) {
+                // No message can reach an unspawned actor, so the record is all there is - the callee's death would never arrive here.
+                logger.tracef("agent %s recorded the async callee before spawn - not monitored",
+                        bootstrap.agentId).collectException;
+                return;
+            }
+            monitor(self.address, callee);
+        } catch (Exception e)
+            logger.errorf("agent %s async-callee registration failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
+    }
+
     private void resumeDueContinuation() {
         try
             sendOutstandingContinuation();
@@ -2673,6 +3102,7 @@ class AgentActor {
         continuationOutstanding = false;
         continuationSent = false;
         drainAfterAdvance = false;
+        turnSuspended = false;
     }
 
     /// Diagnostics only: the sample never changes what the boundary does.
@@ -2850,10 +3280,41 @@ version (unittest) {
     import std.datetime : dur;
     import std.json : JSONValue;
 
+    import llm.msgbus.types : BusBatchItem, BusFrom, BusKind, BusRole;
     import llm.rag.access : RagAccess;
     import llm.skill : SkillManager;
-    import my.actor : scopedActor;
+    import my.actor : ActorShell, makeAddress, scopedActor;
+    import my.actor.registration : implActor;
     import my.filter : ReFilter;
+
+    /// The participant-side bus control handle a probe agent is given: it records the pause acks the actor sends through `msgbusControl`, the session-switch clears, the pending-summary requests and the counters requests the two emission moments make.
+    private final class RecordingMsgbusControl : MsgbusControl {
+        ulong[] acks;
+        size_t clears;
+        size_t summaries;
+        string[] stamps;
+        size_t counterAsks;
+
+        override void attach(WeakAddress endpoint) @safe {
+        }
+
+        override void pauseAck(ulong sweepId) @safe {
+            acks ~= sweepId;
+        }
+
+        override void clear() @safe {
+            ++clears;
+        }
+
+        override void requestPendingSummary(string sessionId) @safe {
+            ++summaries;
+            stamps ~= sessionId;
+        }
+
+        override void requestCounters() @safe {
+            ++counterAsks;
+        }
+    }
 
     private final class ModelProbeResources : StandardAgentLocalResources {
         size_t streamResets;
@@ -2861,9 +3322,17 @@ version (unittest) {
         bool lastForceRefresh;
         bool failSkillManifest;
         bool failCurrentStats;
+        RecordingMsgbusControl busControl;
+        size_t counterEvents;
 
         this(Agent agent, LlmConfig config, RagAccess ragAccess) {
             super(agent, config, ragAccess);
+            busControl = new RecordingMsgbusControl;
+        }
+
+        override void publishBusCounters(BusCounters counters) {
+            ++counterEvents;
+            super.publishBusCounters(counters); // the production path: no-op for a null monitor
         }
 
         override void resetModelStream() {
@@ -2905,7 +3374,9 @@ version (unittest) {
         config.activeCodeModelIndex = 0;
         auto agent = new Agent("model-probe", config, new SkillManager, null,
                 RagAccess.init, ReFilter.init);
-        return new ModelProbeResources(agent, config, RagAccess.init);
+        auto resources = new ModelProbeResources(agent, config, RagAccess.init);
+        agent.toolContext().setMsgbusControl(resources.busControl);
+        return resources;
     }
 
     private final class ModelProbeFactory : AgentResourceFactory {
@@ -3026,6 +3497,17 @@ version (unittest) {
         void pipelineAgentDied(string error) {
         }
     }
+
+    /// The agent actor as a mailbox-dispatch probe: the launch hook would build the agent (and the model-probe factory has none), so `start` is a no-op and only the message table matters here.
+    private final class EndpointDispatchActor : AgentActor {
+        this() {
+            super(new ModelProbeFactory, new ModelProbeSessionPort,
+                    AgentBootstrap.init, WeakAddress.init);
+        }
+
+        override void start() nothrow {
+        }
+    }
 }
 
 @(
@@ -3059,6 +3541,99 @@ unittest {
 
     auto manifest = resources.skillManifest("agent-a");
     assert(manifest.agentId == "agent-a" && manifest.entries.length == 0);
+}
+
+@("pendingSummary appends the rendered block as one system message; empty text and a stale session's answer add nothing")
+unittest {
+    import std.algorithm : canFind;
+    import std.json : JSONType;
+    import std.sumtype : match;
+
+    import llm.chat : Message, Role, ToolMessage, ToolResponse, VisionMessage;
+
+    auto resources = makeModelProbeResources();
+    resources.sessionId = "session-1";
+    auto host = scopedActor;
+    auto actor = makeModelProbeActor(resources, host.address());
+    auto agent = resources.agent;
+    const before = agent.chat.length;
+
+    // The bus's answer to the post-compression query: one block.
+    actor.pendingSummary("[SYSTEM MESSAGE - NOT USER INPUT]\n" ~ "You are waiting for replies to 1 request:",
+            "session-1");
+    assert(agent.chat.length == before + 1,
+            "the block is one appended message: " ~ (agent.chat.length - before).to!string);
+    bool appended;
+    agent.chat.getMessages[$ - 1].match!((Message m) {
+        appended = m.role == Role.user && (m.saveData.type != JSONType.object
+            || ("user" in m.saveData) is null)
+            && m.content.canFind("[SYSTEM MESSAGE - NOT USER INPUT]");
+    }, (ToolMessage _) {}, (ToolResponse _) {}, (VisionMessage _) {});
+    assert(appended, "the appended message carries the block as a system message, not a query");
+
+    // Nothing open renders "", and the injection adds nothing for it.
+    actor.pendingSummary("", "session-1");
+    assert(agent.chat.length == before + 1, "an empty summary adds no message");
+
+    // An answer a session switch overtook in flight names a session the resources are not running: dropped before it can reach the new chat.
+    actor.pendingSummary("[SYSTEM MESSAGE - NOT USER INPUT]\n" ~ "You still owe answers to 1 request:",
+            "session-0");
+    assert(agent.chat.length == before + 1, "a stale session's block adds no message");
+}
+
+@("busCountersSnapshot publishes the counters it arrives with")
+unittest {
+    auto resources = makeModelProbeResources();
+    auto host = scopedActor;
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    // The bus's answer to the counters query: the arrival is the event, published once per arrival through the resources' seam.
+    actor.busCountersSnapshot(BusCounters());
+    assert(resources.counterEvents == 1,
+            "one arrival is one publish: " ~ resources.counterEvents.to!string);
+
+    actor.busCountersSnapshot(BusCounters());
+    assert(resources.counterEvents == 2,
+            "each arrival publishes once: " ~ resources.counterEvents.to!string);
+}
+
+@("the two explicit moments ask for the counters: the session switch and the shutdown")
+@system unittest {
+    import std.datetime : dur;
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    const current = actor.sessions.snapshot().descriptor;
+    actor.assignSession(AssignSession("same-session-keep", current));
+    ActiveSessionChanged same;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            same = value;
+        }));
+    assert(same.result.kind == CommandResultKind.succeeded, same.result.error);
+    assert(resources.busControl.clears == 0 && resources.busControl.counterAsks == 0,
+            "re-assigning the same session asks for nothing");
+
+    auto target = AgentSessionDescriptor("probe-session-2", "/tmp/probe-session-2.json");
+    actor.assignSession(AssignSession("switch-session", target));
+    ActiveSessionChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(resources.busControl.clears == 1 && resources.busControl.counterAsks == 1,
+            "the switch asks for the counters right after its clear: "
+            ~ resources.busControl.counterAsks.to!string);
+
+    // The shutdown's first decision asks for the final emission, before any drain machinery: an in-flight advance returns right after the ask, so the test stops the flow where the emission sits.
+    actor.shutdownController = new AgentShutdownController(host.address(),
+            new ActorShutdownHost(actor));
+    actor.advanceInProgress = true;
+    actor.shutdown(Shutdown("shutdown-request", "shutdown-1", "the test ends"));
+    assert(resources.busControl.counterAsks == 2,
+            "the shutdown asks for the counters once: "
+            ~ resources.busControl.counterAsks.to!string);
 }
 
 @("actor-local model selection never writes shell-owned session or pin state")
@@ -3319,6 +3894,46 @@ unittest {
     assert(recovered.newActiveId == descriptor.sessionId);
 }
 
+@(
+        "a session switch clears the bus once, the same session clears nothing, and a bus-less agent still assigns")
+@system unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    const current = actor.sessions.snapshot().descriptor;
+    actor.assignSession(AssignSession("same-session-keep", current));
+    ActiveSessionChanged same;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            same = value;
+        }));
+    assert(same.result.kind == CommandResultKind.succeeded, same.result.error);
+    assert(resources.busControl.clears == 0, "re-assigning the same session does not clear the bus");
+
+    auto target = AgentSessionDescriptor("probe-session-2", "/tmp/probe-session-2.json");
+    actor.assignSession(AssignSession("switch-session", target));
+    ActiveSessionChanged changed;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            changed = value;
+        }));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.oldActiveId == current.sessionId
+            && changed.newActiveId == target.sessionId, "the switch moved the active session");
+    assert(resources.busControl.clears == 1, "a session switch clears the bus exactly once");
+
+    // With no bus control handle the assignment still succeeds: there is nothing to clear (one-shot mode, a test agent).
+    resources.agent.toolContext().setMsgbusControl(null);
+    auto third = AgentSessionDescriptor("probe-session-3", "/tmp/probe-session-3.json");
+    actor.assignSession(AssignSession("switch-without-bus", third));
+    ActiveSessionChanged noBus;
+    assert(host.receiveTimeout(1.dur!"seconds", (ActiveSessionChanged value) {
+            noBus = value;
+        }));
+    assert(noBus.result.kind == CommandResultKind.succeeded, noBus.result.error);
+    assert(noBus.newActiveId == third.sessionId, "the bus-less assignment still switched");
+    assert(resources.busControl.clears == 1, "no handle, no clear call");
+}
+
 @("active delete recovery republishes the actual assignment and returns fresh publication failures")
 @system unittest {
     import std.algorithm : canFind;
@@ -3550,4 +4165,219 @@ unittest {
         }));
     assert(runRefusal.requestId == "run-request" && runRefusal.kind == CommandResultKind.rejected);
     assert(runRefusal.error.canFind("injected run failure"), runRefusal.error);
+}
+
+@(
+        "the agent actor is the bus endpoint and a mailbox busDeliver records the batch without answering")
+unittest {
+    static assert(is(AgentActor : BusEndpoint),
+            "AgentActor must implement the bus delivery contract");
+
+    BusBatch batch;
+    batch.items = [
+        BusBatchItem(id: 1, kind: BusKind.notice, from: BusFrom("root",
+                BusRole.supervisor), data: JSONValue(["op": JSONValue("timer")])),
+        BusBatchItem(id: 2, kind: BusKind.notice, from: BusFrom("root", BusRole.supervisor))
+    ];
+
+    // Through the message table the bus actually uses: the endpoint is reached by a plain `dynSend(addr, "busDeliver", batch)`, whose unqualified types must match exactly.
+    auto host = scopedActor;
+    auto shell = ActorShell(makeAddress);
+    auto actor = new EndpointDispatchActor;
+    implActor(actor, &shell);
+    dynSend(shell.address, "busDeliver", batch);
+    shell.process(Clock.currTime);
+
+    assert(actor.lastBusBatch().items.length == 2,
+            "the delivered batch is recorded: " ~ actor.lastBusBatch().items.length.to!string);
+    assert(actor.lastBusBatch().items[0].id == 1 && actor.lastBusBatch()
+            .items[1].id == 2, "with the batch's own item ids, in order");
+    assert(!host.receiveTimeout(Duration.zero, (CommandResult ignored) {
+            assert(false, "busDeliver must answer nothing (v1 drops the batch)");
+        }), "busDeliver sends no reply");
+}
+
+@("a pause of a waiting agent answers succeeded, acks at once and holds a new turn until resume")
+unittest {
+    import llm.test_util : lockGlobalStopTest, unlockGlobalStopTest;
+
+    lockGlobalStopTest();
+    scope (exit)
+        unlockGlobalStopTest();
+    clearStopAgent();
+    scope (exit)
+        clearStopAgent();
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    actor.pauseTurn(PauseTurn("msgbus-pause-4", 4));
+
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }), "a waiting pause is answered");
+    assert(result.requestId == "msgbus-pause-4" && result.kind == CommandResultKind.succeeded,
+            "nothing was running: " ~ result.to!string);
+    assert(actor.paused, "the delivery hold is set");
+    assert(resources.busControl.acks == [4UL], "a pause with no run to stop acks at once");
+
+    actor.startTurn(StartTurn("paused-start", "paused-run", "query"));
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "paused-start" && result.kind == CommandResultKind.rejected,
+            "no run starts while the hold is set: " ~ result.to!string);
+    assert(actor.state == AgentLifecycleState.waiting && actor.activeRunId.length == 0);
+    assert(resources.busControl.acks == [4UL], "a refusal acks nothing and a pause acks once");
+
+    actor.resumeFromPause();
+    assert(!actor.paused, "the wake clears the hold");
+    assert(resources.busControl.acks == [4UL], "a resume is not an ack");
+
+    actor.startTurn(StartTurn("resumed-start", "resumed-run", "query"));
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "resumed-start" && result.kind == CommandResultKind.accepted,
+            "a resumed agent accepts a new turn again: " ~ result.to!string);
+    assert(actor.state == AgentLifecycleState.running && actor.activeRunId == "resumed-run");
+}
+
+@("a pause of a running agent takes the stop path and owes its ack until the run stops")
+unittest {
+    import llm.test_util : lockGlobalStopTest, unlockGlobalStopTest;
+
+    lockGlobalStopTest();
+    scope (exit)
+        unlockGlobalStopTest();
+    clearStopAgent();
+    scope (exit)
+        clearStopAgent();
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.state = AgentLifecycleState.running;
+    actor.activeRunId = "run-live";
+
+    actor.pauseTurn(PauseTurn("msgbus-pause-7", 7));
+
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "msgbus-pause-7" && result.kind == CommandResultKind.accepted,
+            "a running pause is accepted: " ~ result.to!string);
+    assert(actor.paused, "the delivery hold is set");
+    assert(actor.stopRequested(), "the pause took the same stop path as StopTurn");
+    assert(actor.state == AgentLifecycleState.stopping);
+    assert(resources.busControl.acks.length == 0,
+            "the run is still in flight: the ack waits until it has stopped");
+}
+
+@("a pause of a stopped agent is rejected and acks nothing")
+unittest {
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    actor.state = AgentLifecycleState.stopped;
+
+    actor.pauseTurn(PauseTurn("msgbus-pause-9", 9));
+
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "msgbus-pause-9" && result.kind == CommandResultKind.rejected,
+            "a dead agent refuses the pause: " ~ result.to!string);
+    assert(!actor.paused, "a refused pause holds nothing");
+    assert(resources.busControl.acks.length == 0, "a rejected pause acks nothing");
+}
+
+@("a pause sweep on a live agent actor takes the stop path and the release lifts the hold")
+unittest {
+    import llm.test_util : lockGlobalStopTest, unlockGlobalStopTest;
+
+    lockGlobalStopTest();
+    scope (exit)
+        unlockGlobalStopTest();
+    clearStopAgent();
+    scope (exit)
+        clearStopAgent();
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+    auto shell = ActorShell(makeAddress);
+    implActor(actor, &shell); // onSpawn captures self; `start` is ignored outside construction
+
+    // The bus reaches its endpoint by one mailbox put, `busPause(sweepId)`. The endpoint turns the sweep into the same PauseTurn the command client uses.
+    dynSend(shell.address, "busPause", 3UL);
+    shell.process(Clock.currTime);
+    shell.process(Clock.currTime);
+
+    assert(actor.stopRequested(), "the sweep took the same interrupt path as StopTurn");
+    assert(actor.paused, "the delivery hold is set");
+    assert(resources.busControl.acks == [3UL], "a waiting agent acks the sweep at once");
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }), "the pause is answered");
+    assert(result.requestId == "msgbus-pause-3" && result.kind == CommandResultKind.succeeded,
+            "the sweep arrived as PauseTurn: " ~ result.to!string);
+
+    // The release travels the same way: `busResume()` clears the hold it set.
+    dynSend(shell.address, "busResume");
+    shell.process(Clock.currTime);
+    shell.process(Clock.currTime);
+    assert(!actor.paused, "busResume clears the pause hold");
+}
+
+@("a resume clears the pause hold without starting a turn, and repeated resumes start nothing")
+unittest {
+    import llm.test_util : lockGlobalStopTest, unlockGlobalStopTest;
+
+    lockGlobalStopTest();
+    scope (exit)
+        unlockGlobalStopTest();
+    clearStopAgent();
+    scope (exit)
+        clearStopAgent();
+
+    auto host = scopedActor;
+    auto resources = makeModelProbeResources();
+    auto actor = makeModelProbeActor(resources, host.address());
+
+    actor.pauseTurn(PauseTurn("msgbus-pause-5", 5));
+    CommandResult result;
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(actor.paused && actor.state == AgentLifecycleState.waiting);
+
+    // Nothing is queued behind the pause: the lift starts no turn.
+    actor.resumeFromPause();
+    assert(!actor.paused, "the wake clears the hold");
+    assert(actor.state == AgentLifecycleState.waiting
+            && actor.activeRunId.length == 0, "a resume starts no turn by itself");
+
+    // Two resumes in a row are one hold cleared, not two turns.
+    actor.resumeFromPause();
+    actor.resumeFromPause();
+    assert(actor.state == AgentLifecycleState.waiting
+            && actor.activeRunId.length == 0, "a second resume starts nothing more");
+    assert(!host.receiveTimeout(Duration.zero, (TurnTerminal ignored) {
+            assert(false, "a resume must not start a turn");
+        }), "no turn ran");
+    assert(resources.busControl.acks == [5UL], "a resume is not an ack");
+
+    actor.startTurn(StartTurn("after-resume", "after-resume-run", "query"));
+    assert(host.receiveTimeout(1.dur!"seconds", (CommandResult value) {
+            result = value;
+        }));
+    assert(result.requestId == "after-resume" && result.kind == CommandResultKind.accepted,
+            "a fresh turn is accepted once the hold is lifted: " ~ result.to!string);
+    assert(actor.state == AgentLifecycleState.running);
 }

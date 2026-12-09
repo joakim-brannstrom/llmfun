@@ -28,6 +28,7 @@ import llm.rag.dialogue_index : DialogueIndex, DialogueContext;
 import llm.rag.reasoning_index : ReasoningIndex, ReasoningContext;
 import llm.skill : SkillManager;
 import llm.tool_call : Context, RegFunction;
+import llm.tool_call.async_port : MsgbusControl, MsgbusPort;
 import llm.tool_call.broker : BrokerState;
 import llm.tool_call.completion : CompletionContext;
 import llm.tool_call.context : ContextManagement;
@@ -112,6 +113,13 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
         /// The owning agent's name (set by the Agent ctor)
         string agentName;
 
+        /// The per-participant bus capability this agent's tools call, or null when the agent has no bus: a one-shot run, the MCP server, a test that needs none.
+        /// Production builds the agent's one client from the bus actor's address and the root token. The tools only ever see the port.
+        MsgbusPort msgbusClient_;
+
+        /// The participant-side control handle (attach, pauseAck, clear), or null when the agent has no bus. The tools never see it: only the actor and the session switch call it.
+        MsgbusControl msgbusControl_;
+
         /// RAG is optional: when null, RAG-dependent tools degrade gracefully.
         /// Raw RAG input retains caller ownership.
         this(R)(LlmConfig conf, R rag, MetricMonitor monitor = null)
@@ -137,6 +145,27 @@ class AgentContext : Context, FileContext, RAGContext, MemoryContext,
         /// Set the skill manager used by the skill tool.
         void setSkillManager(SkillManager mgr) {
             skillManager = mgr;
+        }
+
+        /// The bus port this agent's tools call, or null when it has no bus.
+        /// Deliberately not `const`: a `const` method hands back a `const(MsgbusPort)`, through which no interface method can be called - every tool would lose the port it was given.
+        MsgbusPort msgbusClient() @safe pure nothrow {
+            return msgbusClient_;
+        }
+
+        /// Bind the bus port the tools call; null clears it.
+        void setMsgbusClient(MsgbusPort port) @safe nothrow {
+            msgbusClient_ = port;
+        }
+
+        /// The participant-side control handle, or null when the agent has no bus. Not `const` for the same reason as `msgbusClient`.
+        MsgbusControl msgbusControl() @safe pure nothrow {
+            return msgbusControl_;
+        }
+
+        /// Bind the control handle; null clears it.
+        void setMsgbusControl(MsgbusControl control) @safe nothrow {
+            msgbusControl_ = control;
         }
 
         bool agentCompressionRequest() @safe nothrow {

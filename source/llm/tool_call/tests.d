@@ -1,12 +1,20 @@
-/// Unit tests for initParams parameter decoding.
+/// Unit tests for the tool framework: `toParams` schemas, `initParams` decoding, the `getJsonValue` coercions, the async `MsgbusPort` seam and the registry's model-facing rendering.
+/// Lives here, not in package.d, because LDC does not register module-scope unittests of a package index module in `__traits(getUnitTests, module)`, which is what the `dub test` discovery iterates.
 module llm.tool_call.tests;
 
-import std.algorithm : canFind;
+import std.algorithm : canFind, endsWith, startsWith;
 import std.array : empty;
-import std.json : JSONValue, parseJSON;
+import std.conv : to;
+import std.json : JSONException, JSONValue, parseJSON;
 
-import llm.tool_call : Context, ExecuteFuncResult, Function, ParamOptional,
-    RegFunction, initParams, toParams;
+import llm.tool_call : Context, ExecuteFuncResult, Function, ParamDescription,
+    ParamName, ParamOptional, RegFunction, RegParam,
+    ToolOutcome, baseContextToSpecific, descAllFunctions, getFunctions,
+    getJsonValue, initParams, toParams;
+import llm.tool_call.async_port : MsgbusPort;
+
+// The production parameter shape, not a replica: a drift between this test and llm/msgbus/tools.d must fail here rather than pass twice.
+import llm.msgbus.tools : MsgbusSendParams;
 
 /// Sample params struct used by the initParams unit tests (was private in llm/tool_call/package.d; moved here since only these tests use it).
 struct TestCmdParams {
@@ -519,4 +527,445 @@ unittest {
     assert(!res.success);
     assert(res.msg.canFind("error: executing tool 'mcpc_t3_named_throw': named callback boom"),
             res.msg);
+}
+
+/// The object-refusal shape: a single required `JSONValue`, so the object check is the first thing `initParams` reports (no missing-required pass in front of it).
+/// Shared by both object-refusal tests so the shape cannot drift between them.
+struct DataOnlyParams {
+    JSONValue data;
+}
+
+/// One field of every parameter shape that existed before the object and coercion branches, so the golden test can pin that nothing moved.
+struct GoldenParams {
+    @ParamDescription("a string")
+    string text;
+    long count;
+    double ratio;
+    bool verbose_;
+    string[] items;
+    @ParamOptional string cwd;
+}
+
+@("a JSONValue parameter renders as a required object schema entry") unittest {
+    const params = toParams!MsgbusSendParams;
+    assert(params.length == 2, "both fields must register");
+    assert(params[0] == RegParam("agentId", "string",
+            "Participant id to notify, e.g. \"w-3\".", true, ""));
+    assert(params[1] == RegParam("data", "object",
+            "JSON object payload. The bus never interprets it.", true, ""), params[1].type);
+}
+
+@("toParams renders the pre-existing parameter shapes unchanged") unittest {
+    // Written out literally: a change to any existing branch of `toParam` fails here instead of silently reshaping every registered tool.
+    const expected = [
+        RegParam("text", "string", "a string", true, ""),
+        RegParam("count", "number", "", true, ""),
+        RegParam("ratio", "number", "", true, ""),
+        RegParam("verbose_", "boolean", "", true, ""),
+        RegParam("items", "array", "", true, "string"),
+        RegParam("cwd", "string", "", false, ""),
+    ];
+    assert(toParams!GoldenParams == expected, toParams!GoldenParams.to!string);
+}
+
+/// A parameter whose model-facing name is a D keyword: the field carries the trailing underscore and @ParamName carries the name the model reads.
+struct KeywordNameParams {
+    @ParamName("shared")
+    @ParamOptional bool shared_;
+}
+
+@("a @ParamName field renders and decodes under its model-facing name") unittest {
+    auto schema = toParams!KeywordNameParams;
+    assert(schema.length == 1, "both the field and its UDA must stay one parameter");
+    assert(schema[0] == RegParam("shared", "boolean", "", false, ""), schema[0].name);
+
+    auto decoded = initParams!KeywordNameParams(parseJSON(`{"shared":true}`), schema);
+    assert(decoded.errorMsg.empty, decoded.errorMsg);
+    assert(decoded.value.shared_, "the JSON name fills the field");
+
+    auto unknown = initParams!KeywordNameParams(parseJSON(`{"shared_":true}`), schema);
+    assert(unknown.errorMsg == "error: no such parameter 'shared_'", unknown.errorMsg);
+}
+
+@("initParams hands a JSON object parameter through deep-equal") unittest {
+    auto json = parseJSON(`{"agentId":"w-3","data":{"a":[1,2],"note":"x"}}`);
+    auto params = initParams!MsgbusSendParams(json, toParams!MsgbusSendParams);
+    assert(params.errorMsg.empty, params.errorMsg);
+    assert(params.value.agentId == "w-3", params.value.agentId);
+    assert(params.value.data == json["data"], "data must arrive deep-equal");
+    assert(params.value.data["a"][1] == JSONValue(2), "nested values must survive");
+}
+
+@("a JSON string holding an object is rejected when an object is required") unittest {
+    auto json = parseJSON(`{"agentId":"w-3","data":"{\"a\":1}"}`);
+    auto params = initParams!MsgbusSendParams(json, toParams!MsgbusSendParams);
+    assert(params.errorMsg.canFind("wrong parameter type for 'data'"), params.errorMsg);
+    assert(params.errorMsg.canFind("object"), params.errorMsg);
+}
+
+@("an array is rejected when an object is required") unittest {
+    auto json = parseJSON(`{"agentId":"w-3","data":[1]}`);
+    auto params = initParams!MsgbusSendParams(json, toParams!MsgbusSendParams);
+    assert(params.errorMsg.canFind("received array"), params.errorMsg);
+    assert(params.errorMsg.canFind("object"), params.errorMsg);
+}
+
+@("a missing required parameter is reported before any type check") unittest {
+    // `{"data": [1]}` never reaches the object check: the required-field pass runs first, which is why the type message needs a complete argument object.
+    auto params = initParams!MsgbusSendParams(parseJSON(`{"data":[1]}`), toParams!MsgbusSendParams);
+    assert(params.errorMsg == "error: missing required parameter 'agentId'", params.errorMsg);
+}
+
+@("an integral parameter accepts a number, an integral float and a canonical string") unittest {
+    assert(getJsonValue!long(parseJSON(`42`)) == 42L);
+    assert(getJsonValue!long(parseJSON(`42.0`)) == 42L);
+    assert(getJsonValue!long(parseJSON(`"42"`)) == 42L);
+    assert(getJsonValue!long(parseJSON(`-7`)) == -7L);
+    assert(getJsonValue!long(parseJSON(`"-7"`)) == -7L);
+}
+
+@("integral coercion rejects every non-whole number with the fix in the message") unittest {
+    // 42.5 and true are values. "42.0", " 42", "+42", "042" and "many" are strings a model wrote instead of a number.
+    foreach (input; [
+        `42.5`, `"42.0"`, `" 42"`, `"+42"`, `"042"`, `"many"`, `true`, `null`,
+        `[]`, `{}`, `1e30`
+    ]) {
+        try {
+            const value = getJsonValue!long(parseJSON(input));
+            assert(false, "accepted " ~ input ~ " as " ~ value.to!string);
+        } catch (JSONException e)
+            assert(e.msg.canFind("whole number"), input ~ " -> " ~ e.msg);
+    }
+}
+
+@("a boolean parameter still decodes as a boolean") unittest {
+    // `isIntegral` excludes `bool` in this Phobos, which is what keeps the integral branch above from swallowing every `bool` tool parameter.
+    // If that ever changed, the schema would say "number" and this decoder would throw.
+    assert(getJsonValue!bool(parseJSON(`true`)));
+    assert(!getJsonValue!bool(parseJSON(`false`)));
+}
+
+@("an integral parameter rejection carries the standard wrong-type prefix") unittest {
+    struct CountParams {
+        long count;
+    }
+
+    auto params = initParams!CountParams(parseJSON(`{"count":42.5}`), toParams!CountParams);
+    assert(params.errorMsg.canFind("wrong parameter type for 'count'"), params.errorMsg);
+    assert(params.errorMsg.canFind("whole number"), params.errorMsg);
+    assert(params.errorMsg.canFind("pass an integer such as 42"), params.errorMsg);
+}
+
+@("a JSON number above long.max is refused instead of truncated") unittest {
+    // `parseJSON` classifies anything above long.max as `uinteger`, which is the only way the `uinteger` arm is reachable. `1e30` is a float and exercises a different branch.
+    assert(getJsonValue!long(parseJSON(`9223372036854775807`)) == long.max,
+            "long.max itself must decode");
+    try {
+        const value = getJsonValue!long(parseJSON(`9223372036854775808`));
+        assert(false, "accepted 2^63 as a long: " ~ value.to!string);
+    } catch (JSONException e) {
+        assert(e.msg.canFind("whole number"), e.msg);
+        assert(e.msg.canFind("9223372036854775807"), "the message must name the limit: " ~ e.msg);
+    }
+
+    // The same two values written as floats pin the double ties of the conversion: -2^63 is exactly long.min, 2^63 is exactly one past long.max.
+    assert(getJsonValue!long(parseJSON(`-9.223372036854775808e18`)) == long.min,
+            "-2^63 is representable as a long");
+    try {
+        const value = getJsonValue!long(parseJSON(`9.223372036854775808e18`));
+        assert(false, "accepted 2^63 as a double: " ~ value.to!string);
+    } catch (JSONException e)
+        assert(e.msg.canFind("whole number"), e.msg);
+}
+
+@("an out-of-range number is refused for a narrow parameter, not wrapped") unittest {
+    // A bare `cast(T)` would wrap each of these into a plausible-looking number: 0, 4294967295, 44, -2147483648 and -4464 respectively.
+    void expectRefused(T, string input)(string expected) {
+        try {
+            const value = getJsonValue!T(parseJSON(input));
+            assert(false, "accepted " ~ input ~ " as " ~ value.to!string);
+        } catch (JSONException e)
+            assert(e.msg.canFind(expected), input ~ " -> " ~ e.msg);
+    }
+
+    expectRefused!(int, `4294967296`)("between -2147483648 and 2147483647, got 4294967296");
+    expectRefused!(uint, `-1`)("between 0 and 4294967295, got -1");
+    expectRefused!(ubyte, `"300"`)("between 0 and 255, got 300"); // via the string branch
+    expectRefused!(int, `1e10`)("between -2147483648 and 2147483647, got 10000000000"); // via the float branch
+    expectRefused!(short, `"-70000"`)("between -32768 and 32767, got -70000");
+
+    // In range, the same parameter types still decode - including the `uinteger` that only a 64-bit unsigned parameter can hold.
+    assert(getJsonValue!int(parseJSON(`42`)) == 42);
+    assert(getJsonValue!ubyte(parseJSON(`"255"`)) == ubyte.max);
+    assert(getJsonValue!uint(parseJSON(`4294967295`)) == uint.max);
+    assert(getJsonValue!short(parseJSON(`-32768`)) == short.min);
+    assert(getJsonValue!ulong(parseJSON(`9223372036854775808`)) == 9_223_372_036_854_775_808UL);
+}
+
+@("the refusal names every JSON type the way it was written") unittest {
+    // Exact messages: `std.json`'s own `toString` would spell these `float_`, `true_` and `null_`, and a model reads them.
+    const cases = [
+        [
+            `9223372036854775808`,
+            "parameter must be a whole number between -9223372036854775808 and 9223372036854775807, got 9223372036854775808"
+        ],
+        [
+            `42.5`,
+            "parameter must be a whole number, got 42.5 - pass an integer such as 42"
+        ],
+        [
+            `true`,
+            "parameter must be a whole number, got boolean - pass an integer such as 42"
+        ],
+        [
+            `null`,
+            "parameter must be a whole number, got null - pass an integer such as 42"
+        ],
+        [
+            `[]`,
+            "parameter must be a whole number, got array - pass an integer such as 42"
+        ],
+        [
+            `{}`,
+            "parameter must be a whole number, got object - pass an integer such as 42"
+        ],
+    ];
+    foreach (c; cases) {
+        try {
+            const value = getJsonValue!long(parseJSON(c[0]));
+            assert(false, "accepted " ~ c[0] ~ " as " ~ value.to!string);
+        } catch (JSONException e)
+            assert(e.msg == c[1], c[0] ~ " -> " ~ e.msg);
+    }
+}
+
+@("an out-of-range double is refused, whatever its digits print as") unittest {
+    // `1e30` is a `float_` like 42.5, but the digits in its message are `text(double)`'s rendering - Phobos's business, not this module's contract - so only the wording around the number is pinned.
+    // The `number` *spelling* this module owns is pinned by the wrong-type-prefix test below.
+    try {
+        const value = getJsonValue!long(parseJSON(`1e30`));
+        assert(false, "accepted 1e30 as a long: " ~ value.to!string);
+    } catch (JSONException e) {
+        assert(e.msg.startsWith("parameter must be a whole number, got "), e.msg);
+        assert(e.msg.endsWith(" - pass an integer such as 42"), e.msg);
+    }
+}
+
+@("the wrong-type prefix names JSON integers and numbers the way they were written") unittest {
+    // `integer` and `number` are only reachable through a `JSONValue` parameter - an integral parameter coerces both - and `std.json` spells the second one `float_`.
+    // All three spellings go through `jsonTypeName`, so the exact message is what proves the model is not shown a D type name.
+    void expectExact(string input, string expected) {
+        auto params = initParams!DataOnlyParams(parseJSON(input), toParams!DataOnlyParams);
+        assert(params.errorMsg == expected, input ~ " -> " ~ params.errorMsg);
+    }
+
+    expectExact(`{"data":1}`, `error: wrong parameter type for 'data': received integer, expected object. `
+            ~ `parameter must be a JSON object, e.g. {"key": "value"} - got integer`);
+    // A JSON number above long.max is a `uinteger`; it is still an integer.
+    expectExact(`{"data":9223372036854775808}`,
+            `error: wrong parameter type for 'data': received integer, expected object. `
+            ~ `parameter must be a JSON object, e.g. {"key": "value"} - got integer`);
+    expectExact(`{"data":1.5}`, `error: wrong parameter type for 'data': received number, expected object. `
+            ~ `parameter must be a JSON object, e.g. {"key": "value"} - got number`);
+}
+
+@("the wrong-type prefix speaks the schema vocabulary") unittest {
+    // The prefix renders `received float_` / `received true_`, and a `JSONValue` parameter as `expected JSONValue`.
+    struct CountParams {
+        long count;
+    }
+
+    auto params = initParams!CountParams(parseJSON(`{"count":true}`), toParams!CountParams);
+    assert(params.errorMsg == "error: wrong parameter type for 'count': received boolean, expected long. "
+            ~ "parameter must be a whole number, got boolean - pass an integer such as 42",
+            params.errorMsg);
+}
+
+@("an object parameter refusal asks for an object with a neutral example") unittest {
+    // Also pins `expected object` instead of `expected JSONValue`, and an example that teaches no key convention (`data` is opaque).
+    auto params = initParams!DataOnlyParams(parseJSON(`{"data":"x"}`), toParams!DataOnlyParams);
+    assert(params.errorMsg == `error: wrong parameter type for 'data': received string, expected object. `
+            ~ `parameter must be a JSON object, e.g. {"key": "value"} - got string`,
+            params.errorMsg);
+}
+
+/// One call a `RecordingPort` saw, flattened to what a test compares.
+private struct RecordedCall {
+    string method; // which port method: "send", "ask", ...
+    string target; // the addressee, topic or request id, as text
+    JSONValue data; // the payload exactly as the tool passed it
+    long number; // `wake`'s afterSeconds, otherwise 0
+    bool option; // `ask`'s wakeAny / `createTopic`'s shared, otherwise false
+}
+
+/// A recording `MsgbusPort`: no actor, no bus, no thread. Every method records its arguments and answers the way a live port answers an accepted call - `pending` plus an id from the port's own counter, which is the id the agent's pending table keys the slot on.
+private final class RecordingPort : MsgbusPort {
+    RecordedCall[] calls;
+    private ulong nextId_ = 100;
+
+    private ExecuteFuncResult accepted() {
+        return ExecuteFuncResult("accepted", true, ToolOutcome.pending, nextId_++);
+    }
+
+    ExecuteFuncResult send(string to, JSONValue data) {
+        calls ~= RecordedCall("send", to, data);
+        return accepted();
+    }
+
+    ExecuteFuncResult ask(string to, JSONValue data, bool wakeAny) {
+        calls ~= RecordedCall("ask", to, data, 0, wakeAny);
+        return accepted();
+    }
+
+    ExecuteFuncResult reply(ulong requestId, JSONValue data) {
+        calls ~= RecordedCall("reply", requestId.to!string, data);
+        return accepted();
+    }
+
+    ExecuteFuncResult publish(string topic, JSONValue data) {
+        calls ~= RecordedCall("publish", topic, data);
+        return accepted();
+    }
+
+    ExecuteFuncResult createTopic(string topic, bool isShared) {
+        calls ~= RecordedCall("createTopic", topic, JSONValue(), 0, isShared);
+        return accepted();
+    }
+
+    ExecuteFuncResult unsubscribe(string topic) {
+        calls ~= RecordedCall("unsubscribe", topic, JSONValue());
+        return accepted();
+    }
+
+    ExecuteFuncResult topics() {
+        calls ~= RecordedCall("topics", "", JSONValue());
+        return accepted();
+    }
+
+    ExecuteFuncResult wake(long afterSeconds, string note) {
+        calls ~= RecordedCall("wake", note, JSONValue(), afterSeconds);
+        return accepted();
+    }
+
+    ExecuteFuncResult pauseAll() {
+        calls ~= RecordedCall("pauseAll", "", JSONValue());
+        return accepted();
+    }
+
+    ExecuteFuncResult resumeAll() {
+        calls ~= RecordedCall("resumeAll", "", JSONValue());
+        return accepted();
+    }
+}
+
+/// The body every `msgbus_*` tool shares: cast the base context, take the port, refuse when there is none, otherwise let the port do the call. Not registered - the registry must stay the production registry.
+private ExecuteFuncResult portSendTool(Context baseCtx, string to, JSONValue data) {
+    import llm.agent.context : AgentContext;
+
+    mixin(baseContextToSpecific!AgentContext);
+    auto client = ctx.msgbusClient();
+    if (client is null)
+        return ExecuteFuncResult(
+                "error: not_permitted: this agent has no message bus in this session", false);
+    return client.send(to, data);
+}
+
+/// The OpenAI shape of one registered tool, written out here on purpose: `descAllFunctions` is compared against this reference, so a change to the renderer shows up as a failing diff instead of quietly reshaping every pre-existing tool's schema in the model-facing array.
+private JSONValue referenceToolDescription(RegFunction f) {
+    auto properties = JSONValue.emptyObject;
+    string[] requiredNames;
+    foreach (p; f.params) {
+        auto property = JSONValue.emptyObject;
+        property["type"] = p.type;
+        if (!p.itemsType.empty) {
+            auto items = JSONValue.emptyObject;
+            items["type"] = p.itemsType;
+            property["items"] = items;
+        }
+        if (!p.desc.empty)
+            property["description"] = p.desc;
+        properties[p.name] = property;
+        if (p.required)
+            requiredNames ~= p.name;
+    }
+
+    auto parameters = JSONValue.emptyObject;
+    parameters["type"] = "object";
+    parameters["properties"] = properties;
+    parameters["required"] = JSONValue(requiredNames);
+
+    auto function_ = JSONValue.emptyObject;
+    function_["name"] = f.nameSnakeCase;
+    function_["description"] = f.desc;
+    function_["parameters"] = parameters;
+
+    auto tool = JSONValue.emptyObject;
+    tool["type"] = "function";
+    tool["function"] = function_;
+    return tool;
+}
+
+@("executeFuncResult keeps its old field order and defaults: two arguments still mean done") unittest {
+    // Positional construction pins that `msg` is first and `success` is second - every pre-existing tool writes its result that way - and that a result nobody marked is final and carries no call id.
+    const old = ExecuteFuncResult("ok", true);
+    assert(old.msg == "ok", old.msg);
+    assert(old.success);
+    assert(old.outcome == ToolOutcome.done, "a result nobody marked is a final one");
+    assert(old.callId == 0, "only a pending result carries an id");
+
+    const refusal = ExecuteFuncResult(msg: "error: nope", success: false);
+    assert(!refusal.success);
+    assert(refusal.outcome == ToolOutcome.done,
+            "a refusal is done with a failure, not a pending call");
+}
+
+@("every registered tool renders the schema it rendered before async results") unittest {
+    // The render side of the golden pair: `toParams renders the pre-existing parameter shapes unchanged` pins what the framework infers from a parameter struct, this pins how the registry is rendered for a model.
+    // The two together are the model-facing `tools` array the broker sends.
+    auto funcs = getFunctions();
+    assert(funcs.canFind!(f => f.nameSnakeCase == "task_done"),
+            "the test registry must be populated: an empty one would make this test vacuous");
+
+    JSONValue[] expected;
+    foreach (f; funcs)
+        expected ~= referenceToolDescription(f);
+
+    assert(descAllFunctions(funcs) == JSONValue(expected),
+            "the model-facing tool schema changed shape");
+}
+
+@("a tool reaches the bus through the port: one call, pending, with the port's id") unittest {
+    import llm.agent.context : AgentContext;
+    import llm.config : LlmConfig;
+
+    auto ctx = new AgentContext(LlmConfig(), null, null);
+    auto port = new RecordingPort;
+    ctx.msgbusClient_ = port;
+    assert(ctx.msgbusClient() is port, "the accessor must read the field the agent binds");
+
+    auto data = parseJSON(`{"a":[1,2],"note":"x"}`);
+    const rval = portSendTool(ctx, "w-3", data);
+
+    assert(rval.outcome == ToolOutcome.pending, "an accepted call is answered later: " ~ rval.msg);
+    assert(rval.callId != 0, "a pending result must carry the id the answer will match");
+    assert(port.calls.length == 1,
+            "exactly one call must reach the port, got " ~ port.calls.length.to!string);
+    assert(port.calls[0] == RecordedCall("send", "w-3", data),
+            "the port must see the tool's own arguments");
+}
+
+@("a tool with no bus refuses instead of inventing a call id nobody resolves") unittest {
+    import llm.agent.context : AgentContext;
+    import llm.config : LlmConfig;
+
+    auto ctx = new AgentContext(LlmConfig(), null, null);
+    assert(ctx.msgbusClient() is null, "a bare context has no bus");
+
+    const rval = portSendTool(ctx, "w-3", parseJSON(`{"a":1}`));
+
+    assert(rval.outcome == ToolOutcome.done, "a call nobody can answer is final, not pending");
+    assert(!rval.success, "it is a refusal");
+    assert(rval.callId == 0, "a refusal must never carry a call id");
+    assert(rval.msg.startsWith("error: "), rval.msg);
+    assert(rval.msg.canFind("message bus"), "the message must name the missing bus: " ~ rval.msg);
 }

@@ -147,9 +147,14 @@ toolBroker:
       tools: [queryBestMatch, querySemantic, queryTextSearch, queryReadFile,
               readRAGSource, listRAGSources, loadFileToRAG, loadContentToRAG,
               removeTopicFromRAG]
+    msgbus:
+      description: "Agent-to-agent messaging: send, ask, publish, topics, timers"
+      tools: [msgbusSend, msgbusPublish, msgbusAsk, msgbusReply,
+              msgbusCreateTopic, msgbusUnsubscribe, msgbusTopics, msgbusWake,
+              msgbusPauseAll, msgbusResumeAll]
   # Only these groups' members start hidden, activatable via
   # listToolTags; omitted or [] hides nothing.
-  hiddenTags: [workarea, rag]
+  hiddenTags: [workarea, rag, msgbus]
   # Tool names OR group names in one array - a group name here un-hides
   # the whole membership (mixed semantics). Corner: a hidden group whose
   # members are ALL in alwaysOn still shows in listToolTags; activating
@@ -163,6 +168,24 @@ toolBroker:
 # Trusted config layers only; values are used verbatim.
 # mcpServers:
 #   github: { command: npx, args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_TOKEN: "..." }, cwd: "", tags: [mcp], enabled: true, timeout: "60 seconds" }
+
+messageBus:
+  # Kill switch: false = no bus and no visible msgbus_* tools.
+  enabled: true
+  # Size cap for `data`, in bytes of compact JSON. Violations are too_large.
+  maxDataBytes: 16384
+  # Session-wide cap on live topics; hitting it is too_many_topics.
+  maxTopics: 64
+  # Cap on accepted envelopes per session (0 = unlimited).
+  maxMessagesPerSession: 0
+  # Cap on items delivered in one batch (0 = unlimited).
+  maxMessagesPerTurn: 0
+  # Id and role allocated to the root agent at registration. `supervisor` is the one
+  # privileged role; the root's coordination duty is its label, not a role.
+  rootId: root
+  rootRole: supervisor
+  # Topics the root agent is granted at registration.
+  rootSubscriptions: [agents]
 
 ragFilter:
   include:

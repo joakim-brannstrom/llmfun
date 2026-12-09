@@ -272,6 +272,36 @@ version (unittest) {
         assert(metricFile.readText.splitLines.filter!(line => line.length).count == 1);
     }
 
+    @("the pipeline graph filter excludes the msgbus tools: no pipeline agent has a bus client")
+    unittest {
+        auto fixture = InvocationFixture("msgbus_filter");
+        scope (exit) {
+            graphProbe = null;
+            fixture.cleanup();
+        }
+        bool sawGraph;
+        graphProbe = (query, config, rag, monitor, interrupt, filter, callback) {
+            import std.algorithm : startsWith;
+            import llm.tool_call : getFunctions;
+
+            sawGraph = true;
+            size_t msgbusTools;
+            foreach (f; getFunctions()) {
+                if (!f.name.startsWith("msgbus"))
+                    continue;
+                ++msgbusTools;
+                assert(!filter.match(f.name), "the pipeline filter must exclude " ~ f.name);
+            }
+            assert(msgbusTools == 10,
+                    "the registry holds the ten bus tools: " ~ msgbusTools.to!string);
+            assert(filter.match("taskDone"), "the rest of the registry stays in the filter");
+            return PipelineResult();
+        };
+        auto outcome = fixture.invocation.run(() => false);
+        assert(sawGraph && outcome.graphStarted && outcome.graphReturned
+                && outcome.error.length == 0, outcome.error);
+    }
+
     @("ordinary failures and interrupt latches close in order without fabricating graph completion")
     unittest {
         void runCase(bool interrupted) {

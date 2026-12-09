@@ -3,15 +3,17 @@ module llm.tool_call;
 import logger = std.logger;
 import std.algorithm : canFind, filter, map;
 import std.array : empty;
-import std.conv : text;
-import std.json : JSONValue, JSONType, parseJSON, JSONOptions;
+import std.conv : ConvException, text, to;
+import std.json : JSONValue, JSONType, parseJSON, JSONOptions, JSONException;
+import std.math : isFinite;
 import std.range : array;
-import std.traits : isIntegral, isFloatingPoint;
+import std.traits : isIntegral, isFloatingPoint, isUnsigned;
 import std.typecons : Nullable;
 
 import my.filter : ReFilter;
 
 import llm.config : VisionModelConfig;
+public import llm.tool_call.async_port : ToolOutcome;
 
 interface Context {
 }
@@ -30,9 +32,22 @@ struct ParamDescription {
     string value;
 }
 
+// UDA to give a parameter a model-facing name that differs from its field name. A JSON name can be a D keyword: `msgbusCreateTopic`'s `shared` field is `shared_`, and the model still reads and writes `shared`.
+struct ParamName {
+    string value;
+}
+
+/// What a tool call produced: a final result, or the pending outcome with the call id the answer will fill.
+/// The first two fields keep their order and meaning: `ExecuteFuncResult("ok", true)` is a final result that succeeded. `outcome` and `callId` add `pending`, so a construction site that passes only `msg` and `success` still produces a final result.
 struct ExecuteFuncResult {
+    /// The model-facing text. Ignored when `outcome == pending` - that slot's text is the answer's message.
     string msg;
+    /// Whether the call succeeded. A refusal is `false`. Ignored when `outcome == pending`.
     bool success;
+    /// `pending` means "accepted, answered later". The default keeps every existing construction site final.
+    ToolOutcome outcome = ToolOutcome.done;
+    /// The batch slot this call occupies. Valid iff `outcome == pending`. A refusal never carries one.
+    ulong callId;
 }
 
 struct RegParam {
@@ -297,18 +312,118 @@ RegParam toParam(T)(string name, string desc, bool required) {
     else static if (is(T == string[])) {
         result.type = "array";
         result.itemsType = "string";
-    } else
+    }  // A JSON object parameter: rendered as a schema "object" and handed to the tool unchanged (the bus tools are the only users).
+    else static if (is(T == JSONValue))
+        result.type = "object";
+    else
         static assert(0, "unsupported type " ~ T.stringof);
 
     return result;
 }
 
+/// Render a `JSONType` the way it was written in JSON. `std.json`'s own `toString` spells the D member names (`float_`, `true_`, `null_`), and these strings end up in a model-facing error message.
+private string jsonTypeName(JSONType type) @safe pure nothrow {
+    final switch (type) {
+    case JSONType.null_:
+        return "null";
+    case JSONType.string:
+        return "string";
+    case JSONType.integer:
+    case JSONType.uinteger:
+        return "integer";
+    case JSONType.float_:
+        return "number";
+    case JSONType.array:
+        return "array";
+    case JSONType.object:
+        return "object";
+    case JSONType.true_:
+    case JSONType.false_:
+        return "boolean";
+    }
+}
+
+/// `long.min` exactly as a double, and `long.max + 1` (also exact): both are powers of two, so they bound the values a `long` can hold without rounding. `cast(long)` of a double outside them is unspecified, which would turn a refusal into a silently wrong parameter.
+private enum double longMinAsDouble = cast(double) long.min;
+private enum double longMaxExclusiveAsDouble = -cast(double) long.min;
+
+/// Narrow a JSON integer to a parameter of type `T`, or refuse. Every integral branch goes through here: an unchecked `cast(T)` wraps (4294967296 becomes 0 for an `int`, `-1` becomes 4294967295 for a `uint`), and a wrapped value is a wrong answer the model cannot see.
+private T checkedIntegral(T)(long value) @safe pure {
+    static if (isUnsigned!T)
+        const inRange = value >= 0 && cast(ulong) value <= T.max;
+    else
+        const inRange = value >= T.min && value <= T.max;
+    if (!inRange)
+        throw new JSONException(i"parameter must be a whole number between $(T.min) and $(T.max), got $(
+                value)".text);
+    return cast(T) value;
+}
+
+/// The `uinteger` twin: the JSON number does not fit in a `long` at all (it came from `parseJSON` above `long.max`).
+private T checkedIntegral(T)(ulong value) @safe pure {
+    if (value > cast(ulong) T.max)
+        throw new JSONException(i"parameter must be a whole number between $(T.min) and $(T.max), got $(
+                value)".text);
+    return cast(T) value;
+}
+
+/// The parameter type as a model sees it. `JSONValue` is a schema `object`, so it must not be spelled as a D type name. Every other shape is more informative by its own name (`long`, `string[]`), which is what the decoder actually wants.
+private string paramTypeName(T)() @safe pure nothrow {
+    static if (is(T == JSONValue))
+        return "object";
+    else
+        return T.stringof;
+}
+
+/// Decode one JSON value into a parameter of type `T`. Every rejection throws a `JSONException` whose message names the fix. `initParams` prefixes it with the parameter name.
 auto getJsonValue(T)(JSONValue json) {
     static if (is(T == string))
         return json.str;
-    else static if (isIntegral!T)
-        return cast(T) json.integer;
-    else static if (isFloatingPoint!T)
+    else static if (is(T == JSONValue)) {
+        // An object parameter is passed through as written: re-encoding a stringified object is the mistake this branch refuses. The example is deliberately generic - nothing may impose a key convention on `data`.
+        if (json.type != JSONType.object)
+            throw new JSONException(i"parameter must be a JSON object, e.g. {\"key\": \"value\"} - got $(
+                    jsonTypeName(json.type))".text);
+        return json;
+    } else static if (isIntegral!T) {
+        final switch (json.type) {
+        case JSONType.integer:
+            return checkedIntegral!T(json.integer);
+        case JSONType.uinteger:
+            // Reachable for a JSON number in (long.max, ulong.max].
+            return checkedIntegral!T(json.uinteger);
+        case JSONType.float_: {
+                // 42.0 is an integer a model wrote. 42.5 is not a value this parameter can hold. The range test comes first: `cast(long)` outside `long`'s range is unspecified (1e30 casts to long.min).
+                const inLongRange = isFinite(json.floating)
+                    && json.floating >= longMinAsDouble && json.floating < longMaxExclusiveAsDouble;
+                const whole = inLongRange ? cast(long) json.floating : 0L;
+                if (!inLongRange || json.floating != cast(double) whole)
+                    throw new JSONException(i"parameter must be a whole number, got $(json.floating) - pass an integer such as 42"
+                            .text);
+                return checkedIntegral!T(whole);
+            }
+        case JSONType.string: {
+                // A canonical rendering is the only string accepted: "42" passes, "42.0", " 42", "+42", "042" and "many" do not.
+                long parsed;
+                bool parsedOk = true;
+                try
+                    parsed = json.str.to!long;
+                catch (ConvException)
+                    parsedOk = false;
+                if (!parsedOk || parsed.to!string != json.str)
+                    throw new JSONException(i"parameter must be a whole number - pass 42 as a JSON number, not as the string \"$(
+                            json.str)\"".text);
+                return checkedIntegral!T(parsed);
+            }
+        case JSONType.object:
+        case JSONType.array:
+        case JSONType.true_:
+        case JSONType.false_:
+        case JSONType.null_:
+            throw new JSONException(i"parameter must be a whole number, got $(
+                    jsonTypeName(json.type)) - pass an integer such as 42".text);
+        }
+    } else static if (isFloatingPoint!T)
         return json.floating;
     else static if (is(T == bool))
         return json.boolean;
@@ -330,6 +445,7 @@ struct InitParams(T) {
 InitParams!ParamsT initParams(ParamsT)(JSONValue json, RegParam[] regParams) {
     import std.algorithm : filter, map;
     import std.conv : text;
+    import std.traits : hasUDA, getUDAs;
 
     InitParams!ParamsT rval;
 
@@ -344,8 +460,13 @@ InitParams!ParamsT initParams(ParamsT)(JSONValue json, RegParam[] regParams) {
     static foreach (field; __traits(allMembers, ParamsT)) {
         {
             alias FT = typeof(__traits(getMember, rval.value, field));
-            allFields[field] = true;
-            if (auto v = field in json) {
+            static if (hasUDA!(__traits(getMember, ParamsT, field), ParamName)) {
+                enum jsonName = getUDAs!(__traits(getMember, ParamsT, field), ParamName)[0].value;
+            } else {
+                enum jsonName = field;
+            }
+            allFields[jsonName] = true;
+            if (auto v = jsonName in json) {
                 try {
                     __traits(getMember, rval.value, field) = getJsonValue!FT(*v);
                 } catch (Exception e) {
@@ -366,9 +487,9 @@ InitParams!ParamsT initParams(ParamsT)(JSONValue json, RegParam[] regParams) {
                                 try {
                                     auto inner = parseJSON(v.str);
                                     if (inner.type == JSONType.array) {
-                                        rval.errorMsg = i"error: parameter '$(field)' must be an array of strings, but a string was passed that contains JSON-encoded array text ($(
+                                        rval.errorMsg = i"error: parameter '$(jsonName)' must be an array of strings, but a string was passed that contains JSON-encoded array text ($(
                                                 v.str)). Pass a real JSON array instead, e.g. \"$(
-                                                field)\": [\"a\", \"b\"]".text;
+                                                jsonName)\": [\"a\", \"b\"]".text;
                                         return rval;
                                     }
                                 } catch (Exception) {
@@ -378,8 +499,8 @@ InitParams!ParamsT initParams(ParamsT)(JSONValue json, RegParam[] regParams) {
                         }
                     }
                     if (!success) {
-                        rval.errorMsg = i"error: wrong parameter type for '$(field)': received $(
-                                v.type), expected $(FT.stringof). $(e.msg)".text;
+                        rval.errorMsg = i"error: wrong parameter type for '$(jsonName)': received $(
+                                jsonTypeName(v.type)), expected $(paramTypeName!FT). $(e.msg)".text;
                         return rval;
                     }
                 }
@@ -402,7 +523,11 @@ RegParam[] toParams(FunctionParamT)() {
     RegParam[] rval;
     static foreach (field; FunctionParamT.tupleof) {
         {
-            enum name = field.stringof;
+            static if (hasUDA!(field, ParamName)) {
+                enum name = getUDAs!(field, ParamName)[0].value;
+            } else {
+                enum name = field.stringof;
+            }
             static if (hasUDA!(field, ParamDescription)) {
                 enum desc = getUDAs!(field, ParamDescription)[0].value;
             } else {

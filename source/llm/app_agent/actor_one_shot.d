@@ -371,6 +371,7 @@ int appMainOneShot(UserConfig uconf, UserConfig.AgentChatConfig conf) {
         bootstrap.noCwdConfig = uconf.noCwdConfig;
         recordOneShotSession(config, bootstrap.initialSession.sessionId);
 
+        // One-shot has no bus: no address and no token, so the factory excludes the ten msgbus tools for the agent it builds.
         AgentResourceFactory resources = new StandardAgentResourceFactory(composition.ragFactory());
         auto sessions = new SessionPortAdapter(config.chatDir);
         auto address = sys.spawn!AgentActor(resources, sessions, bootstrap,

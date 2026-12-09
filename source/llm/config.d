@@ -636,6 +636,9 @@ struct LlmConfig {
     /// Broker kill switch + tuning-free config.
     ToolBrokerConfig toolBroker;
 
+    /// Message bus caps and the root participant's identity.
+    MessageBusConfig messageBus;
+
     RagConfig ragConfig;
 
     /// AGENTS.md prompt treatment: compression mode, threshold, RAG indexing.
@@ -1228,6 +1231,39 @@ struct McpServerConfig {
     string[] tags; // runtime tags -> broker group membership
     bool enabled = true;
     Duration timeout = defaultMcpTimeout; // initialize, tools/list and tools/call
+}
+
+/// The closed role set of the message bus. `llm.msgbus.types.BusRole` carries the same names. A unittest below asserts the two lists agree.
+/// `supervisor` is the one privileged role: an orchestrator is its *duty*, never a second name.
+enum messageBusRoles = ["supervisor", "worker", "observer"];
+
+/// Session-scoped message bus. `enabled: false` creates no bus and keeps the ten `msgbus_*` tools out of the per-agent tool filter (see `llm.msgbus.tools`).
+/// The `invariant` below documents the numeric caps. `validateConfig` is what enforces them, because a struct invariant only runs around an explicit constructor and this struct has none.
+struct MessageBusConfig {
+    /// Kill switch.
+    bool enabled = true;
+    /// Size cap for `data`, in bytes of compact JSON. Violations are too_large.
+    long maxDataBytes = 16_384;
+    /// Session-wide cap on live topics; hitting it is too_many_topics.
+    long maxTopics = 64;
+    /// Session-wide cap on accepted envelopes (0 = unlimited).
+    long maxMessagesPerSession = 0;
+    /// Cap on items delivered in one batch (0 = unlimited).
+    long maxMessagesPerTurn = 0;
+    /// Id of the root agent at registration.
+    string rootId = "root";
+    /// The root registers as the session's control holder: coordination is a duty, not a second role, so `supervisor` is the default name and the closed set is what is validated.
+    string rootRole = "supervisor"; // role *name*; validated against the closed set
+    /// Topics the root agent is granted at registration.
+    string[] rootSubscriptions = ["agents"];
+
+    invariant {
+        assert(maxDataBytes > 0, "messageBus.maxDataBytes must be > 0");
+        assert(maxTopics > 0, "messageBus.maxTopics must be > 0");
+        assert(maxMessagesPerSession >= 0, "messageBus.maxMessagesPerSession must be >= 0");
+        assert(maxMessagesPerTurn >= 0, "messageBus.maxMessagesPerTurn must be >= 0");
+        assert(rootId.length > 0, "messageBus.rootId must not be empty");
+    }
 }
 
 /// AGENTS.md compression treatment under `mode: auto`. `auto` adapts to the
@@ -2227,6 +2263,35 @@ void validateConfig(LlmConfig conf) {
     if (conf.toolLimits.maxArgLength < 1)
         throw new Exception("toolLimits.maxArgLength must be >= 1");
 
+    // The message bus block: numeric caps, root identity and the topics granted at registration.
+    // The struct invariant documents the caps but is inert without an explicit constructor, so the caps are checked here (same style as the toolLimits block above). Topic rules match the tool-facing ones (alphanumeric + underscore, bounded by toolLimits.maxTopicLength).
+    import std.algorithm.searching : any, canFind;
+    import std.ascii : isAlphaNum;
+
+    if (conf.messageBus.maxDataBytes < 1)
+        throw new Exception("messageBus.maxDataBytes must be >= 1");
+    if (conf.messageBus.maxTopics < 1)
+        throw new Exception("messageBus.maxTopics must be >= 1");
+    if (conf.messageBus.maxMessagesPerSession < 0)
+        throw new Exception("messageBus.maxMessagesPerSession must be >= 0 (0 = unlimited)");
+    if (conf.messageBus.maxMessagesPerTurn < 0)
+        throw new Exception("messageBus.maxMessagesPerTurn must be >= 0 (0 = unlimited)");
+    if (conf.messageBus.rootId.length == 0)
+        throw new Exception("messageBus.rootId must not be empty");
+    if (!messageBusRoles.canFind(conf.messageBus.rootRole))
+        throw new Exception(i"messageBus.rootRole '$(conf.messageBus.rootRole)' is not one of $(
+                messageBusRoles)".text);
+    foreach (name; conf.messageBus.rootSubscriptions) {
+        if (name.empty)
+            throw new Exception("messageBus.rootSubscriptions must not contain an empty topic name");
+        if (name.length > conf.toolLimits.maxTopicLength)
+            throw new Exception(i"messageBus.rootSubscriptions: topic '$(name)' is longer than toolLimits.maxTopicLength ($(
+                    conf.toolLimits.maxTopicLength))".text);
+        if (name.any!(c => !c.isAlphaNum && c != '_'))
+            throw new Exception(i"messageBus.rootSubscriptions: topic '$(name)' may only contain alphanumeric characters and underscores [0-9,a-z,A-Z,_]"
+                    .text);
+    }
+
     // An invalid regex aborts startup: the compile check throws here,
     // outside applyConfig's per-member warning path.
     foreach (w; validateCategoryFilter("toolLimits.filesystem", "read",
@@ -2875,10 +2940,8 @@ codeModels:
     assert(conf.toolBroker.neverHideTools == ["taskDone"],
             "shipped example neverHideTools: " ~ conf.toolBroker.neverHideTools.to!string);
 
-    // Groups: the shipped example defines workarea, pipeline, rag (the rag
-    // group exists so the hiddenTags entry below names a defined group and
-    // the example validates silently).
-    assert(conf.toolBroker.groups.length == 3,
+    // Groups: the shipped example defines workarea, pipeline, rag and msgbus (each exists so the hiddenTags entry below names a defined group and the example validates silently).
+    assert(conf.toolBroker.groups.length == 4,
             "shipped example groups: " ~ conf.toolBroker.groups.keys.to!string);
     assert(conf.toolBroker.groups["workarea"] == GroupConfig("Files in the agent workarea: read/write/list/search",
             ["writeFile", "readFile", "editFile", "listDirectory", "grepFiles"]));
@@ -2888,7 +2951,14 @@ codeModels:
         "readRAGSource", "listRAGSources", "loadFileToRAG",
         "loadContentToRAG", "removeTopicFromRAG"
     ]);
-    assert(conf.toolBroker.hiddenTags == ["workarea", "rag"]);
+    assert(conf.toolBroker.groups["msgbus"] == GroupConfig(
+            "Agent-to-agent messaging: send, ask, publish, topics, timers",
+            [
+                "msgbusSend", "msgbusPublish", "msgbusAsk", "msgbusReply",
+                "msgbusCreateTopic", "msgbusUnsubscribe", "msgbusTopics",
+                "msgbusWake", "msgbusPauseAll", "msgbusResumeAll"
+    ]));
+    assert(conf.toolBroker.hiddenTags == ["workarea", "rag", "msgbus"]);
     assert(conf.toolBroker.alwaysOn == ["taskDone", "listToolTags"]);
 
     // Resolution: the model override wins per field - enabled flips to true,
@@ -2920,6 +2990,18 @@ codeModels:
     assert(conf.dragDrop.converters[1].command.canFind("@{llmfun_dst}"),
             "shipped example pdf rule command placeholders");
     assert(resolved.alwaysOn == ["taskDone", "listToolTags"]);
+
+    // The shipped messageBus block: enabled, 16 KiB payloads, 64 topics, no session/turn cap, the root identity and its one granted topic.
+    assert(conf.messageBus.enabled, "shipped example must enable the bus");
+    assert(conf.messageBus.maxDataBytes == 16_384,
+            "shipped example maxDataBytes: " ~ conf.messageBus.maxDataBytes.to!string);
+    assert(conf.messageBus.maxTopics == 64,
+            "shipped example maxTopics: " ~ conf.messageBus.maxTopics.to!string);
+    assert(conf.messageBus.maxMessagesPerSession == 0, "shipped example session cap is unlimited");
+    assert(conf.messageBus.maxMessagesPerTurn == 0, "shipped example turn cap is unlimited");
+    assert(conf.messageBus.rootId == "root", "shipped example root id");
+    assert(conf.messageBus.rootRole == "supervisor", "shipped example root role");
+    assert(conf.messageBus.rootSubscriptions == ["agents"], "shipped example root topics");
 
     // Silent-valid rule: zero warnings for the global block and the model's
     // resolved view (per-model overrides are validated on their resolved view).
@@ -6027,4 +6109,210 @@ mcpServers:
     assert(conf.mcpServers.length == 1, "only the base config entry must remain");
     assert("base_srv" in conf.mcpServers, "the layer-1 mcpServers block must be honoured");
     assert("overlay_srv" !in conf.mcpServers, "the untrusted overlay mcpServers must be stripped");
+}
+
+// The `messageBus` block's rules.
+
+private string messageBusTestYaml(string table) {
+    return "codeModels:\n  - modelName: test\n    display: test42\n    server:\n      url: http://localhost:8080\n"
+        ~ table;
+}
+
+@("a messageBus key parses and leaves the other members at their defaults") unittest {
+    import std.conv : to;
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("msgbus_parse");
+    scope (exit)
+        tmpDir.cleanup;
+    auto tmpFile = buildPath(tmpDir, "test.yaml");
+    File(tmpFile, "w").write(messageBusTestYaml("messageBus:\n  maxTopics: 7\n"));
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)));
+
+    assert(conf.messageBus.maxTopics == 7,
+            "expected maxTopics 7, got " ~ conf.messageBus.maxTopics.to!string);
+    assert(conf.messageBus.maxDataBytes == 16_384,
+            "a partial block must keep maxDataBytes at the default, got "
+            ~ conf.messageBus.maxDataBytes.to!string);
+    assert(conf.messageBus.enabled, "the bus is enabled by default");
+    assert(conf.messageBus.maxMessagesPerSession == 0, "0 = unlimited is the default");
+    assert(conf.messageBus.maxMessagesPerTurn == 0, "0 = unlimited is the default");
+    assert(conf.messageBus.rootId == "root", "got '" ~ conf.messageBus.rootId ~ "'");
+    assert(conf.messageBus.rootRole == "supervisor", "got '" ~ conf.messageBus.rootRole ~ "'");
+    assert(conf.messageBus.rootSubscriptions == ["agents"],
+            "got " ~ conf.messageBus.rootSubscriptions.to!string);
+
+    validateConfig(conf); // the parsed block validates
+}
+
+@("the shipped messageBus defaults validate") unittest {
+    import std.exception : collectException;
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    // codeModels is required by validateConfig, so the one model is the only non-default entry. Everything else (incl. messageBus) is shipped defaults.
+    auto tmpDir = testArea("msgbus_defaults");
+    scope (exit)
+        tmpDir.cleanup;
+    auto tmpFile = buildPath(tmpDir, "test.yaml");
+    File(tmpFile, "w").write(messageBusTestYaml(""));
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)));
+
+    assert(conf.messageBus.enabled, "enabled by default");
+    assert(conf.messageBus.maxDataBytes == 16_384, "16 KiB by default");
+    assert(conf.messageBus.maxTopics == 64, "64 topics by default");
+    assert(conf.messageBus.maxMessagesPerSession == 0, "unlimited by default");
+    assert(conf.messageBus.maxMessagesPerTurn == 0, "unlimited by default");
+    assert(conf.messageBus.rootId == "root", "the root id default");
+    assert(conf.messageBus.rootRole == "supervisor", "the root role default");
+    assert(conf.messageBus.rootSubscriptions == ["agents"], "the root topic default");
+    assert(!collectException(validateConfig(conf)), "the shipped defaults must validate");
+}
+
+@("validateConfig rejects bad messageBus caps, root identity and root topics") unittest {
+    import std.algorithm : canFind;
+    import std.array : array;
+    import std.path : buildPath;
+    import std.range : repeat;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("msgbus_validate");
+    scope (exit)
+        tmpDir.cleanup;
+    auto tmpFile = buildPath(tmpDir, "test.yaml");
+    File(tmpFile, "w").write(messageBusTestYaml(""));
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)));
+
+    // The message a mutation is rejected with, or null when it is accepted.
+    string rejectedWith(void delegate(ref MessageBusConfig) mutate) {
+        auto bad = conf;
+        mutate(bad.messageBus);
+        try {
+            validateConfig(bad);
+        } catch (Exception e) {
+            return e.msg;
+        }
+        return null;
+    }
+
+    // The numeric caps: the struct invariant documents them but never runs (a struct invariant needs an explicit constructor), so validateConfig is the only place a bad cap is caught.
+    auto zeroData = rejectedWith((ref MessageBusConfig m) { m.maxDataBytes = 0; });
+    assert(zeroData !is null, "maxDataBytes 0 must be rejected");
+    assert(zeroData.canFind("messageBus.maxDataBytes"), "unexpected message: " ~ zeroData);
+
+    auto negativeData = rejectedWith((ref MessageBusConfig m) {
+        m.maxDataBytes = -5;
+    });
+    assert(negativeData !is null, "a negative maxDataBytes must be rejected");
+    assert(negativeData.canFind("messageBus.maxDataBytes"), "unexpected message: " ~ negativeData);
+
+    auto zeroTopics = rejectedWith((ref MessageBusConfig m) { m.maxTopics = 0; });
+    assert(zeroTopics !is null, "maxTopics 0 must be rejected");
+    assert(zeroTopics.canFind("messageBus.maxTopics"), "unexpected message: " ~ zeroTopics);
+
+    auto negativeSession = rejectedWith((ref MessageBusConfig m) {
+        m.maxMessagesPerSession = -1;
+    });
+    assert(negativeSession !is null, "a negative maxMessagesPerSession must be rejected");
+    assert(negativeSession.canFind("messageBus.maxMessagesPerSession"),
+            "unexpected message: " ~ negativeSession);
+
+    auto negativeTurn = rejectedWith((ref MessageBusConfig m) {
+        m.maxMessagesPerTurn = -2;
+    });
+    assert(negativeTurn !is null, "a negative maxMessagesPerTurn must be rejected");
+    assert(negativeTurn.canFind("messageBus.maxMessagesPerTurn"),
+            "unexpected message: " ~ negativeTurn);
+
+    // A bad cap in the file is accepted by the parser (the key exists and is an integer) and rejected by the validator, which names the key.
+    File(tmpFile, "w").write(messageBusTestYaml("messageBus:\n  maxTopics: 0\n"));
+    auto parsedBadCap = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)));
+    assert(parsedBadCap.messageBus.maxTopics == 0, "the parser applies the value it was given");
+    try {
+        validateConfig(parsedBadCap);
+        assert(false, "maxTopics: 0 parsed from YAML must be rejected");
+    } catch (Exception e) {
+        assert(e.msg.canFind("messageBus.maxTopics"), "unexpected message: " ~ e.msg);
+    }
+
+    auto emptyRoot = rejectedWith((ref MessageBusConfig m) { m.rootId = ""; });
+    assert(emptyRoot !is null, "an empty rootId must be rejected");
+    assert(emptyRoot.canFind("messageBus.rootId"), "unexpected message: " ~ emptyRoot);
+
+    auto unknownRole = rejectedWith((ref MessageBusConfig m) {
+        m.rootRole = "boss";
+    });
+    assert(unknownRole !is null, "an unknown rootRole must be rejected");
+    assert(unknownRole.canFind("messageBus.rootRole"), "unexpected message: " ~ unknownRole);
+    assert(unknownRole.canFind("boss"), "the message must name the role: " ~ unknownRole);
+    static foreach (role; messageBusRoles)
+        assert(unknownRole.canFind(role), "the message lists '" ~ role ~ "': " ~ unknownRole);
+
+    auto dashTopic = rejectedWith((ref MessageBusConfig m) {
+        m.rootSubscriptions = ["bad-topic"];
+    });
+    assert(dashTopic !is null, "a topic with a '-' must be rejected");
+    assert(dashTopic.canFind("messageBus.rootSubscriptions"), "unexpected message: " ~ dashTopic);
+
+    auto emptyTopic = rejectedWith((ref MessageBusConfig m) {
+        m.rootSubscriptions = [""];
+    });
+    assert(emptyTopic !is null, "an empty topic name must be rejected");
+    assert(emptyTopic.canFind("messageBus.rootSubscriptions"), "unexpected message: " ~ emptyTopic);
+
+    const tooLongTopic = 'a'.repeat(conf.toolLimits.maxTopicLength + 1).array.idup;
+    auto longTopic = rejectedWith((ref MessageBusConfig m) {
+        m.rootSubscriptions = [tooLongTopic];
+    });
+    assert(longTopic !is null, "a topic longer than toolLimits.maxTopicLength must be rejected");
+    assert(longTopic.canFind("messageBus.rootSubscriptions"), "unexpected message: " ~ longTopic);
+    assert(longTopic.canFind("toolLimits.maxTopicLength"), "unexpected message: " ~ longTopic);
+
+    // The unmutated block passes: the rejections above are the mutations' doing.
+    assert(rejectedWith((ref MessageBusConfig) {}) is null, "the defaults must validate");
+}
+
+@("an unknown key inside messageBus warns and names the key") unittest {
+    import std.algorithm : canFind;
+    import std.conv : to;
+    import std.path : buildPath;
+    import std.stdio : File;
+
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("msgbus_unknown");
+    scope (exit)
+        tmpDir.cleanup;
+    auto tmpFile = buildPath(tmpDir, "test.yaml");
+    File(tmpFile, "w").write(messageBusTestYaml("messageBus:\n  maxTopics: 7\n  bogus: 1\n"));
+
+    // Explicit collector instead of a sharedLog swap (AGENTS.md Testing rule).
+    string[] warnings;
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(Path(tmpFile)),
+            (logger.LogLevel lvl, string msg) { warnings ~= msg; });
+    assert(conf.messageBus.maxTopics == 7, "the known key still parsed");
+    assert(warnings.canFind!(w => w.canFind("MessageBusConfig.bogus")), warnings.to!string);
+}
+
+@("messageBusRoles lists exactly the BusRole member names") unittest {
+    import std.algorithm : canFind;
+    import std.traits : EnumMembers;
+
+    import llm.msgbus.types : BusRole, toName;
+
+    assert(messageBusRoles.length == [EnumMembers!BusRole].length,
+            "the config role list and BusRole must have the same length: "
+            ~ messageBusRoles.to!string);
+    // The rendered name is the contract: `rootRole` names a role and `enumFromName` decodes by `toName`, so the list must hold the wire spelling, not the D identifier.
+    static foreach (role; EnumMembers!BusRole)
+        assert(messageBusRoles.canFind(role.toName),
+                "BusRole." ~ role.stringof ~ " (wire name '" ~ role.toName
+                ~ "') is missing from messageBusRoles");
 }
