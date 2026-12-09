@@ -52,6 +52,53 @@ unittest {
     assert(agent.chat.getReasoningTrace().length == 0, "harness nudges are not trace");
 }
 
+@(
+        "injectPendingRequests appends the bus's rendered block as one system message and books its tokens")
+unittest {
+    import std.algorithm : canFind;
+    import std.file : write;
+    import std.json : JSONType;
+
+    import llm.chat : Role, ToolMessage, ToolResponse, VisionMessage;
+    import llm.common.config : ApproxTokenSize;
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("agent_pending_injection");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    agent.setSystemPrompt("sys");
+    agent.addUserQuery("please summarise");
+
+    const before = agent.chat.length;
+    const startContext = agent.stat().startContext;
+
+    // The bus's answer to the post-compression `describePending` query, verbatim.
+    const block = "[SYSTEM MESSAGE - NOT USER INPUT]\n" ~ "You are waiting for replies to 1 request:\n"
+        ~ "- request id=7 from w-1 (worker): {\"task\":\"summarise\"}";
+    agent.injectPendingRequests(block);
+
+    assert(agent.chat.length == before + 1, "the block is one appended message");
+    bool appended;
+    agent.chat.getMessages[$ - 1].match!((Message m) {
+        appended = m.role == Role.user && (m.saveData.type != JSONType.object
+            || ("user" in m.saveData) is null)
+            && m.content.canFind("[SYSTEM MESSAGE - NOT USER INPUT]");
+    }, (ToolMessage _) {}, (ToolResponse _) {}, (VisionMessage _) {});
+    assert(appended, "the block lands as a system message, not a user query");
+    assert(agent.stat().startContext == startContext + block.length / ApproxTokenSize,
+            "the injection books the block's tokens like the other harness messages");
+
+    // An empty rendering (nothing open) adds nothing.
+    agent.injectPendingRequests("");
+    assert(agent.chat.length == before + 1, "an empty summary adds no message");
+}
+
 // Fail-fast: a configured nudge file that is missing fails the AGENT
 // CONSTRUCTION with the same "Prompt file not found" error a missing AGENT.md
 // produces - before any request is wasted. The override names a file that
@@ -3046,4 +3093,431 @@ unittest {
 
     auto agent = new Agent("actor-rag", llmConf, null, null, access, llmConf.toolFilter.to());
     assert(agent.toolContext.getRagAccess() is access);
+}
+
+version (unittest) {
+    import std.json : JSONValue;
+
+    import llm.chat : ToolMessage, ToolResponse;
+    import llm.tool_call : Context, ExecuteFuncResult, ParamDescription, ToolOutcome;
+
+    /// The batch fixture's parameters, so the registered schema is the real one.
+    private struct BatchFixtureParams {
+        @ParamDescription("the id to answer later with; 0 answers inline")
+        long callId;
+        @ParamDescription("the inline answer")
+        string msg;
+    }
+
+    /// Registers a tool that answers inline, or goes pending with the call id the caller asked for. The id comes from the call's arguments because the production source of ids is the port, which is bound outside the agent - here the test is the one that later answers.
+    /// Registry names are global and append-only, so every test takes its own.
+    private void registerBatchFixture(string name) {
+        import llm.tool_call : RegFunction, addFunction, toParams;
+        import llm.utility : toSnakeCase;
+
+        static ExecuteFuncResult answerLater(Context ctx, JSONValue args) {
+            const id = args["callId"].integer;
+            return id == 0 ? ExecuteFuncResult(args["msg"].str, true) : ExecuteFuncResult("",
+                    true, ToolOutcome.pending, cast(ulong) id);
+        }
+
+        addFunction(RegFunction(name: name, nameSnakeCase: toSnakeCase(name), desc: "batch fixture tool",
+                params: toParams!BatchFixtureParams, callback: &answerLater));
+    }
+
+    /// Registers a tool that always goes pending **without** a call id - the only way into the unanswerable-call backstop (`unanswerableToolCall`).
+    private void registerNoIdFixture(string name) {
+        import llm.tool_call : RegFunction, addFunction;
+        import llm.utility : toSnakeCase;
+
+        static ExecuteFuncResult answerWithNoId(Context ctx, JSONValue args) {
+            return ExecuteFuncResult("", true, ToolOutcome.pending, 0);
+        }
+
+        addFunction(RegFunction(name: name, nameSnakeCase: toSnakeCase(name), desc: "goes pending without a call id",
+                params: [], callback: &answerWithNoId));
+    }
+
+    /// One written pair as it landed in the chat.
+    private struct WrittenPair {
+        string callId;
+        string toolName;
+        string answer;
+        bool success;
+    }
+
+    /// The chat's pairs in write order. Asserts the invariant the deferred write exists for: every ToolMessage is immediately followed by the ToolResponse that answers the very call it carries.
+    private WrittenPair[] writtenPairs(Agent agent) {
+        WrittenPair[] pairs;
+        auto messages = agent.chat.getMessages;
+        for (size_t i = 0; i < messages.length;) {
+            string callId;
+            const isCall = messages[i].match!((ToolMessage m) {
+                callId = m.toolCalls[0]["id"].str;
+                return true;
+            }, (_) => false);
+            if (!isCall) {
+                i++;
+                continue;
+            }
+            assert(i + 1 < messages.length,
+                    "a tool call may only appear together with its response");
+            const answered = messages[i + 1].match!((ToolResponse r) {
+                assert(r.toolCallId == callId,
+                    "the response must answer the call it is written with");
+                pairs ~= WrittenPair(r.toolCallId, r.toolName, r.content, r.success);
+                return true;
+            }, (_) => false);
+            assert(answered, "a tool call may only appear together with its response");
+            i += 2;
+        }
+        return pairs;
+    }
+}
+
+@("async batch: a batch of three whose middle call goes pending writes nothing until the answer lands, then appends all three pairs once, in call order, each pairing its own toolCallId")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_mixed");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_mixed_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "call-a", name: "agent_batch_mixed_fixture",
+            arguments: `{"callId": 0, "msg": "answered inline"}`);
+    calls[1] = StreamResponse.ToolCall(id: "call-b", name: "agent_batch_mixed_fixture",
+            arguments: `{"callId": 7, "msg": ""}`);
+    calls[2] = StreamResponse.ToolCall(id: "call-c", name: "agent_batch_mixed_fixture",
+            arguments: `{"callId": 0, "msg": "answered inline too"}`);
+
+    agent.handleToolCalls("planning", calls);
+    assert(agent.chat.getMessages.length == 0,
+            "nothing reaches the transcript while one slot is still empty");
+    assert(!agent.batchComplete(), "a batch with an empty slot is not complete");
+
+    assert(agent.addToolResult(7, ExecuteFuncResult("the later answer", true)),
+            "the answer that fills the last slot reports that it completed the batch");
+    assert(agent.batchComplete(), "the answer that fills the last slot completes the batch");
+
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 3, "three calls, three pairs");
+    assert(pairs[0].callId == "call-a" && pairs[0].answer == "answered inline" && pairs[0].success);
+    assert(pairs[1].callId == "call-b" && pairs[1].answer == "the later answer" && pairs[1].success);
+    assert(pairs[2].callId == "call-c" && pairs[2].answer == "answered inline too"
+            && pairs[2].success);
+    assert(agent.chat.getMessages.length == 6, "every pair is written exactly once");
+
+    // A second answer for a call that is already resolved fills nothing, and says so: a stale delivery must not be able to resume a turn that is not suspended.
+    assert(!agent.addToolResult(7, ExecuteFuncResult("a second answer",
+            true)), "an already-resolved call reports that it completed nothing");
+    assert(agent.chat.getMessages.length == 6);
+    assert(writtenPairs(agent)[1].answer == "the later answer");
+}
+
+@("async batch: two pending answers delivered 2-then-1 produce the same transcript as 1-then-2")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_order");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_order_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+
+    // The same two-call batch on two agents: only the arrival order differs.
+    Agent dispatchBatch() {
+        auto agent = new Agent("integration", llmConf, null, null);
+        StreamResponse.ToolCall[long] calls;
+        calls[0] = StreamResponse.ToolCall(id: "first", name: "agent_batch_order_fixture",
+                arguments: `{"callId": 1, "msg": ""}`);
+        calls[1] = StreamResponse.ToolCall(id: "second", name: "agent_batch_order_fixture",
+                arguments: `{"callId": 2, "msg": ""}`);
+        agent.handleToolCalls(null, calls);
+        return agent;
+    }
+
+    auto inOrder = dispatchBatch();
+    inOrder.addToolResult(1, ExecuteFuncResult("the first answer", true));
+    inOrder.addToolResult(2, ExecuteFuncResult("the second answer", false));
+
+    auto reversed = dispatchBatch();
+    reversed.addToolResult(2, ExecuteFuncResult("the second answer", false));
+    assert(reversed.chat.getMessages.length == 0,
+            "the first answer to arrive writes nothing: its slot is not the last empty one");
+    reversed.addToolResult(1, ExecuteFuncResult("the first answer", true));
+
+    assert(inOrder.chat.getMessages.length == 4);
+    assert(writtenPairs(reversed) == writtenPairs(inOrder),
+            "arrival order must not reach the transcript - call order does");
+}
+
+@(
+        "async batch: a batch with no pending call completes inline, exactly as it did before async results existed")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_sync");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_sync_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "call-1", name: "agent_batch_sync_fixture",
+            arguments: `{"callId": 0, "msg": "the first answer"}`);
+    calls[1] = StreamResponse.ToolCall(id: "call-2", name: "agent_batch_sync_fixture",
+            arguments: `{"callId": 0, "msg": "the second answer"}`);
+
+    agent.handleToolCalls(null, calls);
+    assert(agent.batchComplete(), "an all-inline batch is complete when the dispatch returns");
+
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 2);
+    assert(pairs[0].callId == "call-1" && pairs[0].answer == "the first answer" && pairs[0].success);
+    assert(pairs[1].callId == "call-2" && pairs[1].answer == "the second answer" && pairs[1]
+            .success);
+    assert(agent.chat.getMessages.length == 4, "no answer is deferred, so none arrives later");
+}
+
+@("async batch: abortPending resolves only the still-waiting slots with the synthetic failure, completes the batch once, and a late answer writes nothing")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_abort");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_abort_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "call-a", name: "agent_batch_abort_fixture",
+            arguments: `{"callId": 0, "msg": "answered inline"}`);
+    calls[1] = StreamResponse.ToolCall(id: "call-b", name: "agent_batch_abort_fixture",
+            arguments: `{"callId": 11, "msg": ""}`);
+    calls[2] = StreamResponse.ToolCall(id: "call-c", name: "agent_batch_abort_fixture",
+            arguments: `{"callId": 12, "msg": ""}`);
+
+    agent.handleToolCalls(null, calls);
+    assert(!agent.addToolResult(11, ExecuteFuncResult("the real answer",
+            true)), "an answer that leaves a slot empty completes nothing");
+    assert(agent.chat.getMessages.length == 0, "one slot is still empty");
+
+    assert(agent.abortPending("stop"), "the abort writes the batch, so it reports completion");
+    assert(agent.batchComplete(), "an abort completes the batch");
+
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 3);
+    assert(pairs[0].answer == "answered inline" && pairs[0].success);
+    assert(pairs[1].answer == "the real answer" && pairs[1].success,
+            "an answered slot keeps its answer; abort only fills the empty ones");
+    assert(pairs[2].answer == neverFinishedToolCall && !pairs[2].success,
+            "the abandoned slot resolves to the fixed synthetic failure");
+    assert(agent.chat.getMessages.length == 6);
+
+    // Exactly once: a second abort and a late answer both write nothing and both report that they completed nothing.
+    assert(!agent.abortPending("stop again"));
+    assert(!agent.addToolResult(12, ExecuteFuncResult("too late", true)));
+    assert(agent.chat.getMessages.length == 6);
+    assert(writtenPairs(agent)[2].answer == neverFinishedToolCall);
+}
+
+@("async batch: call ids are monotonic for the agent's lifetime - never reused - and a result carrying an id from the previous batch is dropped")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_ids");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_ids_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    auto first = agent.nextCallId();
+    auto second = agent.nextCallId();
+    assert(first != 0 && second > first, "the counter only ever moves forward");
+
+    StreamResponse.ToolCall[long] firstBatch;
+    firstBatch[0] = StreamResponse.ToolCall(id: "batch-1", name: "agent_batch_ids_fixture",
+            arguments: `{"callId": 101, "msg": ""}`);
+    agent.handleToolCalls(null, firstBatch);
+    assert(agent.nextCallId() > second, "a batch does not reset the counter");
+    agent.addToolResult(101, ExecuteFuncResult("the first batch's answer", true));
+    assert(agent.chat.getMessages.length == 2);
+
+    StreamResponse.ToolCall[long] secondBatch;
+    secondBatch[0] = StreamResponse.ToolCall(id: "batch-2", name: "agent_batch_ids_fixture",
+            arguments: `{"callId": 202, "msg": ""}`);
+    agent.handleToolCalls(null, secondBatch);
+    assert(agent.chat.getMessages.length == 2, "the second batch writes nothing yet");
+
+    agent.addToolResult(101, ExecuteFuncResult("a stale answer", true));
+    assert(agent.chat.getMessages.length == 2,
+            "an id from the previous batch fills nothing in the batch in flight");
+    assert(!agent.batchComplete());
+
+    agent.addToolResult(202, ExecuteFuncResult("the second batch's answer", true));
+    assert(agent.chat.getMessages.length == 4);
+    assert(writtenPairs(agent)[1].answer == "the second batch's answer");
+}
+
+@(
+        "async batch: the id the port allocates from the agent's counter is the key the answer arrives on")
+unittest {
+    import std.conv : to;
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_counter");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_counter_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    // What the port does: allocate the id first, hand it to the tool, and let the tool's `pending` result carry it. If the counter and the table could drift apart, this answer would land nowhere.
+    auto promised = agent.nextCallId();
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "counter-call", name: "agent_batch_counter_fixture",
+            arguments: `{"callId": ` ~ promised.to!string ~ `, "msg": ""}`);
+
+    agent.handleToolCalls(null, calls);
+    assert(!agent.batchComplete(), "the call waits on the id the counter handed out");
+
+    assert(agent.addToolResult(promised, ExecuteFuncResult("answered through the counter",
+            true)), "the answer on that id completes the batch");
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 1 && pairs[0].callId == "counter-call");
+    assert(pairs[0].answer == "answered through the counter");
+}
+
+@(
+        "async batch: a call whose arguments cannot be parsed writes no pair and does not hold the batch open")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_broken");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_broken_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    // Truncated JSON: `parseJSON` throws at the dispatch site, which is the one reachable producer of a `skipped` slot (the tool is then never called).
+    calls[0] = StreamResponse.ToolCall(id: "broken", name: "agent_batch_broken_fixture",
+            arguments: `{"callId": `);
+    calls[1] = StreamResponse.ToolCall(id: "good", name: "agent_batch_broken_fixture",
+            arguments: `{"callId": 5, "msg": ""}`);
+
+    agent.handleToolCalls(null, calls);
+    assert(agent.chat.getMessages.length == 0, "the good call is still waiting");
+    assert(!agent.batchComplete(), "the broken slot is not an answer either");
+
+    assert(agent.addToolResult(5, ExecuteFuncResult("the answer", true)),
+            "the broken slot must not hold the batch open - the only real answer completes it");
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 1, "the call that could not be dispatched has no result to write");
+    assert(pairs[0].callId == "good" && pairs[0].answer == "the answer");
+}
+
+@(
+        "async batch: a tool that goes pending without a call id resolves to the refusal instead of an unreachable wait")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_no_id");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerNoIdFixture("agent_batch_no_id_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "no-id", name: "agent_batch_no_id_fixture",
+            arguments: "{}");
+
+    agent.handleToolCalls(null, calls);
+    assert(agent.batchComplete(), "an unanswerable pending call is refused, never left waiting");
+
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 1 && pairs[0].callId == "no-id");
+    assert(pairs[0].answer == unanswerableToolCall, pairs[0].answer);
+    assert(!pairs[0].success, "the model must not believe the call succeeded");
+}
+
+@(
+        "async batch: discardBatch forgets the batch in flight without writing, and the next turn opens its own")
+unittest {
+    import std.file : write;
+
+    auto tmpDir = testArea("agent_batch_discard");
+    scope (exit)
+        tmpDir.cleanup;
+    write(tmpDir ~ "SUMMARY.md", "Summarize text.");
+    writeDefaultNudgeFiles(tmpDir);
+
+    registerBatchFixture("agent_batch_discard_fixture");
+
+    auto llmConf = makeAgentTestConfig(tmpDir);
+    auto agent = new Agent("integration", llmConf, null, null);
+
+    StreamResponse.ToolCall[long] calls;
+    calls[0] = StreamResponse.ToolCall(id: "old-turn", name: "agent_batch_discard_fixture",
+            arguments: `{"callId": 5, "msg": ""}`);
+    agent.handleToolCalls(null, calls);
+    assert(!agent.batchComplete(), "the call is waiting");
+
+    // A session switch reloads history on the same Chat: the pairs of the old transcript must not land in the one that replaced it.
+    agent.discardBatch();
+    assert(!agent.batchComplete(), "a discarded batch is gone, not complete");
+    assert(!agent.addToolResult(5, ExecuteFuncResult("too late", true)),
+            "an answer for the discarded batch lands nowhere");
+    assert(agent.chat.getMessages.length == 0);
+
+    // The next turn opens its own batch: a leftover `collecting` phase would trip expectBatch's invariant instead.
+    StreamResponse.ToolCall[long] next;
+    next[0] = StreamResponse.ToolCall(id: "new-turn", name: "agent_batch_discard_fixture",
+            arguments: `{"callId": 0, "msg": "a fresh answer"}`);
+    agent.handleToolCalls(null, next);
+
+    auto pairs = writtenPairs(agent);
+    assert(pairs.length == 1 && pairs[0].callId == "new-turn");
+    assert(pairs[0].answer == "a fresh answer");
 }

@@ -97,6 +97,12 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 - Read-only string arrays: `string[]` internally, `const(string)[]` for no-rewrite; never `const(string[])`.
 - By-value array parameters share the caller's buffer: element changes mutate the caller's array; rebinding and `~=` do not.
 
+### Loops and ranges
+
+- **Prefer a range filter over `foreach` + inner `if`** when the `if` only decides whether the body runs: `foreach (x; xs.filter!(x => test(x))) use(x);`, not `foreach (x; xs) if (test(x)) use(x);`.
+- A count of matching elements is `xs.filter!(x => test(x)).count`, not a manual accumulator.
+- Keep `foreach` + `if` when the `if` binds a value the body uses (`if (auto record = key in map)`) or returns with a computed detail; `filter` cannot carry that value or short-circuit.
+
 ### Formatting
 
 - K&R brace style (opening brace on the same line).
@@ -205,6 +211,10 @@ The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.
 - A tool in no group is always on. Hidden group members become visible when the model activates the group via `list_tool_tags`; activation is sticky and pruned at compression points. `tool_search` discovers tools by keyword.
 - `tool_call/io/` is the file-tool package (`read_file`, `write_file`, `edit_file`, `grep_files`, ...). Docs: `doc/tool_broker.md`.
 
+### Message bus
+
+Agent-to-agent messaging: `source/llm/msgbus/` (lock-free body `core.d`, actor `actor.d`, ten tools in `tools.d`). Delivery is `dynSend(endpoint, "busDeliver", batch)` through a `DeliverySink`; the endpoint **is** the agent actor, which is registered unattached and attaches once. The ten tools are hidden from any agent whose tool context holds no `MsgbusPort` (a `ReFilter` exclusion, not `toolBroker.hiddenTags`). Docs: `doc/msgbus.md`.
+
 ### Memory tiers
 
 - Memories are Markdown files in every configured `memoryArea` dir, under the subdirs `short/`, `long/`, `archive/`. Writes always land in `short/` (rewriting an existing `long/` memory requires including its stored content). `get_memory_topics` lists `short/` only; `long/` is RAG-indexed; `archive/` is unreachable.
@@ -280,6 +290,7 @@ Not: `@("validateConfig calls checkNudges first")` or `@("parses the value throu
 - `doc/database.md` - database schema and RAG details
 - `doc/rag_design.md`, `doc/rag_design2.md` - RAG design
 - `doc/tool_broker.md` - tool broker and tool groups
+- `doc/msgbus.md` - message bus: boundary, structure, tools, errors, pause
 - `doc/sessions.md` - chat session storage and agent integration
 - `doc/dialogue_search.md`, `doc/reasoning_search.md` - dialogue and reasoning indexes
 - `doc/compression.md` - context compression

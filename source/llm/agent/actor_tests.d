@@ -33,6 +33,8 @@ version (unittest) {
     import llm.skill : SkillManager, makeSkillManager;
     import llm.summary_agent : SummaryAgent;
     import llm.test_util : TestEmbedder, testArea;
+    import llm.tool_call : ParamDescription;
+    import llm.tool_call.async_port : MsgbusControl;
     import llm.tui : PipelineLaneCommands;
     import llm.tui.view_receiver : PipelineLaneAcknowledgments;
     import llm.types : IStreamCallback, ProcessResult;
@@ -69,6 +71,20 @@ version (unittest) {
         string marker;
         AgentActorStatus status;
         size_t processCount;
+    }
+
+    /// One read of the agent's batch and transcript, taken on the actor thread.
+    private struct ControlledBatchState {
+        string marker;
+        AgentActorStatus status;
+        size_t processCount;
+        size_t messageCount;
+        size_t toolMessages;
+        size_t toolResponses;
+        int recoveryStrikes;
+        string[] answers;
+        bool open;
+        bool complete;
     }
 
     private void sendTest(T)(WeakAddress target, string method, T message) nothrow {
@@ -293,7 +309,19 @@ version (unittest) {
     }
 
     private final class ControlledActorAgent : Agent {
+        /// One queued batch dispatch: the process ordinal it belongs to, and the single call it dispatches.
+        /// The call goes pending with `callId`, which the test provides because the production source of ids is the port.
+        struct PendingDispatch {
+            size_t ordinal;
+            string toolName;
+            string toolCallId;
+            ulong callId;
+            bool finish;
+            bool dispatched;
+        }
+
         ProcessResult[] canned;
+        PendingDispatch[] dispatches;
         RunGate runGate;
         WeakAddress supervisor;
         ControlTrace trace;
@@ -326,6 +354,10 @@ version (unittest) {
                     completeOnNextProcess = false;
                     taskDone_ = true;
                 }
+                foreach (ref dispatch; dispatches) {
+                    if (dispatch.ordinal == ordinal && !dispatch.dispatched)
+                        dispatchPendingBatch(dispatch);
+                }
                 if (recordResultChat) {
                     import std.conv : text;
 
@@ -337,6 +369,23 @@ version (unittest) {
             } catch (Exception e) {
                 assert(false, e.msg);
             }
+        }
+
+        // Dispatches one call through the production path, so the batch a scenario suspends on is the batch the agent really builds.
+        // `finish` is the completion tool's effect: the task is done while the batch is still open.
+        private void dispatchPendingBatch(ref PendingDispatch dispatch) {
+            import std.conv : to;
+
+            StreamResponse.ToolCall[long] calls;
+            calls[0] = StreamResponse.ToolCall(id: dispatch.toolCallId, name: dispatch.toolName,
+                    arguments: `{"callId":` ~ dispatch.callId.to!string ~ `}`);
+            if (dispatch.finish) {
+                taskDone_ = true;
+                taskDoneMessage_ = "the fixture finished";
+            }
+            handleToolCalls(null, calls);
+            dispatch.dispatched = true;
+            assert(hasOpenBatch(), "a queued fixture batch has to leave the turn suspended");
         }
 
         override SummaryAgent.CompressResult compress(double threshold = 0.9,
@@ -434,6 +483,31 @@ version (unittest) {
         }
     }
 
+    /// The participant-side bus control handle the fixture agent is given: records the pause acks the actor sends through `msgbusControl().pauseAck(sweepId)`.
+    private final class RecordingMsgbusControl : MsgbusControl {
+        ulong[] acks;
+        size_t summaries;
+        size_t counterAsks;
+
+        override void attach(WeakAddress endpoint) @safe {
+        }
+
+        override void pauseAck(ulong sweepId) @safe {
+            acks ~= sweepId;
+        }
+
+        override void clear() @safe {
+        }
+
+        override void requestPendingSummary(string sessionId) @safe {
+            ++summaries;
+        }
+
+        override void requestCounters() @safe {
+            ++counterAsks;
+        }
+    }
+
     private final class ControlledLocalResources : StandardAgentLocalResources {
         string failureMode;
         size_t remainingAssignedLoadFailures;
@@ -528,6 +602,7 @@ version (unittest) {
         MetricMonitor mainMonitor;
         RunGate continuationGate;
         ControlledCancellation cancellation;
+        RecordingMsgbusControl msgbusControl;
 
         this(System* sys, RagAccessFactory ragFactory, ConstructionLog log, WeakAddress supervisor,
                 AbsolutePath area, bool includeIndices = false, bool failConstruction = false) {
@@ -579,6 +654,8 @@ version (unittest) {
             log.record("prompt");
             agent.setSystemPrompt(conf.getPrompt(skillManager: skills,
                     promptName: conf.agentPrompt, addSkills: true));
+            msgbusControl = new RecordingMsgbusControl;
+            agent.toolContext().setMsgbusControl(msgbusControl);
 
             DialogueIndex dialogue;
             ReasoningIndex reasoning;
@@ -613,6 +690,12 @@ version (unittest) {
                 presentation.progress();
             }, cancellation, dialogue, reasoning, presentation);
             return controlledResources;
+        }
+    }
+
+    /// A callee whose death is the trigger: one message method keeps it alive until the exit arrives.
+    private final class DeathProbe {
+        void ping() {
         }
     }
 
@@ -709,6 +792,7 @@ version (unittest) {
         size_t statsPublicationCount;
         AgentStats lastStats;
         bool stopTriggered;
+        ulong[] msgbusAcks;
     }
 
     private struct ControlledToolSnapshot {
@@ -858,6 +942,41 @@ version (unittest) {
             observedFactory.controlledAgent.completeOnNextProcess = true;
         }
 
+        /// Queues a one-call batch for `ordinal`: the call goes pending with `callId`, and `finish` makes the call complete the task first.
+        void queuePendingBatch(size_t ordinal, string toolName, string toolCallId,
+                ulong callId, bool finish) {
+            auto agent = observedFactory.controlledAgent;
+            agent.dispatches ~= ControlledActorAgent.PendingDispatch(ordinal,
+                    toolName, toolCallId, callId, finish);
+        }
+
+        /// Latches the stop flag without ending the turn - what the shell's interrupt does while a shutdown is being prepared.
+        void latchStop() {
+            requestStop();
+        }
+
+        /// Reports the batch state and the transcript as they are now.
+        void reportBatchState(string marker) {
+            import std.sumtype : match;
+
+            auto agent = observedFactory.controlledAgent;
+            ControlledBatchState state;
+            state.marker = marker;
+            state.status = statusSnapshot();
+            state.processCount = observedRunGate is null ? 0 : observedRunGate.count();
+            state.open = agent.hasOpenBatch();
+            state.complete = agent.batchComplete();
+            state.recoveryStrikes = agent.continueStrikes;
+            state.messageCount = agent.chat.getMessages.length;
+            foreach (message; agent.chat.getMessages) {
+                message.match!((ToolMessage tool) { ++state.toolMessages; }, (ToolResponse response) {
+                    ++state.toolResponses;
+                    state.answers ~= response.content;
+                }, (_) {});
+            }
+            sendTest(observer, "controlledBatchState", state);
+        }
+
         void seedHistory(string query) {
             observedFactory.controlledResources.appendQuery(query);
         }
@@ -945,6 +1064,8 @@ version (unittest) {
             state.statsPublicationCount = statsPublicationCount;
             state.lastStats = lastStats;
             state.stopTriggered = stopRequested();
+            state.msgbusAcks = observedFactory.msgbusControl is null
+                ? null : observedFactory.msgbusControl.acks.dup;
             sendTest(observer, "controlledControlState", state);
         }
     }
@@ -997,6 +1118,28 @@ version (unittest) {
         resources.runGate = gate;
         return sys.spawn!ControlledAgentActor(resources, sessions,
                 makeBootstrap(agentId), supervisor, false, null, telemetry);
+    }
+
+    /// The pending-batch fixture's parameters, so the registered schema is real.
+    private struct PendingBatchParams {
+        @ParamDescription("the id to answer later with")
+        long callId;
+    }
+
+    /// Registers a tool that goes pending with the call id the caller asked for - the id comes from the call's arguments because the production source of ids is the port, which is bound outside the agent.
+    /// Registry names are global and append-only, so every scenario takes its own.
+    private void registerPendingBatchFixture(string name) {
+        import llm.tool_call : Context, ExecuteFuncResult, RegFunction,
+            ToolOutcome, addFunction, toParams;
+        import llm.utility : toSnakeCase;
+
+        static ExecuteFuncResult answerLater(Context ctx, JSONValue args) {
+            return ExecuteFuncResult("", true, ToolOutcome.pending,
+                    cast(ulong) args["callId"].integer);
+        }
+
+        addFunction(RegFunction(name: name, nameSnakeCase: toSnakeCase(name), desc: "pending batch fixture tool",
+                params: toParams!PendingBatchParams, callback: &answerLater));
     }
 
     private bool awaitValue(T)(ref ScopedActor supervisor, out T value,
@@ -1631,6 +1774,202 @@ version (unittest) {
         .map!(message => message["content"].str)
         .array;
     assert(users == ["first", "next"], "busy commands mutated input or restart state");
+}
+
+@(
+        "a pause interrupts the in-flight run through the stop path, acks once and holds the session until the resume")
+@system unittest {
+    import std.conv : to;
+
+    auto area = testArea("agent_actor_turn_pause");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "turn-pause", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    dynSend(address, "armSchedulePause", 2UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 2);
+
+    dynSend(address, "queueResult", ProcessResult.Status.retryLater);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    assert(step.status == ProcessResult.Status.retryLater);
+    ControlledSchedulePaused schedule;
+    assert(awaitValue(supervisor, schedule));
+    assert(schedule.ordinal == 2 && schedule.status.activeRunId == "run-1");
+    assert(!schedule.stopTriggered);
+
+    // The pause arrives while the continuation is held in flight, and a new query queues behind it: the hold has to refuse that turn too.
+    dynSend(address, "pauseTurn", PauseTurn("msgbus-pause-2", 2));
+    dynSend(address, "startTurn", StartTurn("paused-start", "paused-run", "second"));
+    resources.continuationGate.releaseFirst();
+
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("msgbus-pause-2", CommandResultKind.accepted),
+            "a running pause is accepted: " ~ command.to!string);
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "paused-start" && command.kind == CommandResultKind.rejected,
+            "no run starts while the pause hold is set: " ~ command.to!string);
+
+    assert(awaitValue(supervisor, step));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped, "pause");
+    assert(!terminal.resumeAllowed, "a run stopped by a pause is not resumable through ResumeTurn");
+
+    dynSend(address, "reportControlState", "paused");
+    ControlledControlState controlState;
+    assert(awaitValue(supervisor, controlState) && controlState.marker == "paused");
+    assert(controlState.stopTriggered, "the pause took the same stop path as StopTurn");
+    assert(controlState.status.state == AgentLifecycleState.waiting);
+    assert(controlState.status.activeRunId.length == 0, "the stopped run is closed");
+    assert(controlState.status.resumeAllowed == false, "and is not resumable");
+    assert(controlState.msgbusAcks == [2UL],
+            "the sweep is acked once, when the run has actually stopped");
+
+    // The lift: a resume clears the hold and starts no turn by itself.
+    dynSend(address, "resumeFromPause");
+    dynSend(address, "reportStatus", "after-resume");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-resume");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.activeRunId.length == 0, "a resume starts no turn by itself");
+
+    // A fresh turn is accepted again and runs to its own terminal.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("resumed-start", "resumed-run", "second"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resumed-start", CommandResultKind.accepted),
+            "a fresh turn starts after the resume: " ~ command.to!string);
+    assert(awaitValue(supervisor, step));
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "resumed-run",
+            ExecutionKind.processResult, "fresh turn after resume");
+
+    dynSend(address, "reportControlState", "resumed");
+    assert(awaitValue(supervisor, controlState) && controlState.marker == "resumed");
+    assert(controlState.msgbusAcks == [2UL], "a resume is not an ack");
+}
+
+@("a resume that lands before the run has stopped still leaves the paused run unresumable")
+@system unittest {
+    auto area = testArea("agent_actor_turn_pause_resume_race");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "turn-pause-race", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    dynSend(address, "armSchedulePause", 2UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 2);
+
+    dynSend(address, "queueResult", ProcessResult.Status.retryLater);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledSchedulePaused schedule;
+    assert(awaitValue(supervisor, schedule));
+
+    // The bus allows a release of a sweep that never completed its barrier, so the lift can cross the pause's stop. The run is still the pause's stop.
+    dynSend(address, "pauseTurn", PauseTurn("msgbus-pause-3", 3));
+    dynSend(address, "resumeFromPause");
+    resources.continuationGate.releaseFirst();
+
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("msgbus-pause-3", CommandResultKind.accepted));
+    assert(awaitValue(supervisor, step));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped,
+            "pause with a crossing resume");
+    assert(!terminal.resumeAllowed,
+            "a resume that crossed the stop does not make the paused run resumable");
+
+    dynSend(address, "reportControlState", "pause-acked");
+    ControlledControlState controlState;
+    assert(awaitValue(supervisor, controlState) && controlState.marker == "pause-acked");
+    assert(controlState.msgbusAcks == [3UL], "the sweep is acked once");
+}
+
+@("a pause accepted while a stop is already in flight also leaves the stopped run unresumable")
+@system unittest {
+    auto area = testArea("agent_actor_turn_pause_while_stopping");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "turn-pause-stopping", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    dynSend(address, "armSchedulePause", 2UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 2);
+
+    dynSend(address, "queueResult", ProcessResult.Status.retryLater);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledSchedulePaused schedule;
+    assert(awaitValue(supervisor, schedule));
+
+    // The Stop control is already stopping this run when the sweep arrives: the pause is accepted for it, acks at once, and the lift crosses the stop.
+    dynSend(address, "stopTurn", StopTurn("stop-1", "run-1"));
+    dynSend(address, "pauseTurn", PauseTurn("msgbus-pause-4", 4));
+    dynSend(address, "resumeFromPause");
+    resources.continuationGate.releaseFirst();
+
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("stop-1", CommandResultKind.accepted));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("msgbus-pause-4", CommandResultKind.accepted));
+    assert(awaitValue(supervisor, step));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped, "pause while stopping");
+    assert(!terminal.resumeAllowed,
+            "a run a pause accepted while stopping is not resumable through ResumeTurn");
+
+    dynSend(address, "reportControlState", "pause-acked");
+    ControlledControlState controlState;
+    assert(awaitValue(supervisor, controlState) && controlState.marker == "pause-acked");
+    assert(controlState.msgbusAcks == [4UL],
+            "a pause that finds the agent stopping acks at once and only once");
 }
 
 @("one actor's stop request cannot change another actor's stable terminal")
@@ -4788,4 +5127,479 @@ version (unittest) {
     dynSend(announcer, "announce");
     Thread.sleep(20.dur!"msecs");
     assert(!address.weakRef.isAlive(), "the exited actor must stay stopped");
+}
+
+@("a pending tool batch suspends the turn: no terminal, no next request, one view-only started event per dispatch, and the answer resumes it")
+@system unittest {
+    import std.typecons : Tuple;
+
+    import llm.tool_call : ExecuteFuncResult;
+
+    auto area = testArea("agent_actor_batch_suspension");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-suspension", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    // The transcript before the turn: what a suspended step must not grow.
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "before");
+    assert(awaitValue(supervisor, state) && state.marker == "before");
+    assert(state.toolResponses == 0 && state.recoveryStrikes == 0);
+
+    registerPendingBatchFixture("agent_actor_suspension_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "queuePendingBatch", 1UL,
+            "agent_actor_suspension_fixture", "call-1", 7UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    assert(step.status == ProcessResult.Status.ok);
+
+    // The dispatched tool reaches the view and nothing else: the batch's pair is written when the batch completes.
+    Tuple!(string, string) started;
+    assert(awaitValue(supervisor, started), "the started tool must reach the view");
+    assert(started[0] == "agent_actor_suspension_fixture" && started[1] == "call-1",
+            "the view event carries the tool name and the model's call id");
+    Tuple!(string, string) duplicate;
+    assert(!awaitValue(supervisor, duplicate, Duration.zero),
+            "one dispatch must publish exactly one started event; a zero wait is "
+            ~ "enough because every event of the step is published before the step "
+            ~ "signal this test already consumed");
+
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended, "the turn waits for the answer");
+    assert(state.status.state == AgentLifecycleState.running, "a suspended turn is not finished");
+    assert(!state.status.continuationOutstanding, "a suspended turn scheduled another step");
+    assert(state.processCount == 1, "a suspended turn built another model request");
+    assert(state.toolMessages == 0 && state.toolResponses == 0,
+            "a started call must not reach the transcript");
+    assert(state.recoveryStrikes == 0,
+            "a suspended step ran the recovery ladder (it is not a step without a tool call)");
+    assert(state.open && !state.complete);
+    const suspendedMessages = state.messageCount;
+
+    // A delivery for an id this agent never dispatched changes nothing at all.
+    dynSend(address, "toolResultDelivered", 999UL, ExecuteFuncResult("unknown", true));
+    dynSend(address, "reportBatchState", "unknown-id");
+    assert(awaitValue(supervisor, state) && state.marker == "unknown-id");
+    assert(state.status.turnSuspended && state.toolResponses == 0 && !state.complete,
+            "a delivery for an unknown call id resumed, wrote or completed something");
+
+    // The real answer completes the batch and the turn resumes through the same continuation a finished batch uses.
+    dynSend(address, "toolResultDelivered", 7UL, ExecuteFuncResult("the later answer", true));
+    assert(awaitValue(supervisor, step));
+    assert(step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult, "resumed turn");
+
+    dynSend(address, "reportBatchState", "resumed");
+    assert(awaitValue(supervisor, state) && state.marker == "resumed");
+    assert(!state.status.turnSuspended);
+    assert(!state.open && state.complete);
+    assert(state.processCount == 2, "the resume has to be exactly one further step");
+    assert(state.toolMessages == 1 && state.toolResponses == 1,
+            "the pair is written once, when the batch completes");
+    assert(state.answers == ["the later answer"]);
+    assert(state.messageCount == suspendedMessages + 2,
+            "the completed batch is the only thing the resumed turn wrote");
+    assert(state.status.state == AgentLifecycleState.waiting);
+}
+
+@("a query that arrives while a batch is suspended is queued, never interleaved into the turn")
+@system unittest {
+    import llm.tool_call : ExecuteFuncResult;
+
+    auto area = testArea("agent_actor_batch_input_queue");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-input", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_input_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "queuePendingBatch", 1UL, "agent_actor_input_fixture", "call-1", 3UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended);
+
+    // The suspended turn still owns the agent, so a new query is refused rather than appended between the call and its answer.
+    dynSend(address, "startTurn", StartTurn("busy-1", "busy-run", "must-not-append"));
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "busy-1" && command.kind == CommandResultKind.rejected);
+
+    dynSend(address, "toolResultDelivered", 3UL, ExecuteFuncResult("the answer", true));
+    assert(awaitValue(supervisor, step));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult, "queued input");
+
+    dynSend(address, "reportBatchState", "resumed");
+    assert(awaitValue(supervisor, state) && state.marker == "resumed");
+    assert(state.status.state == AgentLifecycleState.waiting);
+    assert(state.answers == ["the answer"], "only the answered pair reached the transcript");
+}
+
+@("a dead async callee resolves the pending calls with the synthetic failure instead of hanging")
+@system unittest {
+    auto area = testArea("agent_actor_batch_dead_callee");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-dead", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    auto callee = sys.spawn!DeathProbe();
+    dynSend(address, "observeAsyncCallee", callee.weakRef);
+
+    registerPendingBatchFixture("agent_actor_dead_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "queuePendingBatch", 1UL, "agent_actor_dead_fixture", "call-1", 11UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended && state.toolResponses == 0);
+
+    // A death that is not the async callee's leaves the batch alone: only the recorded callee resolves waiting calls.
+    // Two round trips, so an implementation that reacted to any DownMsg has every chance to show it - the property itself is time-independent.
+    auto unrelated = sys.spawn!DeathProbe();
+    monitor(address, unrelated.weakRef);
+    sendExit(unrelated.weakRef, ExitReason.userShutdown);
+    dynSend(address, "reportBatchState", "after-unrelated-death");
+    assert(awaitValue(supervisor, state) && state.marker == "after-unrelated-death");
+    dynSend(address, "reportBatchState", "after-unrelated-death-2");
+    assert(awaitValue(supervisor, state) && state.marker == "after-unrelated-death-2");
+    assert(state.status.turnSuspended && state.toolResponses == 0,
+            "a death that is not the async callee's resolved the batch");
+
+    // The monitor request reached the callee before this exit: the agent saw the suspension, which it can only report after registering the monitor.
+    sendExit(callee.weakRef, ExitReason.userShutdown);
+
+    assert(awaitValue(supervisor, step), "the dead callee must resolve the batch");
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult, "dead callee");
+
+    dynSend(address, "reportBatchState", "resolved");
+    assert(awaitValue(supervisor, state) && state.marker == "resolved");
+    assert(state.answers == [neverFinishedToolCall],
+            "the callee's death has to reach the transcript as the synthetic failure");
+    assert(state.processCount == 2 && state.toolResponses == 1);
+}
+
+@(
+        "a batch that carries the completion tool finishes when it completes, and builds no further request")
+@system unittest {
+    import llm.tool_call : ExecuteFuncResult;
+
+    auto area = testArea("agent_actor_batch_completion");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-done", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_completion_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    // A result nobody may ever request: a further step would consume it instead of leaving the fixture without one.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "queuePendingBatch", 1UL,
+            "agent_actor_completion_fixture", "call-1", 5UL, true);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended,
+            "the completion tool must not end the turn while the batch is open");
+    assert(state.toolMessages == 0 && state.toolResponses == 0);
+
+    dynSend(address, "toolResultDelivered", 5UL, ExecuteFuncResult("the last answer", true));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal),
+            "the completed batch has to finish the turn without another step");
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.completed, "completion in a batch");
+
+    dynSend(address, "reportBatchState", "finished");
+    assert(awaitValue(supervisor, state) && state.marker == "finished");
+    assert(state.processCount == 1, "a completed task built a further model request");
+    assert(state.answers == ["the last answer"]);
+    assert(!state.status.turnSuspended);
+    assert(state.status.state == AgentLifecycleState.waiting);
+}
+
+@("a stop while the batch is suspended resolves the calls and ends the turn as stopped")
+@system unittest {
+    auto area = testArea("agent_actor_batch_stop");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-stop", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_stop_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queuePendingBatch", 1UL, "agent_actor_stop_fixture", "call-1", 13UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended);
+
+    // A stop that names a different run cannot touch this turn's batch.
+    dynSend(address, "stopTurn", StopTurn("stop-0", "another-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "stop-0" && command.kind == CommandResultKind.rejected);
+    dynSend(address, "reportBatchState", "wrong-run-stop");
+    assert(awaitValue(supervisor, state) && state.marker == "wrong-run-stop");
+    assert(state.status.turnSuspended && state.toolResponses == 0,
+            "a stop for another run abandoned this turn's batch");
+
+    dynSend(address, "stopTurn", StopTurn("stop-1", "run-1"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("stop-1", CommandResultKind.accepted));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal),
+            "a stop must not leave a suspended turn waiting for an answer");
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped, "stop while suspended");
+
+    dynSend(address, "reportBatchState", "stopped");
+    assert(awaitValue(supervisor, state) && state.marker == "stopped");
+    assert(state.answers == [neverFinishedToolCall]);
+    assert(state.processCount == 1, "a stopped turn built a further model request");
+    assert(!state.status.turnSuspended);
+    assert(state.status.state == AgentLifecycleState.waiting);
+}
+
+@("a pause while the batch is suspended resolves the calls and ends the turn as stopped")
+@system unittest {
+    auto area = testArea("agent_actor_batch_pause");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-pause", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_pause_batch_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queuePendingBatch", 1UL,
+            "agent_actor_pause_batch_fixture", "call-1", 23UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended);
+
+    dynSend(address, "pauseTurn", PauseTurn("msgbus-pause-11", 11));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("msgbus-pause-11", CommandResultKind.accepted));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal),
+            "a pause must not leave a suspended turn waiting for an answer");
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped, "pause while suspended");
+    assert(!terminal.resumeAllowed, "a paused run is not resumable through ResumeTurn");
+
+    dynSend(address, "reportBatchState", "paused");
+    assert(awaitValue(supervisor, state) && state.marker == "paused");
+    assert(state.answers == [neverFinishedToolCall]);
+    assert(state.processCount == 1, "a paused turn built a further model request");
+    assert(!state.status.turnSuspended);
+    assert(state.status.state == AgentLifecycleState.waiting);
+
+    dynSend(address, "reportControlState", "pause-acked");
+    ControlledControlState controlState;
+    assert(awaitValue(supervisor, controlState) && controlState.marker == "pause-acked");
+    assert(controlState.msgbusAcks == [11UL],
+            "the sweep is acked once, when the suspended turn has stopped");
+}
+
+@("a stop latched while the batch is suspended ends the turn instead of building another request")
+@system unittest {
+    import llm.tool_call : ExecuteFuncResult;
+
+    auto area = testArea("agent_actor_batch_latched_stop");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-latch", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_latch_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    // A result nobody may ever request: a further step would consume it instead of leaving the fixture without one.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "queuePendingBatch", 1UL, "agent_actor_latch_fixture", "call-1", 17UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended);
+
+    // The latch alone ends nothing - the turn is suspended, so there is no advance for it to interrupt.
+    // The delivery has to end the turn rather than build the request the latch was raised against.
+    dynSend(address, "latchStop");
+    dynSend(address, "toolResultDelivered", 17UL, ExecuteFuncResult("the answer", true));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal), "a latched stop left the suspended turn running");
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.stopped, "latched stop");
+
+    dynSend(address, "reportBatchState", "latched");
+    assert(awaitValue(supervisor, state) && state.marker == "latched");
+    assert(state.processCount == 1, "a latched stop built another model request");
+    assert(state.answers == ["the answer"]);
+    assert(state.status.state == AgentLifecycleState.waiting);
+}
+
+@("a failure while a delivered answer is resolved fails the turn, never the agent")
+@system unittest {
+    import llm.tool_call : ExecuteFuncResult;
+
+    auto area = testArea("agent_actor_batch_delivery_failure");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "batch-failure", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    registerPendingBatchFixture("agent_actor_failure_fixture");
+    dynSend(address, "queueResult", ProcessResult.Status.ok);
+    dynSend(address, "queuePendingBatch", 1UL, "agent_actor_failure_fixture",
+            "call-1", 19UL, false);
+    dynSend(address, "startTurn", StartTurn("start-1", "run-1", "first"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-1", CommandResultKind.accepted));
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    ControlledBatchState state;
+    dynSend(address, "reportBatchState", "suspended");
+    assert(awaitValue(supervisor, state) && state.marker == "suspended");
+    assert(state.status.turnSuspended);
+
+    // The answer is written, then the resume decision fails: the turn reports it and the agent keeps running, because a delivery is the hottest path there is.
+    dynSend(address, "injectFailure", "taskDone");
+    dynSend(address, "toolResultDelivered", 19UL, ExecuteFuncResult("the answer", true));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal), "the failure has to reach the turn");
+    assert(terminal.execution.error.canFind("injected taskDone decision failure"));
+
+    dynSend(address, "reportBatchState", "after-failure");
+    assert(awaitValue(supervisor, state) && state.marker == "after-failure",
+            "the agent stopped answering after a delivery failure");
+    assert(state.status.state == AgentLifecycleState.waiting);
+    assert(state.answers == ["the answer"], "the written pair has to survive the failure");
 }

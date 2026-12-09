@@ -14,6 +14,7 @@ import std.exception : collectException;
 import std.format : format;
 import std.path : buildPath;
 import std.string : strip, startsWith, join;
+import std.sumtype : match;
 
 import llm.agent.actor : AgentActor, AgentBootstrap, AgentBootstrapFailed,
     AgentBootstrapReady, AgentResourceFactory;
@@ -44,14 +45,18 @@ import llm.config : RagConfig;
 import llm.config;
 import llm.dragdrop : DropOwner, DropReport, DropWorker, makeDropWorkerConfig;
 import llm.mcp_client : spawnMcpClients, stopMcpClients;
+import llm.msgbus.actor : MessageBusActor;
+import llm.msgbus.core : MessageBus;
+import llm.msgbus.endpoint : BusEndpoint;
+import llm.msgbus.types : BusBatch, BusRefusal, ClientToken, busRoleFromName, formatRefusal;
 import llm.query;
 import llm.rag.auto_optimize : AutoOptimizeActor;
 import llm.rag.dialogue_index : DialogueIndex;
 import llm.rag.drop_rag : DropRagActor;
 import llm.rag.database : timeout;
 import llm.rag.reasoning_index : ReasoningIndex, loadReasoningPrompt;
-import llm.rag.access : DependentRecord, DependentStopPort, RagAccessFactory,
-    ServiceLifetimeRegistry;
+import llm.rag.access : DependentRecord, DependentState, DependentStopPort,
+    RagAccessFactory, ServiceLifetimeRegistry;
 import llm.session : SessionId, SessionMeta, SessionStore, isValidId;
 import llm.start_location : checkStartLocation;
 import llm.telemetry : sendSyslog;
@@ -59,7 +64,7 @@ import llm.tui;
 import llm.utility;
 import llmfun_tui;
 
-import my.actor : ExitReason, WeakAddress, sendExit, monitor;
+import my.actor : ActorShell, Channel, Config, ExitReason, System, WeakAddress, monitor, sendExit;
 import my.optional : Optional, hasValue, orElse;
 import my.path : Path, AbsolutePath;
 
@@ -69,6 +74,81 @@ private immutable(string[]) MonthAbbr = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
     "Dec"
 ];
+
+/// The dependent id of the session's bus actor in `dependents_` and the shutdown supervisor.
+/// The bus actor owns no RAG resource, so its terminal acknowledgment is its own `DownMsg` after the stop-port exit.
+enum messageBusActorDependentId = "message-bus-actor";
+
+/// Everything the shell owns for the bus. `sys.spawn` returns a typed address, never the instance, so actors are held as addresses.
+/// The root's client token is the capability the agent's own client presents when it attaches itself: the shell mints it here, on the body, before the bus actor exists, and keeps no client handle.
+struct MessageBusSession {
+    MessageBus bus;
+    WeakAddress busActorAddress; // MessageBusActor
+    ClientToken rootToken; // the capability the agent's client presents
+}
+
+/// The production delivery sink: a released address is `false`. A live one gets one compile-time-checked `busDeliver` put. A death arrives as the endpoint's `DownMsg`, never here.
+/// `package(llm)`, not bare `package`: this is a package module (`module llm.app_agent`), so a bare `package` stops inside `llm.app_agent`, and the acceptance suite binds this production sink to prove the delivery seam.
+package(llm) bool actorSink(WeakAddress endpoint, BusBatch batch) @trusted {
+    auto strong = endpoint.lock();
+    if (strong.empty)
+        return false;
+    Channel!BusEndpoint(endpoint, cast(ActorShell*) null).busDeliver(batch);
+    return true;
+}
+
+/// The production pause egress: one `busPause(sweepId)` put.
+package void actorPauseSink(WeakAddress endpoint, ulong sweepId) @trusted {
+    Channel!BusEndpoint(endpoint, cast(ActorShell*) null).busPause(sweepId);
+}
+
+/// The production resume egress: one `busResume` put.
+package void actorResumeSink(WeakAddress endpoint) @trusted {
+    Channel!BusEndpoint(endpoint, cast(ActorShell*) null).busResume();
+}
+
+/// Composes the session's message bus into the shell: the body with the production sinks, the detached `MessageBusActor`, and the root participant registered with no endpoint.
+/// `messageBus.enabled: false` creates nothing.
+package void composeMessageBus(ref AgentApp app, System* sys,
+        ServiceLifetimeRegistry dependents, ShutdownSupervisor supervisor, WeakAddress shellAddress) {
+    if (!app.llmConf.messageBus.enabled)
+        return;
+    auto busConf = app.llmConf.messageBus;
+    auto bus = new MessageBus(busConf, (WeakAddress endpoint, BusBatch batch) @safe => actorSink(endpoint,
+            batch), (WeakAddress endpoint, ulong sweepId) @safe => actorPauseSink(endpoint,
+            sweepId), (WeakAddress endpoint) @safe => actorResumeSink(endpoint));
+    // The one cap that is not in MessageBusConfig: the shared topic-name limit.
+    bus.setMaxTopicLength(cast(size_t) app.llmConf.toolLimits.maxTopicLength);
+    // No endpoint yet - the agent exists later and attaches itself. The body is single-owner, so the registration runs here, before the actor that takes it over is spawned. After the spawn only the actor calls it.
+    auto registered = bus.register(busConf.rootId, busRoleFromName(busConf.rootRole),
+            WeakAddress.init, busConf.rootSubscriptions, "root");
+    ClientToken token;
+    string refusal;
+    registered.match!((ClientToken minted) { token = minted; }, (BusRefusal r) {
+        refusal = formatRefusal(r);
+    });
+    if (refusal.length)
+        throw new Exception("message bus root registration failed: " ~ refusal);
+    auto busActor = sys.spawn!(Config.detached, MessageBusActor)(bus);
+    app.msgbus_ = MessageBusSession(bus, busActor.weakRef, token);
+    auto busStop = new ActorExitStopPort;
+    dependents.register(messageBusActorDependentId, busStop);
+    busStop.attach(busActor.weakRef);
+    supervisor.watchDependent(messageBusActorDependentId, busActor.weakRef);
+    monitor(shellAddress, busActor.weakRef);
+}
+
+/// Tells the agent actor the bus actor's address as its async callee, so the bus's death resolves a waiting tool call instead of leaving it without an answer.
+/// The shell does not attach the agent to the bus: the agent owns its bus client and attaches itself in `handleStart`, using the token the shell minted here.
+package void observeBusForAgent(ref AgentApp app, WeakAddress agent) {
+    import my.actor : dynSend;
+
+    if (app.msgbus_.bus is null)
+        return; // messageBus.enabled: false
+    if (!app.msgbus_.rootToken.valid())
+        return; // no capability: nothing to observe for
+    dynSend(agent, "observeAsyncCallee", app.msgbus_.busActorAddress);
+}
 
 struct AgentApp {
     package {
@@ -130,6 +210,9 @@ struct AgentApp {
         }
 
         long noticeSeq_;
+
+        /// The session's message bus. Null fields until `startSetup` composes it. `bus is null` when `messageBus.enabled: false`.
+        MessageBusSession msgbus_;
     }
 
     @disable this(this);
@@ -188,6 +271,18 @@ struct AgentApp {
         uiMsg.runtimeStatus(UiRuntimeStatus(phase: readyState ? TuiPhase.idle : TuiPhase.thinking,
                 contextUsed: stats.contextUsed, contextMax: stats.contextMax, compactAt: stats.compactAt,
                 tokensPerSecond: stats.tokensPerSecond, model: stats.model));
+    }
+
+    /// View-only: the tool the running turn just dispatched. A batch gains its call and its answer together, so a started call has no chat message to ride on - the now bar's tooling step is where it surfaces, and it costs the transcript nothing.
+    /// The phase is `tooling`, not `thinking`: a tool name next to a "thinking" chip would misdescribe the step.
+    package void showToolStarted(string name) {
+        if (!hasAcknowledgedStats_ || name.length == 0)
+            return;
+        const stats = acknowledgedStats_;
+        uiMsg.runtimeStatus(UiRuntimeStatus(phase: TuiPhase.tooling, detail: name, contextUsed: stats.contextUsed,
+                contextMax: stats.contextMax,
+                compactAt: stats.compactAt, tokensPerSecond: stats.tokensPerSecond,
+                model: stats.model));
     }
 
     package void acknowledgeAgentStats(AgentStats stats) {
@@ -1206,6 +1301,9 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
             }
         }
 
+        // One bus per session. The root registers with no endpoint and the agent attaches itself on its ready path.
+        composeMessageBus(app, sys, dependents_, shutdownSupervisor_, self_.address);
+
         { // DropRagSync: background RAG indexing of the drop destination.
             if (app.llmConf.dragDrop.ragSync.enabled) {
                 auto dropStop = new ActorExitStopPort;
@@ -1283,8 +1381,9 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
         initialInputBlocked_ = true;
         try {
             auto bootstrap = initialAgentBootstrap();
-            AgentResourceFactory resources = new StandardAgentResourceFactory(ragFactory_,
-                    app.dialogueIndex, app.reasoningIndex);
+            // The factory builds the agent's one bus client from the bus actor's address and the root token, on the agent's thread. With no bus both are empty and it hides the ten msgbus tools.
+            AgentResourceFactory resources = new StandardAgentResourceFactory(ragFactory_, app.dialogueIndex,
+                    app.reasoningIndex, app.msgbus_.busActorAddress, app.msgbus_.rootToken);
             auto sessions = new SessionPortAdapter(app.llmConf.chatDir);
             ActorPipelineControlPort pipelineControl;
             if (!tui_.empty)
@@ -1305,6 +1404,8 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
     /// attaches the pipeline control to the same address. It is the only
     /// transport attach path in the shell.
     private void installActorAgentTransport(WeakAddress address) {
+        // The agent attaches itself to the bus in `handleStart`. The shell only names the bus actor as its async callee, before the command client - the only way a turn reaches the agent - is installed.
+        observeBusForAgent(app, address);
         auto commands = new ActorCommandClient(new ActorAgentRequestPort(address), self_.address);
         commands.callbacks.acceptsInput = () => acceptsActorInput();
         app.installActorCommandClient(commands);
@@ -1421,6 +1522,12 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
     void turnTerminal(TurnTerminal terminal) {
         if (app.actorCommands_ !is null)
             app.actorCommands_.turnTerminal(terminal);
+    }
+
+    /// View-only: a tool the running turn dispatched. The call id is the correlator a later view event pairs with, so it goes to the trace rather than to the now bar, which shows the name and the step.
+    void toolStarted(string name, string callId) {
+        logger.tracef("shell: tool '%s' (%s) started", name, callId).collectException;
+        app.showToolStarted(name);
     }
 
     void agentBootstrapReady(AgentBootstrapReady ready) {
@@ -1597,7 +1704,8 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
                 if (shutdownSupervisor_.isResolvedDependent(d.source))
                     return;
                 startExit(1, ExitReason.kill);
-            }
+            } else
+                recordBusActorStopped(d.source);
             shutdownSupervisor_.onDown(d);
             return;
         }
@@ -1607,6 +1715,23 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
         }
         logger.warningf("TUI actor terminated unexpectedly: %s", d.reason.to!string);
         startExit(1, ExitReason.kill);
+    }
+
+    /// The bus actor owns no external resource: its death after the stop-port exit is its whole final operation, so its Down records the dependent stopped instead of leaving the barrier to fail as unacknowledged.
+    /// Only a stop the shell asked for counts: a bus actor that dies on its own while the shell is exiting stays unconfirmed, like any other dependent.
+    private void recordBusActorStopped(WeakAddress source) {
+        if (dependents_ is null || source.empty || source != app.msgbus_.busActorAddress)
+            return;
+        foreach (record; dependents_.snapshot())
+            if (record.userId == messageBusActorDependentId
+                    && record.state == DependentState.stopRequested) {
+                try
+                    dependents_.recordStopped(messageBusActorDependentId);
+                catch (Exception e)
+                    logger.errorf("message bus actor stop could not be recorded: %s",
+                            e.msg).collectException;
+                return;
+            }
     }
 
     /// Records a main-agent death as "agent unavailable" and stops the shell.

@@ -32,16 +32,52 @@ import llm.rag.access : RagAccess;
 import llm.rag.rag : RAG;
 import llm.skill : SkillManager, makeSkillManager;
 import llm.summary_agent;
-import llm.tool_call : FunctionCall, Context;
+import llm.tool_call : ExecuteFuncResult, FunctionCall, Context, ToolOutcome;
 import llm.tool_call.pipeline : PipelineControlContext;
 import llm.tool_call.broker : BrokerState, alwaysOnTools;
-import llm.utility : getValue;
+import llm.utility : getValue, sanitizeUtf8;
 
 import llm.environment.config : EnvironmentBackend;
 
 public import llm.types : IBasicAgent, IAgent, ProcessResult, IStreamCallback,
     ServerStat, StreamToolCall;
 public import llm.agent.context : AgentContext, VisionImage;
+
+/// The synthetic failure a pending call resolves to when nothing can answer it any more - the user stopped the turn, or the callee died.
+enum neverFinishedToolCall = "the tool call never finished; try again later";
+
+/// The refusal a `pending` result without a call id resolves to: no answer could ever be matched to that slot and there is no timeout to break the wait, so the batch completes with a refusal instead of hanging for ever.
+/// A tool that cannot wait must answer `done`. This is the backstop for one that forgets, and the wording reaches the model like any other refusal.
+enum unanswerableToolCall = "error: the tool accepted the call without a call id, so it could never be answered";
+
+/// One slot of the batch in flight: the model's call and everything the deferred transcript write needs, captured when the call is dispatched, plus the result that fills it.
+/// `Agent.collected_` is indexed by dispatch ordinal, so the array is also the order the pairs are written in.
+private struct BatchSlot {
+    StreamResponse.ToolCall call; // the model's call: id, name, arguments
+    string thinking; // the reasoning that produced the batch
+    JSONValue structuredData; // the completion tool's answer, when this is it
+    MessageTime llmCall; // the request's timing: stamped on the ToolMessage
+    MessageTime responseTime; // the dispatch's timing: stamped on the ToolResponse
+    VisionImage vision; // an image the tool produced: written after its pair
+    bool skipped; // no result exists, so no pair is written at all
+    bool filled;
+    ExecuteFuncResult result;
+}
+
+/// One call that will be answered later: the key its answer carries and the slot that answer fills.
+private struct PendingCall {
+    ulong callId; // what ExecuteFuncResult carries
+    string toolCallId; // the model's id: what the transcript pairs on
+    size_t ordinal; // position in the batch: decides write order
+    string toolName; // names the abandoned call in the abort trace
+}
+
+/// Where the batch in flight stands. `written` outlives the write itself on purpose: it is the state that says "this batch is over", and the next `expectBatch` replaces it.
+private enum BatchPhase : ubyte {
+    none, // no batch has been opened yet
+    collecting, // a batch is open and its pairs are not in the chat yet
+    written, // every slot is filled and its pair is in the chat
+}
 
 class Agent : IBasicAgent {
     string name;
@@ -66,6 +102,9 @@ class Agent : IBasicAgent {
         bool taskDone_;
         string taskDoneMessage_;
         bool waitingForVisionResponse;
+
+        // View-only notification, called once per dispatched tool call with the tool's name and the model's call id. A batch's call and its answer reach the transcript together, so this is the only way the UI can learn that work started while the batch is still open. Null when nobody watches - a one-shot run, the MCP server, a test.
+        void delegate(string name, string callId) nothrow toolDispatched;
 
         // Armed by syncContextFromChat after a session load/change: the context
         // size is then a pessimistic approximation (chars / ApproxTokenSize) and
@@ -94,12 +133,21 @@ class Agent : IBasicAgent {
         string[] neverHideTools_;
         ServerStat prevStat;
 
+        // The session id the pending-summary queries are stamped with: set wherever the compression-checkpoint session id is set - at session assignment and right before every compression attempt - so the bus's answer can be dropped when a session switch overtook it in flight. Empty when no session has been assigned yet.
+        package string pendingSummarySession_;
+
         // Invoked with the freshly resolved (global + per-model) config on
         // every model switch (resetModel). Mutations of the passed config are
         // the broker's own use - they never write back into LlmConfig and
         // cannot leak into later resolutions (each switch re-resolves from
         // llmConf) or other agents.
         void delegate(ref ToolBrokerConfig) brokerAdjustHook;
+
+        // The batch in flight. Results are collected by dispatch ordinal and nothing reaches the transcript until every slot is filled. The id counter sits next to the table it keys - the port allocates from it, so the two cannot drift apart.
+        BatchSlot[] collected_; // indexed by ordinal: also the write order
+        PendingCall[ulong] pending_; // open answers: callId -> the slot it fills
+        ulong nextCallId_ = 1; // monotonic for the agent's lifetime, never reset
+        BatchPhase batchPhase_; // where the batch in flight stands
     }
 
     this(string name, LlmConfig llmConf, MetricMonitor monitor, RAG rag = null) {
@@ -509,6 +557,7 @@ Summary:$(
 Continue your work from where you left off.";
             chat.add(Message(Role.user, userQuery: false, thinking: null, content: msg));
             prevStat.startContext += msg.length / ApproxTokenSize;
+            requestPendingSummary();
         }
         // Prune apply: only when the compression actually
         // rewrote history. The tools-array rebuild goes through the toolCtx.rebuildTools hook
@@ -526,6 +575,25 @@ Continue your work from where you left off.";
                 toolCtx.rebuildTools();
         }
         return result;
+    }
+
+    /// Asks the bus what this agent is still waiting for: the query that follows a compression, so the outstanding requests the compressed history no longer shows are re-stated before the next model request is built. Fire and forget through the agent's control handle, and a no-op when no bus is wired.
+    /// The query carries the session it ran under, so an answer a session switch overtook is dropped.
+    package void requestPendingSummary() @safe {
+        auto control = toolCtx.msgbusControl();
+        if (control !is null)
+            control.requestPendingSummary(pendingSummarySession_);
+    }
+
+    /// Appends the pending-request block after a compression. The resources' `injectPendingRequests` calls it with the text the bus rendered, after dropping answers whose session stamp no longer names the running session. Nothing is added when the bus reported no open request.
+    /// The block becomes part of the next request's context, so the estimate the compression left behind is corrected by its approximate size.
+    package void injectPendingRequests(string text) {
+        import llm.common.config : ApproxTokenSize;
+
+        if (text.length == 0)
+            return;
+        chat.add(Message(Role.user, userQuery: false, thinking: null, content: text));
+        prevStat.startContext += text.length / ApproxTokenSize;
     }
 
     // Register a listener for compression checkpoints. The seam is multicast:
@@ -546,9 +614,10 @@ Continue your work from where you left off.";
     // Set the session id stamped into each checkpoint event. Call sites that
     // know the owning session stamp it before compressing (the agent's load
     // and run paths); pool callbacks set their own or leave "". The dialogue
-    // indexer refuses checkpoints with an empty or invalid sessionId.
+    // indexer refuses checkpoints with an empty or invalid sessionId. The same id stamps the pending-summary queries.
     void setCompressionCheckpointSessionId(string sessionId) {
         summary.setCheckpointSessionId(sessionId);
+        pendingSummarySession_ = sessionId.idup;
     }
 
     /// Run the agent until completion (no more tool calls, no more thinking needed)
@@ -719,7 +788,11 @@ private:
         import llm.tool_call : executeFunc;
         import llm.utility : sanitizeUtf8;
 
-        foreach (call; toolCalls.byValue) {
+        // The dispatch ordinal is the call's position in the response, so the batch order and the streamed order come from one place (callsInOrder).
+        auto calls = callsInOrder(toolCalls);
+        expectBatch(calls.length);
+
+        foreach (ordinal, call; calls) {
             try {
                 if (monitor !is null && nudges_.feedback.enabled && (Clock.currTime > lastToolCallWarning
                         && toolCallWarnCounter > nudges_.feedback.minToolCalls
@@ -737,16 +810,18 @@ private:
             }
             toolCallWarnCounter++;
 
+            // View-only, and before the tool runs: the transcript gains the call and its answer together, so a started call has no other representation.
+            if (toolDispatched !is null)
+                toolDispatched(call.name, call.id);
+
             const startTime = Clock.currTime;
-            bool success;
-            string result;
+            ExecuteFuncResult res;
             try {
                 if (toolCtx.brokerEnabled
                         && toolCtx.pool.canFind!(f => f.nameSnakeCase == call.name)
                         && !tools.canFind!(t => t["function"]["name"].str == call.name)) {
-                    result = ("error: tool '" ~ call.name ~ "' is not visible to this agent in the current session (visibility resets when chat history is loaded or the session changes); discover available tool groups with `list_tool_tags`, then call `list_tool_tags` with the group name to activate it.")
-                        .sanitizeUtf8;
-                    success = false;
+                    res = ExecuteFuncResult(("error: tool '" ~ call.name ~ "' is not visible to this agent in the current session (visibility resets when chat history is loaded or the session changes); discover available tool groups with `list_tool_tags`, then call `list_tool_tags` with the group name to activate it.")
+                            .sanitizeUtf8, false);
 
                     recordBrokerEvent(this, "tool_refusal",
                             [
@@ -754,46 +829,195 @@ private:
                                 "tier": JSONValue(3L)
                     ]);
                 } else {
-                    auto res = executeFunc(toolCtx, call.name,
-                            parseJSON(call.arguments), toolFilter);
-                    result = res.msg.sanitizeUtf8;
-                    success = res.success;
+                    res = executeFunc(toolCtx, call.name, parseJSON(call.arguments), toolFilter);
                 }
             } catch (Exception e) {
                 logger.tracef("Broken tool call. Incoming json: %s", e.msg);
+                // No result, so no pair is written. The slot still counts, or the batch could never complete.
+                collected_[ordinal].skipped = true;
                 continue;
             }
 
             immutable responseTimeMs = (Clock.currTime - startTime).total!"msecs";
+            auto result = ExecuteFuncResult(res.msg.sanitizeUtf8, res.success,
+                    res.outcome, res.callId);
             try {
                 if (monitor !is null) {
-                    monitor.record(this.name, call.name,
-                            parseJSON(call.arguments), result, success, responseTimeMs);
+                    monitor.record(this.name, call.name, parseJSON(call.arguments),
+                            result.msg, result.success, responseTimeMs);
                 }
             } catch (Exception e) {
                 logger.tracef("monitor record failed: %s", e.msg);
             }
 
-            JSONValue sd = JSONValue.init;
+            JSONValue structuredData;
             if (conf.isTaskDone(call.name) && taskDone_ && !taskDoneMessage_.empty) {
-                sd["taskDoneAnswer"] = JSONValue(taskDoneMessage_);
+                structuredData["taskDoneAnswer"] = JSONValue(taskDoneMessage_);
             }
-            auto tm = ToolMessage(thinking, JSONValue([call.toJson]), JSONValue.init, sd);
-            tm.setProcessTime(llmCall);
+            fileResult(ordinal, call, thinking, structuredData, llmCall,
+                    MessageTime(responseTimeMs.dur!"msecs"), result);
+        }
+
+        // A batch whose calls all answered inline completes here, with the pairs in call order.
+        completeBatch();
+    }
+
+    /// Allocates the id the next tool call that goes pending will carry.
+    /// Monotonic for the agent's lifetime and never reset: a reused id would let an old answer fill a new slot silently. The production port (`MessageBusClient`) owns its own counter for the handle's lifetime, so do not mix this allocator with a client's call ids inside one batch.
+    public ulong nextCallId() @safe nothrow @nogc {
+        return nextCallId_++;
+    }
+
+    /// Opens a batch of `count` calls: results are collected by dispatch ordinal and nothing is written until every slot is filled.
+    public void expectBatch(size_t count) @safe nothrow {
+        assert(batchPhase_ != BatchPhase.collecting,
+                "expectBatch: a batch is still open - the turn cannot have moved on");
+        collected_ = new BatchSlot[count];
+        pending_ = null;
+        batchPhase_ = BatchPhase.collecting;
+    }
+
+    /// Registers `callId` as the answer key of the call that occupies `ordinal`.
+    public void recordPending(ulong callId, string toolCallId, size_t ordinal, string toolName) @safe nothrow {
+        assert(ordinal < collected_.length, "recordPending: ordinal outside the batch");
+        assert(collected_[ordinal].call.id == toolCallId,
+                "recordPending: the answer key and the slot disagree about the call");
+        assert(!(callId in pending_), "recordPending: a call id was reused inside one batch");
+        pending_[callId] = PendingCall(callId, toolCallId, ordinal, toolName);
+    }
+
+    /// Fills the slot `callId` names, and completes the batch when that was the last empty one. An id this agent never dispatched is dropped: it names a batch that is over or a call not ours.
+    /// Returns: true **iff** this call completed the batch - the resume signal. A stale or duplicated answer never returns true, so a suspended turn is never resumed by a delivery that resolved nothing.
+    public bool addToolResult(ulong callId, ExecuteFuncResult result) @safe nothrow {
+        auto entry = callId in pending_;
+        if (entry is null)
+            return false;
+        auto slot = &collected_[entry.ordinal];
+        if (!slot.filled && !slot.skipped) {
+            // An answer is final whatever the peer calls it: the batch never waits for a second answer to the same call. Sanitized like an inline result, or the two paths would write different bytes.
+            slot.result = ExecuteFuncResult(result.msg.sanitizeUtf8, result.success);
+            slot.filled = true;
+        }
+        pending_.remove(callId);
+        return completeBatch();
+    }
+
+    /// Resolves every still-waiting call with the synthetic failure, so a batch stopped by the user - or orphaned by a dead callee - completes instead of hanging. `reason` names the cause in the trace. The model always sees the one fixed wording.
+    /// Returns: true iff there was something to abandon and this abort wrote the pairs - the same resume signal `addToolResult` carries.
+    public bool abortPending(string reason) @safe nothrow {
+        if (batchPhase_ != BatchPhase.collecting || pending_.length == 0)
+            return false;
+        // Trace only, and per statement: a logger failure may cost its own line but never the lines after it, and the batch completes either way.
+        logger.tracef("abandoning %s pending tool call(s): %s",
+                pending_.length, reason).collectException;
+        foreach (ref p; pending_)
+            logger.tracef("abandoned tool call '%s' (%s)", p.toolName,
+                    p.toolCallId).collectException;
+        foreach (ref p; pending_) {
+            auto slot = &collected_[p.ordinal];
+            if (!slot.filled && !slot.skipped) {
+                slot.result = ExecuteFuncResult(neverFinishedToolCall, false);
+                slot.filled = true;
+            }
+        }
+        pending_ = null;
+        return completeBatch();
+    }
+
+    /// Forgets the batch in flight **without writing anything**: the transcript it belonged to is gone, so its pairs must not land in the next one (a session switch reloads or clears history on the same `Chat`).
+    /// A caller that ends a turn but *keeps* the transcript wants `abortPending` instead - that resolves the slots where the model can see them.
+    public void discardBatch() @safe nothrow {
+        collected_ = null;
+        pending_ = null;
+        batchPhase_ = BatchPhase.none;
+    }
+
+    /// Whether the batch in flight has every ordinal filled - by a final result at dispatch time, by an answer, or by an abort. False when no batch has been opened.
+    /// **State, not an event**: it stays true after the write until the next `expectBatch`. The resume signal is the return value of `addToolResult` and `abortPending`. Asking this query instead would resume a turn for a stale answer to a batch that is long finished.
+    public bool batchComplete() const @safe nothrow {
+        if (batchPhase_ == BatchPhase.none)
+            return false;
+        if (batchPhase_ == BatchPhase.written)
+            return true;
+        foreach (i; 0 .. collected_.length) {
+            if (!collected_[i].filled && !collected_[i].skipped)
+                return false;
+        }
+        return true;
+    }
+
+    /// Whether a batch was dispatched and its answers are not all in - the turn is suspended until they are. False when no batch has been opened or the last one has been written.
+    /// State, not an event, like `batchComplete`: the run driver reads it to decide that the step is not finished, and the actor reads it to decide that the turn has no terminal and no next request.
+    public bool hasOpenBatch() const @safe nothrow {
+        return batchPhase_ == BatchPhase.collecting && !batchComplete();
+    }
+
+    // Captures what the deferred write needs for `ordinal` and files the result: a final result fills the slot, a pending one waits for its answer. Nothing reaches the transcript here.
+    private void fileResult(size_t ordinal, StreamResponse.ToolCall call, string thinking,
+            JSONValue structuredData, MessageTime llmCall,
+            MessageTime responseTime, ExecuteFuncResult result) {
+        assert(ordinal < collected_.length, "fileResult: ordinal outside the batch");
+        auto slot = &collected_[ordinal];
+        slot.call = call;
+        slot.thinking = thinking;
+        slot.structuredData = structuredData;
+        slot.llmCall = llmCall;
+        slot.responseTime = responseTime;
+        slot.vision = toolCtx.drainVisionImage;
+
+        if (result.outcome == ToolOutcome.done) {
+            slot.result = ExecuteFuncResult(result.msg, result.success);
+            slot.filled = true;
+            return;
+        }
+        if (result.callId == 0) {
+            // A pending result with no id could never be resolved, and there is no timeout to break the wait: refuse it here instead of hanging the turn. The trace comes after the slot is resolved, so a logger failure cannot abort the dispatch with the slot (and the batch) left half-filled.
+            slot.result = ExecuteFuncResult(unanswerableToolCall, false);
+            slot.filled = true;
+            logger.tracef("tool '%s' returned pending without a call id",
+                    call.name).collectException;
+            return;
+        }
+        recordPending(result.callId, call.id, ordinal, call.name);
+    }
+
+    // The one completion path. A complete batch is written here, in call order and exactly once: the answer that filled the last slot and the abort both come through it, so the transcript cannot gain a doubled or a missing pair.
+    // Returns true iff this call wrote the pairs - the resume signal its two callers hand back.
+    private bool completeBatch() @safe nothrow {
+        if (batchPhase_ != BatchPhase.collecting || !batchComplete())
+            return false;
+        batchPhase_ = BatchPhase.written;
+        foreach (i; 0 .. collected_.length)
+            writePair(collected_[i]);
+        collected_ = null; // the slots have done their job; the phase keeps the answer
+        pending_ = null;
+        return true;
+    }
+
+    // One call and its answer into the chat, together and in call order. The pair is built from JSON and carries a process-time stamp, so the write happens inside a guard: a pair that cannot be materialised costs that pair, not the pairs after it and not the turn.
+    private void writePair(ref BatchSlot slot) @safe nothrow {
+        if (slot.skipped)
+            return;
+        try {
+            auto tm = ToolMessage(slot.thinking, JSONValue([slot.call.toJson]),
+                    JSONValue.init, slot.structuredData);
+            tm.setProcessTime(slot.llmCall);
+            auto tr = ToolResponse(content: slot.result.msg, toolCallId: slot.call.id,
+                    toolName: slot.call.name, success: slot.result.success);
+            tr.setProcessTime(slot.responseTime);
             chat.add(tm);
-            auto tr = ToolResponse(content: result, toolCallId: call.id,
-                    toolName: call.name, success: success);
-            tr.setProcessTime(MessageTime(responseTimeMs.dur!"msecs"));
-            chat.add(tr);
-            if (auto image = toolCtx.drainVisionImage) {
-                chat.add(VisionMessage(image.query, image.data));
+            chat.add(tr); // the call and its response land together
+            if (slot.vision) {
+                chat.add(VisionMessage(slot.vision.query, slot.vision.data));
                 waitingForVisionResponse = true;
             }
+        } catch (Exception e) {
+            logger.trace(e.msg).collectException;
         }
     }
 }
 
-/// The stream's tool calls in protocol order (task 39a).
+/// The response's tool calls in protocol order.
 ///
 /// `StreamResponse.toolCalls` is an associative array keyed by the call's index in the
 /// response, and an AA's iteration order is not defined. Without this, both the `--- Tool ---`
@@ -802,11 +1026,15 @@ private:
 /// wrong tool. Sorting by key makes the last element the highest-index call, which is what the
 /// UI reports as `currentTool`.
 package StreamToolCall[] orderedToolCalls(ref StreamResponse sp) {
-    return sp.toolCalls
-        .byKeyValue
+    return callsInOrder(sp.toolCalls).map!(c => c.toStream).array;
+}
+
+/// The one place that decides the order of a response's tool calls: the response index. Both readers depend on it - the batch's dispatch ordinal (which is also the transcript's write order) and `orderedToolCalls` for the stream.
+private StreamResponse.ToolCall[] callsInOrder(StreamResponse.ToolCall[long] calls) {
+    return calls.byKeyValue
         .array
         .sort!((a, b) => a.key < b.key)
-        .map!(a => a.value.toStream)
+        .map!(a => a.value)
         .array;
 }
 

@@ -41,6 +41,12 @@ final class AgentRunDriver {
             keepRunning = false;
             return result;
         }
+        // A step that left a batch open is suspended, not finished: the answers arrive as messages, and the delivery that fills the last slot resumes the turn.
+        // No nudge, no compression and no next request while it waits, whatever the step's status says - the resumed step re-detects an overflow or a retry from the same state, and compressing mid-batch would be the worse trade.
+        if (agent.hasOpenBatch()) {
+            keepRunning = false;
+            return result;
+        }
         keepRunning = result.hasToolCall;
 
         final switch (result.status) with (ProcessResult.Status) {

@@ -8,6 +8,7 @@ import llm.agent.protocol : PipelineDisplayGrant;
 import llm.app_agent.ui : PipelineMessageSink, PipelineStreamMessageUpdater;
 import llm.config : LlmConfig;
 import llm.metric.monitor : MetricInvocation, MetricMonitor, ToolCallEvent;
+import llm.msgbus.tools : withMsgbusExcluded;
 import llm.rag.access : DependentStopPort, OwnedRagAccess, RagAccess,
     RagAccessFactory, ServiceLifetimeRegistry;
 import llm.types : IStreamCallback;
@@ -74,8 +75,9 @@ final class PipelineResources : DependentStopPort {
     PipelineGraphResources graphArguments() {
         if (resourcesClosed || ownedRag is null || metricInvocation is null || streamCallback is null)
             throw new Exception("pipeline invocation resources are unavailable");
-        return PipelineGraphResources(grant.invocationConfig, ownedRag,
-                metricInvocation.monitor(), grant.invocationConfig.toolFilter.to(), streamCallback);
+        // No pipeline agent is ever granted a bus client, so the ten msgbus tools stay out of its model-facing array and dispatch filter: an agent without a client advertises no msgbus tool.
+        return PipelineGraphResources(grant.invocationConfig, ownedRag, metricInvocation.monitor(),
+                withMsgbusExcluded(grant.invocationConfig.toolFilter.to()), streamCallback);
     }
 
     ToolCallEvent[] closeMetricDelta() {

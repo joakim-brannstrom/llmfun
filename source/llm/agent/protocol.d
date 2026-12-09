@@ -399,6 +399,12 @@ struct StopTurn {
     string runId;
 }
 
+/// System-wide halt, the same operation as the UI Stop control, differing only in that the pauser expects an ack carrying `sweepId`.
+struct PauseTurn {
+    string requestId;
+    ulong sweepId;
+}
+
 struct ClearChat {
     string requestId;
 }

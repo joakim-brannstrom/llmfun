@@ -877,7 +877,12 @@ toolBroker:
     pipeline:
       description: "Completion tools for agents running in a pipeline"
       tools: [pipelineOutput]
-  hiddenTags: [workarea] # only these groups' members start hidden
+    msgbus:
+      description: "Agent-to-agent messaging: send, ask, publish, topics, timers"
+      tools: [msgbusSend, msgbusPublish, msgbusAsk, msgbusReply,
+              msgbusCreateTopic, msgbusUnsubscribe, msgbusTopics, msgbusWake,
+              msgbusPauseAll, msgbusResumeAll]
+  hiddenTags: [workarea, msgbus] # only these groups' members start hidden
   alwaysOn: [taskDone, listToolTags] # tool names or group names
   neverHideTools: [taskDone] # pool-membership axis, unchanged
 ```
@@ -1238,3 +1243,22 @@ The agent has access to the following tools:
 | Tool | Description |
 |------|-------------|
 | `currentDateTime` | Get current date/time as ISO 8601 string |
+
+### Message Bus
+
+Agent-to-agent messaging (available when the message bus is enabled and the
+agent holds a bus client; see `doc/msgbus.md`). The pause pair
+(`msgbusPauseAll`, `msgbusResumeAll`) is gated to the `supervisor` role.
+
+| Tool | Description |
+|------|-------------|
+| `msgbusSend` | Send a notice to one agent by id; the turn continues |
+| `msgbusPublish` | Publish a notice to every subscriber of a topic; the turn continues |
+| `msgbusAsk` | Send a request to one agent by id; the turn ends and the reply arrives as a new turn |
+| `msgbusReply` | Answer an open request by the id printed on the request |
+| `msgbusCreateTopic` | Create a named topic (owned or shared), or get the existing one |
+| `msgbusUnsubscribe` | Stop receiving a topic granted to the agent |
+| `msgbusTopics` | List every topic in the session |
+| `msgbusWake` | Schedule a notice to yourself after a delay |
+| `msgbusPauseAll` | Pause every agent in the session except yourself |
+| `msgbusResumeAll` | Resume the session after a pause |
