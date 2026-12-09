@@ -165,7 +165,7 @@ class StandardAgentLocalResources : AgentLocalResources {
     }
 
     override void loadAssignedSession(JSONValue document, string sessionId) {
-        this.sessionId = sessionId.idup;
+        this.sessionId = sessionId;
         agent.setCompressionCheckpointSessionId(sessionId);
         agent.chat.clear();
         agent.chat.load(document);
@@ -221,6 +221,7 @@ class StandardAgentLocalResources : AgentLocalResources {
             result.projection.blocks[index] = copy;
         }
         result.inputHistory = agent.getUserQueries().map!(query => query.content.idup).array;
+        result.sessionId = sessionId;
         result.stats = currentStats();
         result.stats.model = result.stats.model.idup;
         return result;

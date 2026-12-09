@@ -20,6 +20,7 @@ import my.path : Path;
 
 private final class RecordingTarget : ViewProjectionTarget {
     AgentViewSnapshot[] replacements;
+    string[][] histories;
     UiTurnData[] turns;
     UiBlockData[] blocks;
     long[] removals;
@@ -28,6 +29,10 @@ private final class RecordingTarget : ViewProjectionTarget {
 
     override void replaceSnapshot(AgentViewSnapshot snapshot) {
         replacements ~= snapshot;
+    }
+
+    override void replaceInputHistory(string[] history) {
+        histories ~= history;
     }
 
     override void upsertTurn(UiTurnUpsert update) {
@@ -62,6 +67,7 @@ private AgentViewSnapshot testSnapshot(ulong revision, bool ready = true, string
     snapshot.projectionRevision = revision;
     snapshot.turns = [UiTurnData(revision, TuiTurnState_Done, 1)];
     snapshot.inputHistory = ["query"];
+    snapshot.sessionId = "session-1";
     snapshot.threadResetGeneration = revision + 10;
     snapshot.pipelineResetGeneration = revision + 20;
     snapshot.runtimeStatus.model = "test-model";
@@ -152,6 +158,49 @@ unittest {
     assert(!receiver.applySnapshot(supersededRetry).accepted);
     assert(receiver.status.projectionRevision == 8);
     assert(target.replacements.length == 2);
+}
+
+@("composer history is reseeded only when the session changes")
+unittest {
+    auto target = new RecordingTarget;
+    auto receiver = new ViewReceiver(target);
+    selectReceiver(receiver);
+
+    auto first = testSnapshot(1);
+    first.sessionId = "session-a";
+    first.inputHistory = ["first query"];
+    assert(receiver.applySnapshot(first).accepted);
+    assert(target.histories.length == 1);
+    assert(target.histories[0] == ["first query"]);
+
+    // Compression, /clear and pipeline brackets replace the whole projection
+    // with a chat-derived history. Same session: the composer history (which
+    // holds locally typed slash commands) must survive.
+    AgentViewReplacement replacement;
+    replacement.turns = [UiTurnData(2, TuiTurnState_Done, 1)];
+    replacement.inputHistory = ["first query", "second query"];
+    replacement.sessionId = "session-a";
+    replacement.threadResetGeneration = 3;
+    replacement.ready = true;
+    AgentViewDelta delta;
+    delta.agentId = "agent-1";
+    delta.attachmentEpoch = 1;
+    delta.projectionRevision = 2;
+    delta.runId = "run-1";
+    delta.payload = AgentViewDeltaPayload(replacement);
+    assert(receiver.applyDelta(delta) == ViewDeltaDisposition.applied);
+    assert(target.histories.length == 1, "a same-session replacement keeps the local history");
+
+    // A session assignment re-seeds the recalled history from the target
+    // session's chat.
+    replacement.sessionId = "session-b";
+    replacement.inputHistory = ["other session query"];
+    replacement.threadResetGeneration = 4;
+    delta.projectionRevision = 3;
+    delta.payload = AgentViewDeltaPayload(replacement);
+    assert(receiver.applyDelta(delta) == ViewDeltaDisposition.applied);
+    assert(target.histories.length == 2);
+    assert(target.histories[$ - 1] == ["other session query"]);
 }
 
 @("detach and reselection immediately invalidate queued content")

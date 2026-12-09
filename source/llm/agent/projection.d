@@ -25,6 +25,7 @@ struct AgentInitialState {
     JSONValue document;
     TypedTurnProjection projection;
     string[] inputHistory;
+    string sessionId;
     AgentStats stats;
 }
 
@@ -498,6 +499,7 @@ final class AgentViewProjection : AgentSnapshotBuilder {
         }
         snapshot.blocks ~= supplementalBlocks;
         snapshot.inputHistory = current.inputHistory;
+        snapshot.sessionId = current.sessionId;
         snapshot.threadResetGeneration = threadGeneration;
         snapshot.pipelineResetGeneration = pipelineGeneration;
         const running = host.lifecycle == AgentLifecycleState.running
@@ -526,6 +528,7 @@ final class AgentViewProjection : AgentSnapshotBuilder {
         replacement.turns = current.turns;
         replacement.blocks = current.blocks;
         replacement.inputHistory = current.inputHistory;
+        replacement.sessionId = current.sessionId;
         replacement.threadResetGeneration = current.threadResetGeneration;
         replacement.pipelineResetGeneration = current.pipelineResetGeneration;
         replacement.runtimeStatus = current.runtimeStatus;
@@ -647,6 +650,7 @@ AgentViewDelta ownedViewDelta(AgentViewDelta source) {
         value.turns = value.turns.dup;
         value.blocks = value.blocks.map!(ownedUiBlock).array;
         value.inputHistory = value.inputHistory.map!(entry => entry.idup).array;
+        value.sessionId = value.sessionId;
         value.runtimeStatus.detail = value.runtimeStatus.detail.idup;
         value.runtimeStatus.model = value.runtimeStatus.model.idup;
         value.pipeline.lastDisplayId = value.pipeline.lastDisplayId.idup;

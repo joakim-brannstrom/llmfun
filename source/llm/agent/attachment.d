@@ -592,6 +592,7 @@ AgentViewSnapshot ownedSnapshot(AgentViewSnapshot source) {
     source.turns = source.turns.dup;
     source.blocks = source.blocks.map!(ownedBlock).array;
     source.inputHistory = source.inputHistory.map!(value => value.idup).array;
+    source.sessionId = source.sessionId;
     source.runtimeStatus.detail = source.runtimeStatus.detail.idup;
     source.runtimeStatus.model = source.runtimeStatus.model.idup;
     source.currentRunId = source.currentRunId.idup;
