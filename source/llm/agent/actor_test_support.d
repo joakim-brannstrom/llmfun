@@ -93,6 +93,9 @@ version (unittest) {
         override void replaceSnapshot(AgentViewSnapshot snapshot) {
         }
 
+        override void replaceInputHistory(string[] history) {
+        }
+
         override void upsertTurn(UiTurnUpsert update) {
         }
 

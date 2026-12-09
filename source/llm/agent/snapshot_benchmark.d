@@ -317,6 +317,9 @@ private final class BenchmarkProjectionTarget : ViewProjectionTarget {
         ready = snapshot.ready;
     }
 
+    override void replaceInputHistory(string[] history) {
+    }
+
     override void upsertTurn(UiTurnUpsert update) {
     }
 

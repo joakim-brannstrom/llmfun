@@ -130,6 +130,11 @@ struct AgentViewSnapshot {
     UiTurnData[] turns;
     UiBlockData[] blocks;
     string[] inputHistory;
+    /// Session whose chat produced `inputHistory`. The receiver re-seeds the
+    /// recalled history only when this identity changes, so locally submitted
+    /// lines (slash commands included, which never enter the chat) survive the
+    /// projection replacements that happen within one session.
+    string sessionId;
     ulong threadResetGeneration, pipelineResetGeneration;
     UiRuntimeStatus runtimeStatus;
     string currentRunId, currentTerminalId;
@@ -156,6 +161,8 @@ struct AgentViewReplacement {
     UiTurnData[] turns;
     UiBlockData[] blocks;
     string[] inputHistory;
+    /// Session whose chat produced `inputHistory` (see AgentViewSnapshot).
+    string sessionId;
     ulong threadResetGeneration, pipelineResetGeneration;
     UiRuntimeStatus runtimeStatus;
     bool ready;

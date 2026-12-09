@@ -10,6 +10,11 @@ import llm.ui.types;
 
 interface ViewProjectionTarget {
     void replaceSnapshot(AgentViewSnapshot snapshot);
+    /// Replaces the recalled composer history. The receiver calls this only
+    /// when the view starts tracking a different session: same-session
+    /// projection replacements must not discard lines the user submitted
+    /// locally (slash commands never enter the chat-derived history).
+    void replaceInputHistory(string[] history);
     void upsertTurn(UiTurnUpsert update);
     void upsertBlock(UiBlockUpsert update);
     void removeTurn(UiTurnRemove update);
@@ -69,6 +74,11 @@ final class ViewReceiver {
         string currentOperationId, currentSnapshotId;
         ulong appliedRevision;
         bool snapshotAccepted;
+        // Composer history is seeded once per session: replacements caused by
+        // compression, clear, pipeline brackets and snapshot retries must keep
+        // the lines the user submitted locally.
+        string historySessionId;
+        bool historySeeded;
 
         string currentRunId, currentTerminalId;
         bool ready;
@@ -198,9 +208,10 @@ final class ViewReceiver {
         auto visibleSnapshot = snapshot;
         if (snapshot.pipeline.status == PipelineAssociationStatus.active)
             visibleSnapshot.ready = false;
-        try
+        try {
             target.replaceSnapshot(visibleSnapshot);
-        catch (Exception e) {
+            seedInputHistory(visibleSnapshot);
+        } catch (Exception e) {
             lastError = e.msg.idup;
             return snapshotAck(snapshot, false, e.msg);
         }
@@ -234,6 +245,7 @@ final class ViewReceiver {
                 if (snapshot.pipeline.status == PipelineAssociationStatus.active)
                     snapshot.ready = false;
                 target.replaceSnapshot(snapshot);
+                seedInputHistory(snapshot);
             });
             if (startsRun)
                 target.setReady(false);
@@ -564,6 +576,19 @@ final class ViewReceiver {
         return matchesSelection(candidateAgent, candidateEpoch) && snapshotAccepted;
     }
 
+    /// Seeds the recalled composer history when the selected view starts
+    /// tracking another session. A snapshot without a session identity keeps
+    /// the legacy always-replace behavior.
+    private void seedInputHistory(AgentViewSnapshot snapshot) {
+        const sameSession = historySeeded && snapshot.sessionId.length != 0
+            && snapshot.sessionId == historySessionId;
+        if (sameSession)
+            return;
+        target.replaceInputHistory(snapshot.inputHistory);
+        historySessionId = snapshot.sessionId.idup;
+        historySeeded = true;
+    }
+
     private AgentViewSnapshot replacementSnapshot(AgentViewDelta delta,
             AgentViewReplacement replacement) const {
         AgentViewSnapshot snapshot;
@@ -575,6 +600,7 @@ final class ViewReceiver {
         snapshot.turns = replacement.turns;
         snapshot.blocks = replacement.blocks;
         snapshot.inputHistory = replacement.inputHistory;
+        snapshot.sessionId = replacement.sessionId;
         snapshot.threadResetGeneration = replacement.threadResetGeneration;
         snapshot.pipelineResetGeneration = replacement.pipelineResetGeneration;
         snapshot.runtimeStatus = replacement.runtimeStatus;

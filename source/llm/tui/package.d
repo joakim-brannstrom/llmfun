@@ -1105,14 +1105,17 @@ private final class TextViewProjectionTarget : ViewProjectionTarget, PipelineVie
     override void replaceSnapshot(AgentViewSnapshot snapshot) {
         owner.ui.threadClear();
         owner.ui.pipelineClear();
-        if (snapshot.inputHistory.length == 0)
-            tuiInitQueryHistory(owner.state, null, 0);
-        else
-            owner.ui.setHistory(snapshot.inputHistory);
         owner.ui.setTurns(toTuiTurns(snapshot.turns), toTuiBlocks(snapshot.blocks));
         owner.ui.setRuntimeStatus(snapshot.runtimeStatus);
         owner.agentReady_ = snapshot.ready;
         owner.ui.setReadyStatus(owner.agentReady_);
+    }
+
+    override void replaceInputHistory(string[] history) {
+        if (history.length == 0)
+            tuiInitQueryHistory(owner.state, null, 0);
+        else
+            owner.ui.setHistory(history);
     }
 
     override void upsertTurn(UiTurnUpsert update) {

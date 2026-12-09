@@ -1215,6 +1215,7 @@ private AgentViewSnapshot cloneSnapshot(AgentViewSnapshot value) {
     foreach (index, block; value.blocks)
         copy.blocks[index] = cloneBlock(block);
     copy.inputHistory = value.inputHistory.dup;
+    copy.sessionId = value.sessionId;
     return copy;
 }
 

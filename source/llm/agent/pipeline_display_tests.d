@@ -158,6 +158,9 @@ private final class PipelineTarget : ViewProjectionTarget, PipelineViewTarget {
             *transcript ~= "replacement";
     }
 
+    override void replaceInputHistory(string[] history) {
+    }
+
     override void upsertTurn(UiTurnUpsert update) {
         turns ~= update.turn;
     }

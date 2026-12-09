@@ -38,13 +38,19 @@ private AgentStatus runPipeline(ref AgentApp app, string query, PipelineGraph gr
         app.sendChatMessage(coder
             ? "assistant: Running coder pipeline: %s" : "assistant: Running plan pipeline: %s",
             query);
-    }, (PipelineResult result) {
-        if (coder && result.wasInterrupted) {
-            app.sendChatMessage("assistant: Pipeline interrupted by user.");
-            return;
-        }
-        app.sendChatMessage(coder ? "assistant: " ~ prettyPrint(result) : prettyPrint(result));
     });
+    // Publish the graph result only after the display bracket has closed. The
+    // close restores the parked main projection with a full replacement, which
+    // erases every block (this notice included) emitted while the bracket was
+    // open; the ready/handshake ordering puts this notice after that restore so
+    // the user keeps the pipeline output.
+    if (outcome.graphReturned) {
+        if (coder && outcome.result.wasInterrupted)
+            app.sendChatMessage("assistant: Pipeline interrupted by user.");
+        else
+            app.sendChatMessage(coder
+                    ? "assistant: " ~ prettyPrint(outcome.result) : prettyPrint(outcome.result));
+    }
     if (outcome.error.length != 0)
         app.sendChatMessage("error: %s", outcome.error);
     return AgentStatus.active;
@@ -124,4 +130,161 @@ unittest {
     assert(!app.pipelineInvocationActive_ && !app.actorPipelineDisplayActive_,
             "no display or input guard survives the refusal");
     assert(sink.countOf("pipelineClear") == 0, "the shell opens no display turn of its own");
+}
+
+version (unittest) {
+    import std.algorithm.searching : canFind, startsWith;
+
+    import llm.agent.protocol : BeginPipelineDisplay, CommandResult,
+        CommandResultKind, EndPipelineDisplay, LaneFenceAck,
+        PipelineDisplayGrant, PipelineLaneEnvelope, PipelineLaneFence,
+        PipelineMetricDelta, PipelineMetricResult;
+    import llm.app_agent.pipeline_invocation : PipelineGraph,
+        PipelineInvocation, PipelineInvocationFactory;
+    import llm.app_agent.ui : TuiRecordingSink, UiMessenger;
+    import llm.config : LlmConfig, RagDatabaseConfig;
+    import llm.metric.monitor : MetricMonitor;
+    import llm.pipeline : PipelineResult;
+    import llm.rag.access : OwnedRagAccess, RagAccess, RagAccessFactory, ServiceLifetimeRegistry;
+    import llm.rag.rag : RAG;
+    import llm.test_util : TestArea, TestEmbedder, testArea;
+    import llm.types : IStreamCallback;
+    import llm.ui.types : UiBlockData;
+    import my.filter : ReFilter;
+    import my.path : Path;
+
+    /// Shared append-only event log; both the control port and the sink push
+    /// into the same object so their relative order is observable.
+    private final class SharedTrace {
+        string[] entries;
+    }
+
+    /// Records the control handshake so the test can pin the result notice
+    /// after the display close, not inside the bracket.
+    private final class OrderedPipelineControl : PipelineControlPort {
+        SharedTrace trace;
+        LlmConfig invocationConfig;
+
+        override CommandResult begin(BeginPipelineDisplay command) {
+            trace.entries ~= "begin";
+            return CommandResult(command.requestId.idup, CommandResultKind.accepted);
+        }
+
+        override PipelineGrantOutcome awaitGrant(string displayId) {
+            trace.entries ~= "grant";
+            return PipelineGrantOutcome(PipelineDisplayGrant("pipeline-agent",
+                    1, displayId.idup, 4096, invocationConfig, "pipeline-model"));
+        }
+
+        override void lane(PipelineLaneEnvelope envelope) {
+        }
+
+        override PipelineMetricResult ingest(PipelineMetricDelta delta) {
+            return PipelineMetricResult(delta.deltaId.idup, true);
+        }
+
+        override LaneFenceAck fence(PipelineLaneFence fence) {
+            trace.entries ~= "fence";
+            return LaneFenceAck(fence.agentId.idup, fence.attachmentEpoch,
+                    fence.displayId.idup, fence.lastSequence, true);
+        }
+
+        override CommandResult end(EndPipelineDisplay command) {
+            trace.entries ~= "end";
+            return CommandResult(command.requestId.idup, CommandResultKind.accepted);
+        }
+
+        override CommandResult awaitClose(string requestId) {
+            trace.entries ~= "close";
+            return CommandResult(requestId.idup, CommandResultKind.succeeded);
+        }
+    }
+
+    /// Hands the shell a real invocation with a scripted graph and the
+    /// recording control above.
+    private final class OrderedPipelineInvocationFactory : PipelineInvocationFactory {
+        private PipelineControlPort control;
+        private RagAccessFactory ragFactory;
+        private ServiceLifetimeRegistry dependents;
+        private PipelineGraph graph;
+
+        this(PipelineControlPort control, RagAccessFactory ragFactory,
+                ServiceLifetimeRegistry dependents, PipelineGraph graph) {
+            this.control = control;
+            this.ragFactory = ragFactory;
+            this.dependents = dependents;
+            this.graph = graph;
+        }
+
+        override PipelineInvocation create(string query, PipelineGraph, void delegate() stop) {
+            return new PipelineInvocation(control, ragFactory, dependents, query, graph, stop);
+        }
+    }
+
+    private PipelineResult scriptedPipelineGraph(string, LlmConfig, RagAccess,
+            MetricMonitor, bool delegate(), ReFilter, IStreamCallback) {
+        return PipelineResult(finalOutput: "scripted output", allSuccess: true, totalDurationMs: 1);
+    }
+
+    /// TuiRecordingSink plus the control trace, so block publication order is
+    /// comparable with the close handshake.
+    private final class TraceRecordingSink : TuiRecordingSink {
+        private SharedTrace trace;
+
+        this(SharedTrace trace) {
+            this.trace = trace;
+        }
+
+        override void blockUpsert(UiBlockData block) {
+            trace.entries ~= "block:" ~ block.body;
+            super.blockUpsert(block);
+        }
+    }
+}
+
+@("the pipeline result notice is published after the display bracket closes")
+unittest {
+    import llm.app_config : UserConfig;
+
+    auto area = testArea("pipeline_result_after_close");
+    scope (exit)
+        area.cleanup();
+
+    auto trace = new SharedTrace;
+    auto control = new OrderedPipelineControl;
+    control.trace = trace;
+    control.invocationConfig = LlmConfig.init;
+    control.invocationConfig.dataDir = area;
+
+    RAG rag;
+    auto ragFactory = new RagAccessFactory(() {
+        rag = new RAG(new TestEmbedder, RagDatabaseConfig("invocation".Path,
+            "invocation", inMemory: true), null);
+        area.addRag(rag);
+        return new OwnedRagAccess(rag);
+    });
+    auto dependents = new ServiceLifetimeRegistry(ragFactory, null);
+
+    auto app = AgentApp(UserConfig.AgentChatConfig.init);
+    auto sink = new TraceRecordingSink(trace);
+    app.uiMsg = new UiMessenger(sink);
+    app.pipelineInvocations_ = new OrderedPipelineInvocationFactory(control,
+            ragFactory, dependents, &scriptedPipelineGraph);
+
+    assert(app.slashCommands_.execute(app, "/code write the fix") == AgentStatus.active);
+
+    size_t closeIndex = size_t.max;
+    size_t resultIndex = size_t.max;
+    foreach (index, entry; trace.entries) {
+        if (entry == "close")
+            closeIndex = index;
+        if (entry.canFind("# Pipeline Result"))
+            resultIndex = index;
+    }
+    assert(closeIndex != size_t.max, "the display close handshake must run");
+    assert(resultIndex != size_t.max, "the pipeline result must reach the UI");
+    assert(resultIndex > closeIndex, "the result notice must be published after the bracket close");
+    assert(trace.entries[resultIndex].startsWith("block:assistant: "), trace.entries[resultIndex]);
+    assert(!app.pipelineInvocationActive_ && !app.actorPipelineDisplayActive_,
+            "the input guard is released after the result notice");
 }
