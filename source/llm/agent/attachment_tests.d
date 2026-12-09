@@ -33,25 +33,19 @@ version (unittest) {
                 failNextSchedule = false;
                 throw new Exception("injected first lifecycle schedule failure");
             }
-            scheduled ~= ScheduledAck(operationId.idup, snapshotId.idup, delay);
+            scheduled ~= ScheduledAck(operationId, snapshotId, delay);
         }
 
         override void cancel(string operationId) {
-            cancelled ~= operationId.idup;
+            cancelled ~= operationId;
         }
     }
 
     private final class FakeSnapshotBuilder : AgentSnapshotBuilder {
         ulong revision = 1;
         size_t builds;
-        char[] mutableBody;
-        char[] mutableHistory;
+        AgentViewSnapshot retained;
         bool failBuild;
-
-        this() {
-            mutableBody = "original body".dup;
-            mutableHistory = "original history".dup;
-        }
 
         override AgentViewSnapshot build(string agentId, ulong attachmentEpoch,
                 string operationId, string snapshotId) {
@@ -65,10 +59,14 @@ version (unittest) {
             snapshot.snapshotId = snapshotId;
             snapshot.projectionRevision = revision;
             UiBlockData block;
-            block.body = cast(string) mutableBody;
+            block.body = "original body";
+            block.resultKeys = ["original key"];
             snapshot.blocks = [block];
-            snapshot.inputHistory = [cast(string) mutableHistory];
-            return snapshot;
+            snapshot.inputHistory = ["original history"];
+            // The offer path sends the value on unchanged, so the builder owns the
+            // shells it hands out while keeping its own state for later builds.
+            retained = snapshot;
+            return ownedSnapshot(snapshot);
         }
 
         override ulong projectionRevision() {
@@ -98,7 +96,7 @@ version (unittest) {
         }
 
         override void attachmentAccepted(string requestId) {
-            acceptedRequests ~= requestId.idup;
+            acceptedRequests ~= requestId;
         }
 
         override void attachmentUnavailable(AttachmentUnavailable outcome) {
@@ -207,7 +205,7 @@ version (unittest) {
             auto lifecycle = attachment.closeRun(terminal.runId, terminal.terminalId);
             outcome.kind = lifecycle.synchronousFailure
                 ? PresentationKind.recoveryRequired : PresentationKind.success;
-            outcome.error = lifecycle.error.idup;
+            outcome.error = lifecycle.error;
             return outcome;
         }
 
@@ -525,14 +523,16 @@ version (unittest) {
     assert(!fixture.attachment.presentationRecoveryRequired);
 }
 
-@("attachment offers own all view value content and fail closed on handoff errors")
-@system unittest {
+@("attachment forwards builder-owned view value arrays and fail closed on handoff errors")
+unittest {
     auto fixture = new AttachmentFixture;
     fixture.attachment.attach(fixture.attachCommand(), true);
-    fixture.builder.mutableBody[0] = 'X';
-    fixture.builder.mutableHistory[0] = 'X';
+    fixture.builder.retained.blocks[0].body = "mutated body";
+    fixture.builder.retained.blocks[0].resultKeys[0] = "mutated key";
+    fixture.builder.retained.inputHistory[0] = "mutated history";
     assert(fixture.sink.snapshots[0].blocks[0].body == "original body");
-    assert(fixture.sink.snapshots[0].inputHistory[0] == "original history");
+    assert(fixture.sink.snapshots[0].blocks[0].resultKeys == ["original key"]);
+    assert(fixture.sink.snapshots[0].inputHistory == ["original history"]);
 
     auto detached = new AttachmentFixture;
     detached.sink.failSnapshotSend = true;

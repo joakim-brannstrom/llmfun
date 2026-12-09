@@ -19,15 +19,15 @@ String toTuiString(string s) {
     return String(s.ptr, s.length);
 }
 
-// Converts an outbound API `String` to a D string (allocates via `idup`, strips trailing null/newline).
+// Converts an outbound API `String` to a D string (strips trailing null/newline, then copies the trimmed range).
 string toString(String s) {
     if (s.len == 0)
         return null;
-    auto r = s.data[0 .. s.len].idup;
+    auto r = s.data[0 .. s.len];
     while (!r.empty && r[$ - 1].among('\0', '\n')) {
         r = r[0 .. $ - 1];
     }
-    return r;
+    return r.idup;
 }
 
 // Typed thread turn/block conversions
@@ -795,7 +795,7 @@ class TextUserInterfaceActor : TUICommands, PipelineLaneCommands {
 
         void injectDroppedPathForTest(long chipId, string path) {
             injectedDropChipId = chipId;
-            injectedDropPath = path.idup;
+            injectedDropPath = path;
         }
     }
 

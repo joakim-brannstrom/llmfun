@@ -324,11 +324,11 @@ private final class ControlledScheduler : ViewAckScheduler {
     string[] cancellations;
 
     override void schedule(string operationId, string snapshotId, Duration delay) {
-        calls ~= Call(operationId.idup, snapshotId.idup, delay);
+        calls ~= Call(operationId, snapshotId, delay);
     }
 
     override void cancel(string operationId) {
-        cancellations ~= operationId.idup;
+        cancellations ~= operationId;
     }
 }
 

@@ -190,7 +190,6 @@ struct AgentApp {
     }
 
     package void acknowledgeAgentStats(AgentStats stats) {
-        stats.model = stats.model.idup;
         acknowledgedStats_ = stats;
         hasAcknowledgedStats_ = true;
     }
@@ -200,7 +199,6 @@ struct AgentApp {
     }
 
     package void acknowledgeSkillManifest(SkillManifestSnapshot snapshot) {
-        snapshot.agentId = snapshot.agentId.idup;
         acknowledgedSkillManifest_ = snapshot;
         hasSkillManifest_ = true;
     }
@@ -868,9 +866,6 @@ private final class InitialViewAckScheduler : ViewAckScheduler {
         auto timeout = view.timeoutFor(operationId, snapshotId);
         if (timeout.operationId.length == 0)
             return;
-        timeout.agentId = timeout.agentId.idup;
-        timeout.operationId = timeout.operationId.idup;
-        timeout.snapshotId = timeout.snapshotId.idup;
         dynDelayedSend(destination, Clock.currTime + delay, "viewAckTimeout", timeout);
     }
 
@@ -1043,7 +1038,7 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
     void drop(long chipId, AbsolutePath path) {
         void reject(string reason) {
             app.sendChatMessage("error: %s", reason);
-            onDropReport(DropReport(chipId, TuiChipStatus_Failed, Path.init, reason.idup));
+            onDropReport(DropReport(chipId, TuiChipStatus_Failed, Path.init, reason));
         }
 
         if (exiting_) {
@@ -1453,7 +1448,7 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
     private void markMainAgentUnavailable(string error) {
         if (mainAgentUnavailableError_.length == 0)
             mainAgentUnavailableError_ = (error.length ? error
-                    : "main agent terminated before its transport was monitored").idup;
+                    : "main agent terminated before its transport was monitored");
         if (shutdownSupervisor_ !is null)
             shutdownSupervisor_.agentUnavailable(mainAgentUnavailableError_);
     }

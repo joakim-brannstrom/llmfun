@@ -210,20 +210,13 @@ class StandardAgentLocalResources : AgentLocalResources {
         result.projection.blocks.length = persistedProjection.blocks.length;
         foreach (index, block; persistedProjection.blocks) {
             auto copy = block;
-            copy.id = block.id.idup;
-            copy.batchId = block.batchId.idup;
-            copy.title = block.title.idup;
-            copy.meta = block.meta.idup;
-            copy.body = block.body.idup;
-            copy.resultKeys = block.resultKeys.map!(value => value.idup).array;
-            copy.resultValues = block.resultValues.map!(value => value.idup).array;
-            copy.resultRaw = block.resultRaw.idup;
+            copy.resultKeys = block.resultKeys.dup;
+            copy.resultValues = block.resultValues.dup;
             result.projection.blocks[index] = copy;
         }
-        result.inputHistory = agent.getUserQueries().map!(query => query.content.idup).array;
+        result.inputHistory = agent.getUserQueries().map!(query => query.content).array;
         result.sessionId = sessionId;
         result.stats = currentStats();
-        result.stats.model = result.stats.model.idup;
         return result;
     }
 
@@ -250,9 +243,9 @@ class StandardAgentLocalResources : AgentLocalResources {
 
     override ModelSelectionSnapshot currentModelSelection(string agentId) {
         ModelSelectionSnapshot selection;
-        selection.agentId = agentId.idup;
+        selection.agentId = agentId;
         selection.activeCodeModelIndex = config.activeCodeModelIndex;
-        selection.model = config.activeModelDisplayName().idup;
+        selection.model = config.activeModelDisplayName();
         return selection;
     }
 
@@ -266,7 +259,7 @@ class StandardAgentLocalResources : AgentLocalResources {
             return outcome;
         }
 
-        outcome.oldModel = config.activeModelDisplayName().idup;
+        outcome.oldModel = config.activeModelDisplayName();
         const index = ifThrown(selector.to!long, -1L);
         if (index >= 0) {
             if (index >= config.codeModels.length) {
@@ -641,7 +634,7 @@ private final class ActorFinalizationPort : RunFinalizationPort {
             outcome.error ~= "; ";
         if (stage.length != 0)
             outcome.error ~= stage ~ ": ";
-        outcome.error ~= error.idup;
+        outcome.error ~= error;
     }
 
     override AgentStats finalStats() {
@@ -785,10 +778,6 @@ class AgentActor {
         resourceFactory = resources;
         sessionPort = sessions;
         this.bootstrap = bootstrap;
-        this.bootstrap.agentId = bootstrap.agentId.idup;
-        this.bootstrap.agentsMdFile = bootstrap.agentsMdFile.idup;
-        this.bootstrap.initialSession.sessionId = bootstrap.initialSession.sessionId.idup;
-        this.bootstrap.initialSession.absolutePath = bootstrap.initialSession.absolutePath.idup;
         this.bootstrap.stableResume.session = ownedSessionSnapshot(bootstrap.stableResume.session);
         this.supervisor = supervisor;
         this.pipelineReplies = pipelineReplies;
@@ -1088,8 +1077,6 @@ class AgentActor {
         }
         if (pipelineDisplayActive && pipelineDisplay !is null) {
             deferredPipelineAttachment = command;
-            deferredPipelineAttachment.requestId = command.requestId.idup;
-            deferredPipelineAttachment.agentId = command.agentId.idup;
             hasDeferredPipelineAttachment = true;
             projection.disableLive();
             if (attachment.currentAgentId.length != 0) {
@@ -1132,8 +1119,7 @@ class AgentActor {
         if (pipelineRestorationPending)
             finishPipelineRestoration();
         if (command.requestId.length != 0)
-            sendCommandResult(CommandResult(command.requestId.idup,
-                    CommandResultKind.succeeded, null));
+            sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
     }
 
     void snapshotAck(SnapshotAck ack) nothrow {
@@ -1217,7 +1203,7 @@ class AgentActor {
     private void handlePipelineMetricDelta(PipelineMetricDelta delta) {
         PipelineMetricResult result;
         if (pipelineDisplay is null) {
-            result.deltaId = delta.deltaId.idup;
+            result.deltaId = delta.deltaId;
             result.error = "pipeline metric ingestion is unavailable";
         } else
             result = pipelineDisplay.ingestMetricDelta(delta);
@@ -1276,7 +1262,7 @@ class AgentActor {
 
     private void handleBeginPipelineDisplay(BeginPipelineDisplay command) {
         if (pipelineDisplay is null) {
-            sendPipelineDisplayResult(CommandResult(command.requestId.idup,
+            sendPipelineDisplayResult(CommandResult(command.requestId,
                     CommandResultKind.rejected, "pipeline display support is unavailable"));
             return;
         }
@@ -1287,7 +1273,7 @@ class AgentActor {
                 && attachment.state == AttachmentState.attached
                 && !attachment.requiredLifecyclePending && !attachment.currentDestination.empty;
             if (!attachable) {
-                sendPipelineDisplayResult(CommandResult(command.requestId.idup, CommandResultKind.rejected,
+                sendPipelineDisplayResult(CommandResult(command.requestId, CommandResultKind.rejected,
                         "pipeline display requires an idle agent with an acknowledged attached view"));
                 return;
             }
@@ -1308,7 +1294,7 @@ class AgentActor {
 
     private void handleEndPipelineDisplay(EndPipelineDisplay command) {
         if (pipelineDisplay is null) {
-            sendPipelineDisplayResult(CommandResult(command.requestId.idup,
+            sendPipelineDisplayResult(CommandResult(command.requestId,
                     CommandResultKind.rejected, "pipeline display support is unavailable"));
             return;
         }
@@ -1332,7 +1318,7 @@ class AgentActor {
         const added = statsPublisher.subscribe(command.subscriber);
         if (added)
             publishCurrentMetadata(command.subscriber);
-        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+        sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
     }
 
     void startTurn(StartTurn command) nothrow {
@@ -1353,7 +1339,7 @@ class AgentActor {
             rejectCommand(command.requestId, "the requested run id is already active");
             return;
         }
-        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.accepted, null));
+        sendCommandResult(CommandResult(command.requestId, CommandResultKind.accepted, null));
         try {
             projection.activateRun();
             localResources.appendQuery(command.query);
@@ -1388,7 +1374,7 @@ class AgentActor {
             return;
         }
         resumeAllowed = false;
-        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.accepted, null));
+        sendCommandResult(CommandResult(command.requestId, CommandResultKind.accepted, null));
         try {
             projection.resumeTurn();
             localResources.resumeTurnProjection();
@@ -1669,11 +1655,9 @@ class AgentActor {
         requestStop();
         if (state == AgentLifecycleState.running || state == AgentLifecycleState.stopping) {
             state = AgentLifecycleState.stopping;
-            sendCommandResult(CommandResult(command.requestId.idup,
-                    CommandResultKind.accepted, null));
+            sendCommandResult(CommandResult(command.requestId, CommandResultKind.accepted, null));
         } else {
-            sendCommandResult(CommandResult(command.requestId.idup,
-                    CommandResultKind.succeeded, null));
+            sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
         }
     }
 
@@ -1863,13 +1847,11 @@ class AgentActor {
                 rejectCommand(command.requestId, outcome.error);
                 return;
             }
-            changed = ModelChanged(command.requestId.idup,
-                    outcome.oldModel.idup, ownedModelSelection(outcome.selection),
+            changed = ModelChanged(command.requestId, outcome.oldModel, ownedModelSelection(outcome.selection),
                     outcome.recomputingPrompt, ownedAgentStats(localResources.currentStats()));
         } catch (Exception e) {
             synchronizeModelChangeState();
-            sendCommandResult(CommandResult(command.requestId.idup,
-                    CommandResultKind.failed, e.msg.idup));
+            sendCommandResult(CommandResult(command.requestId, CommandResultKind.failed, e.msg));
             return;
         }
         synchronizeModelChangeState();
@@ -1880,7 +1862,7 @@ class AgentActor {
         } catch (Exception e)
             logger.errorf("agent %s model result publication failed: %s",
                     bootstrap.agentId, e.msg).collectException;
-        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+        sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
     }
 
     void refreshPrompt(RefreshPrompt command) nothrow {
@@ -1900,11 +1882,10 @@ class AgentActor {
             localResources.rebuildPrompt(true);
             synchronizeAgentMetadata(true);
         } catch (Exception e) {
-            sendCommandResult(CommandResult(command.requestId.idup,
-                    CommandResultKind.failed, e.msg.idup));
+            sendCommandResult(CommandResult(command.requestId, CommandResultKind.failed, e.msg));
             return;
         }
-        sendCommandResult(CommandResult(command.requestId.idup, CommandResultKind.succeeded, null));
+        sendCommandResult(CommandResult(command.requestId, CommandResultKind.succeeded, null));
     }
 
     void continueRun(ContinueRun message) nothrow {
@@ -2168,7 +2149,7 @@ class AgentActor {
         if (!runFinalizer.begin(runId))
             return false;
         clearStopRequest();
-        activeRunId = runId.idup;
+        activeRunId = runId;
         drainAfterAdvance = false;
         lastResultAvailable = false;
         advanceResult = ProcessResult.init;
@@ -2354,7 +2335,7 @@ class AgentActor {
             outcome = sessions.commit(localResources.sessionDocument(),
                     localResources.nextTurnId());
         catch (Exception e)
-            outcome = PersistenceOutcome(PersistenceKind.error, e.msg.idup, true);
+            outcome = PersistenceOutcome(PersistenceKind.error, e.msg, true);
         telemetryOrCreate().recordSaveOutcome(outcome.kind);
         return outcome;
     }
@@ -2442,7 +2423,6 @@ class AgentActor {
 
     private void publishCurrentSkillManifest(WeakAddress subscriber) {
         auto outgoing = publishedSkillManifest;
-        outgoing.agentId = outgoing.agentId.idup;
         scope (exit)
             outgoing = SkillManifestSnapshot.init;
         try
@@ -2465,7 +2445,7 @@ class AgentActor {
 
     private AgentProjectionHostState projectionHostState() {
         return AgentProjectionHostState(pipelineDisplayActive
-                ? AgentLifecycleState.running : state, activeRunId.idup);
+                ? AgentLifecycleState.running : state, activeRunId);
     }
 
     private void pipelineDisplayFinished() {
@@ -2505,7 +2485,7 @@ class AgentActor {
                 attachment.currentAttachmentEpoch, attachment.currentDestination);
         viewRecoveryRequired = false;
         if (requestId.length != 0)
-            sendCommandResult(CommandResult(requestId.idup, CommandResultKind.succeeded, null));
+            sendCommandResult(CommandResult(requestId, CommandResultKind.succeeded, null));
     }
 
     private void publishSessionSwitchFinalization(SessionSwitchFinalization outcome) nothrow {
@@ -2617,17 +2597,16 @@ class AgentActor {
 
     private void finishHistoryCommand(string requestId, string[] failures) {
         if (failures.length == 0) {
-            sendCommandResult(CommandResult(requestId.idup, CommandResultKind.succeeded, null));
+            sendCommandResult(CommandResult(requestId, CommandResultKind.succeeded, null));
             return;
         }
         import std.array : join;
 
-        sendCommandResult(CommandResult(requestId.idup,
-                CommandResultKind.failed, failures.join("; ").idup));
+        sendCommandResult(CommandResult(requestId, CommandResultKind.failed, failures.join("; ")));
     }
 
     private void rejectCommand(string requestId, string error) nothrow {
-        sendCommandResult(CommandResult(requestId.idup, CommandResultKind.rejected, error.idup));
+        sendCommandResult(CommandResult(requestId, CommandResultKind.rejected, error));
     }
 
     private void publishActiveSessionChanged(string operationId, string oldActiveId,
@@ -2717,7 +2696,7 @@ class AgentActor {
         viewSink = null;
         statsPublisher = null;
         closeOwnedRag();
-        auto failure = AgentBootstrapFailed(bootstrap.agentId.idup, state, error.idup);
+        auto failure = AgentBootstrapFailed(bootstrap.agentId, state, error);
         try
             dynSend(supervisor, "agentBootstrapFailed", failure);
         catch (Exception e)
@@ -2745,7 +2724,7 @@ class AgentActor {
         try
             ownedRag.close();
         catch (Exception e) {
-            error = e.msg.idup;
+            error = e.msg;
             logger.errorf("agent %s RAG close failed: %s", bootstrap.agentId,
                     e.msg).collectException;
         }

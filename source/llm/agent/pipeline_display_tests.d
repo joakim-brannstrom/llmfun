@@ -53,11 +53,11 @@ private final class DisplayScheduler : ViewAckScheduler {
     string[] cancellations;
 
     override void schedule(string operationId, string snapshotId, Duration delay) {
-        calls ~= Call(operationId.idup, delay);
+        calls ~= Call(operationId, delay);
     }
 
     override void cancel(string operationId) {
-        cancellations ~= operationId.idup;
+        cancellations ~= operationId;
     }
 }
 
