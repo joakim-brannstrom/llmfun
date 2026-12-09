@@ -160,7 +160,7 @@ The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.
 - `CompositionServices` (`composition_services.d`) is the root. It owns the `RagAccessFactory`, prepares the persistent schema, registers dependents in `ServiceLifetimeRegistry` and finalizes process backends after the barriers; it never shares one raw primary RAG.
 - The main agent and each pipeline invocation open their own complete `OwnedRagAccess` from the factory. Services that use such resources (memory tier, auto-optimize, dialogue/reasoning worker, drop sync, schema preparation) take an `ExternalResourceOwner` lease and confirm it after their last operation. Clients see value-only `RagAccess`; no database, embedder or mutable array escapes it.
 - Shutdown order is commit, bounded index drain, owner-local RAG/resource close, `AgentStopped`, remaining dependent last-operation and owner-close barriers, root backend/final-state cleanup, then system/pool teardown. `app_agent/shutdown_supervisor.d` reports clean, degraded or unconfirmed outcomes, and a `Down` without `AgentStopped` stays unconfirmed.
-- One unexpected death may be replaced once by `app_agent/recovery_supervisor.d` with fresh owner-local resources from the live root factory, the last acknowledged session and the persistent corpus. No work is replayed, and a second death exits non-zero.
+- An `AgentActor` death is terminal: every handler and the run path are `nothrow`, so an `Exception` cannot end the actor, and an `Error` ends the process by design. A `Down` from the main agent is recorded as "agent unavailable" (`markMainAgentUnavailable`) and stops the shell; nothing replaces the incarnation in-process.
 
 ### Chat sessions
 

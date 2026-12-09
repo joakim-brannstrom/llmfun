@@ -15,7 +15,6 @@ version (unittest) {
     import llm.agent.snapshot_benchmark;
     import llm.agent.telemetry;
     import llm.app_agent.operational_metrics;
-    import llm.app_agent.recovery_supervisor : RecoveryStatus;
     import llm.app_agent.shutdown_supervisor : ShutdownCleanupKind, ShutdownResult;
     import llm.rag.access : DependentRecord, DependentState;
     import my.actor;
@@ -494,35 +493,10 @@ version (unittest) {
         agent.terminals = 4;
         metrics.recordAgentSnapshot(agent);
         assert(metrics.snapshot().agent.terminals == 4, "the latest agent snapshot wins");
-        metrics.clearAgentSnapshot();
-        assert(!metrics.snapshot().hasAgentSnapshot,
-                "a replacement transport must not inherit the dead incarnation's counters");
 
         metrics.recordRuntimeMode(AgentRuntimeMode.actor);
-        metrics.observeRecovery(RecoveryStatus(agentId: "agent-shutdown", replacementAttempts: 1));
-        metrics.observeRecovery(RecoveryStatus(agentId: "agent-shutdown", replacementAttempts: 1));
-        metrics.observeRecovery(RecoveryStatus(agentId: "agent-shutdown", replacementAttempts: 2));
-        metrics.recordReplacementFailure(2);
         snapshot = metrics.snapshot();
-        assert(snapshot.restarts == 3);
-        assert(snapshot.lastRestartReason == AgentRestartReason.replacementFailure);
         assert(snapshot.runtimeMode == AgentRuntimeMode.actor);
-
-        auto realOrder = new OperationalMetrics;
-        realOrder.recordReplacementFailure(1);
-        realOrder.observeRecovery(RecoveryStatus(agentId: "agent-real", replacementAttempts: 1));
-        snapshot = realOrder.snapshot();
-        assert(snapshot.restarts == 1,
-                "the host's trailing status read must not count the failed attempt again");
-        assert(snapshot.lastRestartReason == AgentRestartReason.replacementFailure,
-                "the trailing read must not overwrite the failure with a start");
-
-        realOrder.observeRecovery(RecoveryStatus(agentId: "agent-real", replacementAttempts: 2));
-        realOrder.recordReplacementFailure(2);
-        realOrder.observeRecovery(RecoveryStatus(agentId: "agent-real", replacementAttempts: 2));
-        snapshot = realOrder.snapshot();
-        assert(snapshot.restarts == 3,
-                "a started replacement and its failure are two events, one per attempt");
     }
 }
 

@@ -13,6 +13,7 @@ version (unittest) {
     import llm.agent.protocol : AgentStopped, AttachView, CommandResult,
         CommandResultKind, DetachView, ExecutionKind, PersistenceKind,
         PresentationKind, SelectView, Shutdown, StartTurn, TurnTerminal, ViewAckScheduler;
+    import llm.agent.actor : AgentBootstrapFailed;
     import llm.agent.telemetry : AgentRuntimeMode, AgentTelemetrySnapshot;
     import llm.app_agent : AgentDone, AppAgentActor;
     import llm.app_agent.actor_command_client : ActorAgentRequestPort;
@@ -30,7 +31,7 @@ version (unittest) {
     import llm.config : LlmConfig;
     import llm.rag.access : DependentStopPort;
     import llm.session : SessionStore;
-    import llm.test_util : testArea;
+    import llm.test_util : lockGlobalStopTest, testArea, unlockGlobalStopTest;
     import llm.tui : TUICommands;
     import llm.ui.types : UiBlockUpsert, UiDropReport, UiInitHistory, UiLogFile,
         UiPipelineAgentStart, UiPipelineStreamChatMessage,
@@ -39,8 +40,33 @@ version (unittest) {
     import llm.agent.protocol : AgentViewDelta, AgentViewSnapshot,
         AttachmentUnavailable, LifecycleControl, ReadyAck, SnapshotAck;
     import llm.types : ProcessResult;
-    import my.actor : ActorRef, ActorShell, Channel, System, WeakAddress,
-        dynSend, makeAddress, makeSystem, scopedActor;
+    import llm.utility : clearStopAgent;
+    import my.actor : ActorRef, ActorShell, Channel, ExitReason, System,
+        WeakAddress, dynSend, makeAddress, makeSystem, scopedActor, sendExit;
+
+    /// Mimics the agent's bootstrap-failure sequence: publish the typed failure,
+    /// then die without an `AgentStopped` (the reason of the resulting `Down` is
+    /// `SystemError.none`, so the typed failure is the only real cause).
+    private final class FailingBootstrapAgent {
+        private ActorRef self_;
+        private WeakAddress supervisor;
+
+        this(WeakAddress supervisor) {
+            this.supervisor = supervisor;
+        }
+
+        void onSpawn(ActorRef self) @safe {
+            self_ = self;
+        }
+
+        void failBootstrap(string error) {
+            AgentBootstrapFailed failure;
+            failure.agentId = "main";
+            failure.error = error.idup;
+            dynSend(supervisor, "agentBootstrapFailed", failure);
+            self_.forceShutdown();
+        }
+    }
 
     /// Agent-side probe that publishes the execution owner's own telemetry.
     private final class EntryProbeAgent {
@@ -121,6 +147,15 @@ version (unittest) {
 
     @("the interactive shell announces the actor composition and completes typed")
     unittest {
+        // uiTerminated interrupts the agent, which sets the process-global stop
+        // flag: serialize against the other tests that use it and leave it clear.
+        lockGlobalStopTest();
+        scope (exit)
+            unlockGlobalStopTest();
+        clearStopAgent();
+        scope (exit)
+            clearStopAgent();
+
         // The entry runs its shell host on a TaskPool sized by the shared
         // constant; the same pool carries the entry's other owners.
         auto pool = new TaskPool(runtimePoolSize);
@@ -168,6 +203,15 @@ version (unittest) {
 
     @("a shell without a composed root reports host backend finalization")
     unittest {
+        // uiTerminated interrupts the agent, which sets the process-global stop
+        // flag: serialize against the other tests that use it and leave it clear.
+        lockGlobalStopTest();
+        scope (exit)
+            unlockGlobalStopTest();
+        clearStopAgent();
+        scope (exit)
+            clearStopAgent();
+
         auto pool = new TaskPool(runtimePoolSize);
         pool.isDaemon = true;
         auto sys = makeSystem(pool);
@@ -511,14 +555,23 @@ version (unittest) {
         return services;
     }
 
-    @("a second transport install clears the adopted snapshot and agentStopped is adopted")
+    @("an installed transport is adopted and agentStopped is adopted")
     unittest {
+        // beginTestShutdown interrupts the agent, which sets the process-global
+        // stop flag: serialize against the other tests that use it and leave it
+        // clear for them.
+        lockGlobalStopTest();
+        scope (exit)
+            unlockGlobalStopTest();
+        clearStopAgent();
+        scope (exit)
+            clearStopAgent();
+
         auto sys = makeSystem();
         scope (exit)
             sys.shutdown();
         auto root = scopedActor;
         auto first = scopedActor;
-        auto second = scopedActor;
 
         System* noSystem;
         auto shell = sys.spawn!AppAgentActor(UserConfig.init,
@@ -543,21 +596,6 @@ version (unittest) {
                 .then(deliver);
             }, adoptedSnapshot), "the first incarnation's telemetry was adopted");
 
-        bool secondInstalled;
-        assert(awaitFresh!bool((bool installed) => installed,
-                (ActorShell* requesting, void delegate(bool) deliver) {
-                Channel!AppAgentActor(shell, requesting, Clock.currTime + 2.dur!"seconds").probeInstallTransport(
-                second.address()).then(deliver);
-            }, secondInstalled), "the second transport was installed");
-
-        OperationalSnapshot clearedSnapshot;
-        assert(awaitFresh!OperationalSnapshot((OperationalSnapshot value) => !value.hasAgentSnapshot,
-                (ActorShell* requesting, void delegate(OperationalSnapshot) deliver) {
-                Channel!AppAgentActor(shell, requesting, Clock.currTime + 2.dur!"seconds").operationalSnapshot()
-                .then(deliver);
-            }, clearedSnapshot),
-                "a second transport install clears the dead incarnation's snapshot");
-
         auto services = makeProbeServices();
         string shutdownId;
         assert(awaitFresh!string((string value) => value.length != 0,
@@ -575,5 +613,118 @@ version (unittest) {
                 Channel!AppAgentActor(shell, requesting, Clock.currTime + 2.dur!"seconds").testAgentStoppedAdopted()
                 .then(deliver);
             }, adopted), "the shell adopted the execution owner's AgentStopped");
+    }
+
+    @("a dead main agent is terminal: one unavailable shutdown and no replacement")
+    unittest {
+        // Serialize this shutdown window against the other tests that use the
+        // process-global stop flag, and leave the flag clear for them.
+        lockGlobalStopTest();
+        scope (exit)
+            unlockGlobalStopTest();
+        clearStopAgent();
+        scope (exit)
+            clearStopAgent();
+
+        auto pool = new TaskPool(runtimePoolSize);
+        pool.isDaemon = true;
+        auto sys = makeSystem(pool);
+        scope (exit) {
+            sys.shutdown();
+            pool.finish(true);
+        }
+        auto supervisor = scopedActor;
+
+        // Setup is skipped so the fixture needs no composed runtime; the shell
+        // still receives the live system the production entry passes it.
+        auto shell = sys.spawn!AppAgentActor(UserConfig.init,
+                UserConfig.AgentChatConfig.init, &sys, supervisor.address());
+        dynSend(shell, "setSkipStartSetupForTest");
+        dynSend(shell, "start");
+
+        auto agent = sys.spawn!EntryProbeAgent(shell.weakRef, AgentTelemetrySnapshot.init);
+        bool installed;
+        assert(awaitFresh!bool((bool value) => value, (ActorShell* requesting,
+                void delegate(bool) deliver) {
+                Channel!AppAgentActor(shell, requesting, Clock.currTime + 5.dur!"seconds").probeInstallTransport(
+                agent.weakRef).then(deliver);
+            }, installed), "the shell adopted the transport it is about to lose");
+
+        sendExit(agent.weakRef, ExitReason.kill);
+
+        AgentDone done;
+        assert(supervisor.receiveTimeout(5.dur!"seconds", (AgentDone value) {
+                done = value;
+            }), "a dead main agent must stop the shell, not be replaced");
+        assert(done.code == 1, "an unexpected agent death is a failure exit");
+        assert(done.shutdown.cleanup == ShutdownCleanupKind.unconfirmed,
+                "the dead agent's closure is reported as unconfirmed");
+        assert(!done.shutdown.agentStopped, "no AgentStopped can arrive from a dead agent");
+        bool namesDeath;
+        foreach (error; done.shutdown.errors)
+            namesDeath = namesDeath || error.canFind("main agent terminated unexpectedly");
+        assert(namesDeath,
+                "the shutdown result records the death as the shell's agent-unavailable reason");
+
+        assert(!supervisor.receiveTimeout(300.dur!"msecs", (AgentDone second) {
+                assert(false, "the shell must report the death once");
+            }), "the death produces exactly one shutdown event");
+    }
+
+    @("an agent's last typed failure survives its death and names the shutdown reason")
+    unittest {
+        // One worker makes the ordering deterministic: the probe publishes the
+        // typed failure and dies inside one tick, so the shell's next tick sees
+        // the Down (a system message) ahead of the queued publication.
+        auto pool = new TaskPool(1);
+        pool.isDaemon = true;
+        auto sys = makeSystem(pool);
+        scope (exit) {
+            sys.shutdown();
+            pool.finish(true);
+        }
+        auto supervisor = scopedActor;
+
+        auto shell = sys.spawn!AppAgentActor(UserConfig.init,
+                UserConfig.AgentChatConfig.init, &sys, supervisor.address());
+        dynSend(shell, "setSkipStartSetupForTest");
+        dynSend(shell, "start");
+
+        auto agent = sys.spawn!FailingBootstrapAgent(shell.weakRef);
+        bool installed;
+        assert(awaitFresh!bool((bool value) => value, (ActorShell* requesting,
+                void delegate(bool) deliver) {
+                Channel!AppAgentActor(shell, requesting, Clock.currTime + 5.dur!"seconds").probeInstallTransport(
+                agent.weakRef).then(deliver);
+            }, installed), "the shell adopted the failing agent's transport");
+
+        // Serialize this shutdown window against the other tests that use the
+        // process-global stop flag (see the sibling scenario), and leave it clear.
+        lockGlobalStopTest();
+        scope (exit)
+            unlockGlobalStopTest();
+        clearStopAgent();
+        scope (exit)
+            clearStopAgent();
+
+        dynSend(agent, "failBootstrap", "injected bootstrap failure");
+
+        AgentDone done;
+        assert(supervisor.receiveTimeout(5.dur!"seconds", (AgentDone value) {
+                done = value;
+            }), "a dead main agent must stop the shell, not be replaced");
+
+        bool namesBootstrap;
+        bool namesGenericDeath;
+        foreach (error; done.shutdown.errors) {
+            namesBootstrap = namesBootstrap || error.canFind("injected bootstrap failure");
+            namesGenericDeath = namesGenericDeath || error.canFind("terminated unexpectedly");
+        }
+        assert(namesBootstrap,
+                "the agent's queued typed failure must survive the death: " ~ join(
+                    done.shutdown.errors, " | "));
+        assert(!namesGenericDeath,
+                "the reason-less Down must not replace the agent's own failure: " ~ join(
+                    done.shutdown.errors, " | "));
     }
 }
