@@ -5,7 +5,7 @@ module llm.session.tests;
 version (unittest) {
     import std.algorithm : canFind;
     import std.file : exists, readText, write;
-    import std.json : JSONValue, JSONType;
+    import std.json : JSONType, JSONValue, parseJSON;
     import std.path : buildPath;
     import std.string : strip;
 
@@ -887,4 +887,29 @@ unittest {
 
     auto sessions = store.list();
     assert(sessions.length == 1 && sessions[0].id == meta.id, "the store is unchanged");
+}
+
+@("clone() inherits the resume marker of an open-turn session")
+unittest {
+    auto tmpDir = testArea("session_clone_resume_marker");
+    scope (exit)
+        tmpDir.cleanup();
+    auto store = new SessionStore(tmpDir.Path);
+    auto meta = store.create();
+    meta.extra = parseJSON(`{"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    JSONValue doc;
+    doc["messages"] = JSONValue();
+    doc["messages"].array = [];
+    store.save(meta.id, meta, doc);
+
+    auto result = store.clone(meta.id);
+    assert(hasValue(result), "clone should succeed");
+    auto cloneMeta = orElse(result, SessionMeta());
+    auto cloneOpt = store.load(cloneMeta.id);
+    assert(hasValue(cloneOpt));
+    auto cloneSf = orElse(cloneOpt, SessionFile());
+    assert(cloneSf.meta.extra["resume"]["open"].boolean == true,
+            "a clone of an open-turn session is open too");
+    assert(cloneSf.meta.extra["resume"]["runId"].str == "seed-run");
+    assert(cloneSf.meta.extra["resume"]["v"].integer == 1);
 }

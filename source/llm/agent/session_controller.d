@@ -3,6 +3,7 @@
 module llm.agent.session_controller;
 
 import std.json : JSONType, JSONValue, parseJSON;
+import std.typecons : Nullable;
 
 import llm.agent.protocol;
 import llm.agent.session_port;
@@ -36,6 +37,7 @@ final class AgentSessionController {
         bool dirty_;
         bool blocked_;
         string blockedError_;
+        ResumeBoundary committedResume_;
     }
 
     this(AgentSessionPort port)
@@ -169,6 +171,7 @@ final class AgentSessionController {
     SessionMetaSnapshot activateStaged()
     in (hasStaged) {
         meta = ownedSessionSnapshot(staged.meta);
+        reseedCommittedResume();
         dirty_ = false;
         blocked_ = false;
         blockedError_ = null;
@@ -266,6 +269,7 @@ final class AgentSessionController {
                 return result;
             }
             meta = ownedSessionSnapshot(result.meta);
+            reseedCommittedResume();
             result.meta = snapshot();
         } catch (Exception e) {
             result.changed = false;
@@ -280,6 +284,9 @@ final class AgentSessionController {
         meta = SessionMetaSnapshot.init;
         meta.descriptor = descriptor;
         meta.descriptor.writeBlocked = true;
+        // Seeded from the empty snapshot on purpose: a blocked assignment answers `unknown`,
+        // never this value. The call keeps "every meta replacement re-seeds" unconditional.
+        reseedCommittedResume();
         dirty_ = false;
         blocked_ = true;
         blockedError_ = error;
@@ -289,35 +296,78 @@ final class AgentSessionController {
         dirty_ = true;
     }
 
-    PersistenceOutcome commit(JSONValue document, long nextTurn) {
+    /// The boundary as it stands on disk. `unknown` when no valid assignment is loaded.
+    ResumeBoundary resumeBoundary() const @safe nothrow {
+        return hasValidAssignment ? committedResume_ : ResumeBoundary.init;
+    }
+
+    /// Whether this commit would change anything: pending history, or a boundary that
+    /// differs from the committed one.
+    bool needsCommit(Nullable!ResumeBoundary boundary) const @safe {
+        // Pending history is reported even without a writable assignment, so `commit` explains
+        // the refusal instead of the caller reporting "nothing to do".
+        if (dirty_)
+            return true;
+        if (!hasValidAssignment)
+            return false;
+        return knownBoundary(boundary) && boundary.get != committedResume_;
+    }
+
+    /// Empty or `unknown` `boundary` preserves the stored marker.
+    PersistenceOutcome commit(JSONValue document, long nextTurn, Nullable!ResumeBoundary boundary) {
         if (!hasValidAssignment()) {
             return PersistenceOutcome(PersistenceKind.error,
                     "session is blocked or has no valid assignment", dirty_);
         }
-        if (!dirty_)
+        // An `unknown` boundary carries no opinion. The commit preserves the stored marker and
+        // cannot close an open turn.
+        const known = knownBoundary(boundary);
+        const candidateResume = known ? boundary.get : committedResume_;
+        if (!dirty_ && candidateResume == committedResume_)
             return PersistenceOutcome(PersistenceKind.noOp, null, false);
         try {
-            if (meta.extra.type == JSONType.null_)
-                meta.extra = JSONValue.emptyObject;
-            meta.extra["next_turn_id"] = nextTurn;
-            auto saved = port.save(meta.descriptor, ownedSessionSnapshot(meta),
-                    parseJSON(document.toString()));
+            // `meta` is adopted only on success, so a failed save leaves the committed view intact.
+            auto candidate = ownedSessionSnapshot(meta);
+            if (candidate.extra.type == JSONType.null_)
+                candidate.extra = JSONValue.emptyObject;
+            candidate.extra["next_turn_id"] = nextTurn;
+            if (known)
+                candidate.extra["resume"] = encodeResumeBoundary(candidateResume);
+            auto saved = port.save(meta.descriptor, candidate, parseJSON(document.toString()));
             if (!saved.ok())
                 return PersistenceOutcome(PersistenceKind.error, saved.error, true);
+            // These two failures come after the write, so the file can already carry the new
+            // marker while the committed view keeps the previous value until a later commit.
             if (!saved.changed)
                 return PersistenceOutcome(PersistenceKind.error,
-                        "session commit reported no write for dirty history", true);
+                        "session commit reported no write for a pending commit", true);
             if (saved.meta.descriptor.sessionId != meta.descriptor.sessionId
                     || saved.meta.descriptor.absolutePath != meta.descriptor.absolutePath
                     || saved.meta.descriptor.writeBlocked)
                 return PersistenceOutcome(PersistenceKind.error,
                         "session commit changed the assigned session identity", true);
             meta = ownedSessionSnapshot(saved.meta);
+            reseedCommittedResume();
             dirty_ = false;
             return PersistenceOutcome(PersistenceKind.success, null, false);
         } catch (Exception e) {
             return PersistenceOutcome(PersistenceKind.error, e.msg, true);
         }
+    }
+
+    /// Preserve-marker convenience for call sites that do not know the boundary.
+    PersistenceOutcome commit(JSONValue document, long nextTurn) {
+        return commit(document, nextTurn, Nullable!ResumeBoundary.init);
+    }
+
+    /// Last COMMITTED boundary. Re-seeded from `meta.extra` whenever `meta` is replaced.
+    private void reseedCommittedResume() nothrow {
+        committedResume_ = decodeResumeBoundary(meta.extra);
+    }
+
+    /// An empty or `unknown` boundary expresses no opinion about the marker.
+    private static bool knownBoundary(Nullable!ResumeBoundary boundary) @safe {
+        return !boundary.isNull && boundary.get.state != ResumeState.unknown;
     }
 
     private CommandResult cacheStageResult(CommandResult result, string operationId) {

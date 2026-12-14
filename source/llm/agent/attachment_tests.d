@@ -192,12 +192,17 @@ version (unittest) {
 
     private final class AttachmentFinalizationPort : RunFinalizationPort {
         AgentAttachment attachment;
+        bool durable = true;
         size_t terminalPublications;
         size_t statsPublications;
         TurnTerminal[] terminals;
 
         override PersistenceOutcome commitClosedRun() {
             return PersistenceOutcome(PersistenceKind.success, null, false);
+        }
+
+        override bool durableResumeAllowed() {
+            return durable;
         }
 
         override PresentationOutcome closeFinalView(TurnTerminal terminal) {

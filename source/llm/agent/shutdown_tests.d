@@ -597,7 +597,10 @@ version (unittest) {
         gate = factory.gate;
         auto sessions = new ProbeSessions;
         sessions.trace = trace;
-        sessions.remainingSaveFailures = 2;
+        // Turn start is a commit of its own, so the three commits before the shutdown safe
+        // point (turn start, result observer, close) must all fail for the close to report the
+        // persistence error.
+        sessions.remainingSaveFailures = 3;
         auto address = sys.spawn!ProbeActor(factory, sessions,
                 makeBootstrap("agent-shutdown"), supervisor.address(), trace);
         auto downObserver = sys.spawn!DownObserver(supervisor.address(), trace);
@@ -638,7 +641,7 @@ version (unittest) {
         DrainStarted drainStarted;
         assert(awaitValue(supervisor, drainStarted));
         assert(drainStarted.shutdownId == "shutdown-main");
-        assert(sessions.saveCalls == 3, "shutdown did not commit before beginning its drain");
+        assert(sessions.saveCalls == 4, "shutdown did not commit before beginning its drain");
 
         CommandResult duplicateResult;
         assert(awaitValue(supervisor, duplicateResult) && duplicateResult.requestId == "duplicate");
@@ -647,7 +650,7 @@ version (unittest) {
         assert(awaitValue(supervisor, rejectedWork) && rejectedWork.requestId == "new-work");
         assert(rejectedWork.kind == CommandResultKind.rejected);
         assert(gate.count() == 1, "shutdown started a new continuation");
-        assert(sessions.saveCalls == 3, "duplicate shutdown repeated the safe-point commit");
+        assert(sessions.saveCalls == 4, "duplicate shutdown repeated the safe-point commit");
 
         dynSend(address, "diDrained", DiDrained(false));
         dynSend(address, "diDrained", DiDrained(true));
@@ -659,13 +662,13 @@ version (unittest) {
         assert(stopped.commitOutcome.kind == PersistenceKind.success);
         assert(!stopped.commitOutcome.dirty);
         assert(stopped.drainOutcome.kind == DrainKind.success);
-        assert(sessions.saveCalls == 3, "shutdown did not perform its distinct dirty commit");
+        assert(sessions.saveCalls == 4, "shutdown did not perform its distinct dirty commit");
         DownMsg down;
         assert(awaitValue(supervisor, down), "actor terminated before or without AgentStopped");
         trace.record("down");
         assert(down.source == address.weakRef);
         assert(trace.stages() == [
-            "ragOpen", "ragOpen", "process", "save", "save", "terminal",
+            "ragOpen", "ragOpen", "save", "process", "save", "save", "terminal",
             "save", "drain", "release", "ragClose", "stopped", "down"
         ], trace.stages().to!string);
         assert(trace.offCallerThread(),

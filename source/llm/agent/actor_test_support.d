@@ -281,6 +281,7 @@ version (unittest) {
         bool throwOnCommit;
         bool throwOnClose;
         bool throwOnStatsPublication;
+        bool durable = true;
         AgentStats stats;
         SessionMetaSnapshot session;
         TurnTerminal[] terminals;
@@ -295,6 +296,10 @@ version (unittest) {
             if (throwOnCommit)
                 throw new Exception("injected commit failure");
             return PersistenceOutcome(PersistenceKind.success, null, false);
+        }
+
+        override bool durableResumeAllowed() {
+            return durable;
         }
 
         override PresentationOutcome closeFinalView(TurnTerminal terminal) {

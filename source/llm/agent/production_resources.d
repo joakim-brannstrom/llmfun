@@ -12,7 +12,6 @@ import my.path : AbsolutePath, Path;
 
 import llm.agent.actor : AgentBootstrap, AgentLocalResources,
     AgentResourceFactory, StandardAgentLocalResources;
-import llm.agent.session_controller : ownedSessionSnapshot;
 import llm.config : LlmConfig;
 import llm.metric.monitor : MetricMonitor;
 import llm.rag.access : RagAccess, RagAccessFactory;
@@ -70,7 +69,6 @@ LlmConfig cloneLlmConfig(LlmConfig source) {
 AgentBootstrap cloneAgentBootstrap(AgentBootstrap source) {
     AgentBootstrap result = source;
     result.config = cloneLlmConfig(source.config);
-    result.stableResume.session = ownedSessionSnapshot(source.stableResume.session);
     return result;
 }
 
