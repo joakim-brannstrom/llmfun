@@ -84,6 +84,7 @@ Every session file is a JSON object:
 | `createdAt` | integer | Unix seconds when the session was created |
 | `updatedAt` | integer | Unix seconds of the last save; bumped on every save |
 | `messages` | array | Chat messages as produced by `Chat.toSaveJson()` |
+| `resume` | object | Durable resume boundary: `{"v":1,"open":<bool>,"runId":"<id>"}`. `open:true` means the last durable state is inside a turn that has not finished, so `/continue` may run it again. `runId` is diagnostic only. Absent means closed. |
 | *other keys* | any | Unknown header keys are preserved and round-trip on save (see below) |
 
 `messageCount`, `userMessageCount`, and `preview` are **not stored** — they are computed from `messages` on load/list/save:
@@ -209,7 +210,26 @@ The in-memory chat is persisted back to the assigned session file:
 - **At run close** - `AgentRunFinalizer` commits the closed-run document once, before the terminal is published.
 - **At shutdown** - the shutdown controller commits before the bounded index drain and the owner-local resource close, and reports the commit outcome in `AgentStopped`.
 
-The commit is dirty-gated on the agent side, and every code path that appends persisted content marks the document dirty. A failed commit keeps the previous file and the caller's dirty state, so the next attempt retries it.
+A commit happens when the document is dirty **or when the resume boundary changes**, and turn
+start is committed before the first model call, so a run that is killed mid-turn is resumable.
+A commit that does not know the boundary (compression, shutdown) preserves the stored value
+instead of writing a guess. A failed commit keeps the previous file and the caller's dirty
+state, so the next attempt retries it.
+
+### Resume boundary
+
+The header key `resume` records whether the last durable state of the session is an unfinished
+turn. It is written by the same commit as `messages`, so the marker and the transcript can never
+disagree, and it survives a restart, a `/switch` and a history compression.
+
+- `open:true` - `/continue` (`/c`) continues the interrupted turn **including after a restart
+  and after a history compression**.
+- **It re-runs the step that was in flight**, so a shell command or a file edit whose result was
+  never committed runs again: the contract is at-least-once, not exactly-once.
+- When the last durable turn is complete, `/c` is refused and the reason is shown.
+- `/clear` closes the boundary, and `/clone` copies it (a clone of a live turn is resumable too).
+- `AgentActorStatus.resumeAllowed` publishes the same durable permission, so a client can
+  disable `/c` instead of offering a command that will be refused.
 
 ### Slash Commands
 

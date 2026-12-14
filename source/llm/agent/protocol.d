@@ -3,6 +3,7 @@
 module llm.agent.protocol;
 
 import core.time : Duration, msecs;
+import std.json : JSONType, JSONValue;
 import std.sumtype : SumType;
 
 import llm.agent.session_port : AgentSessionDescriptor, SessionMetaSnapshot;
@@ -94,15 +95,179 @@ struct PersistenceOutcome {
     bool dirty;
 }
 
+/// Durable permission to continue the last turn of a session (`extra["resume"]`).
+enum ResumeState : ubyte {
+    unknown, // no valid session assignment is loaded: nothing is known
+    closed, // key absent or open:false (a schema version this build cannot read is unreadable)
+    unreadable, // key present but malformed (not an object, non-bool open, v out of range)
+    open // open:true: the last durable state is inside an unfinished turn
+}
+
+/// Schema version written into `extra["resume"]["v"]`.
+enum resumeMarkerVersion = 1;
+
+/// Hard cap for the diagnostic run id carried by the marker.
+enum maxResumeRunIdBytes = 256;
+
+/// Value form of the `extra["resume"]` header key. Copyable, no I/O.
+struct ResumeBoundary {
+    ResumeState state = ResumeState.unknown;
+    /// Diagnostic only: the run that opened the turn. Never used for gating.
+    string runId;
+    /// Written schema version. It is `resumeMarkerVersion` for every readable value, 0 otherwise.
+    /// (`version` is a D keyword, hence the longer name.)
+    int schemaVersion;
+
+    bool isOpen() const @safe pure nothrow {
+        return state == ResumeState.open;
+    }
+}
+
+/// The boundary to write for a turn that has not finished.
+/// Keeps `runId` only when it is at most `maxResumeRunIdBytes` (otherwise the id is
+/// dropped, matching the read rule). Run ids are ASCII by construction.
+ResumeBoundary resumeOpen(string runId) @safe pure nothrow {
+    auto boundary = ResumeBoundary(ResumeState.open, null, resumeMarkerVersion);
+    if (runId.length <= maxResumeRunIdBytes)
+        boundary.runId = runId;
+    return boundary;
+}
+
+/// The boundary to write for a completed turn and for `/clear`.
+ResumeBoundary resumeClosed() @safe pure nothrow {
+    return ResumeBoundary(ResumeState.closed, null, resumeMarkerVersion);
+}
+
+/// Total read of `extra["resume"]`. Never throws, never logs.
+ResumeBoundary decodeResumeBoundary(JSONValue extra) @safe nothrow {
+    try
+        return decodeResumeMarker(extra);
+    catch (Exception)
+        return ResumeBoundary(ResumeState.unreadable, null, 0);
+}
+
+/// Canonical JSON for `extra["resume"]`: `{"v":1,"open":<bool>}` plus `"runId"` when set.
+/// `open` encodes open and every other state encodes as closed. The written schema version is
+/// always the one this build reads, so a marker we write is a marker we can read back - which
+/// also caps the run id here, not only in `resumeOpen`. Fields this build does not know are
+/// dropped rather than merged: the encoder is canonical, and no reader depends on them.
+JSONValue encodeResumeBoundary(ResumeBoundary boundary) @safe {
+    auto marker = JSONValue.emptyObject;
+    marker["v"] = resumeMarkerVersion;
+    marker["open"] = boundary.isOpen;
+    if (boundary.runId.length != 0 && boundary.runId.length <= maxResumeRunIdBytes)
+        marker["runId"] = boundary.runId;
+    return marker;
+}
+
+/// Separated from `decodeResumeBoundary` because the JSON accessors throw:
+/// the entry point must stay `nothrow` and every caller treats a refusal as safety-critical.
+private ResumeBoundary decodeResumeMarker(JSONValue extra) @safe {
+    if (extra.type != JSONType.object)
+        return ResumeBoundary(ResumeState.closed, null, resumeMarkerVersion);
+    const marker = "resume" in extra.objectNoRef;
+    if (marker is null)
+        return ResumeBoundary(ResumeState.closed, null, resumeMarkerVersion);
+    if (marker.type != JSONType.object)
+        return ResumeBoundary(ResumeState.unreadable, null, 0);
+
+    const fields = marker.objectNoRef;
+    if (auto rawSchemaVersion = "v" in fields) {
+        // Only what `parseJSON` produces for a version-shaped value counts. Anything else
+        // (string, float, boolean, container) is a marker this build cannot read.
+        const readable = rawSchemaVersion.type == JSONType.integer
+            && rawSchemaVersion.integer >= 1 && rawSchemaVersion.integer <= resumeMarkerVersion;
+        if (!readable)
+            return ResumeBoundary(ResumeState.unreadable, null, 0);
+    }
+
+    const rawOpen = "open" in fields;
+    if (rawOpen is null || (rawOpen.type != JSONType.true_ && rawOpen.type != JSONType.false_))
+        return ResumeBoundary(ResumeState.unreadable, null, 0);
+
+    auto boundary = ResumeBoundary(rawOpen.type == JSONType.true_
+            ? ResumeState.open : ResumeState.closed, null, resumeMarkerVersion);
+    if (auto rawRunId = "runId" in fields)
+        if (rawRunId.type == JSONType.string && rawRunId.str.length <= maxResumeRunIdBytes)
+            boundary.runId = rawRunId.str.idup;
+    return boundary;
+}
+
+@("a resume marker decodes by the documented read table")
+@safe unittest {
+    import std.json : parseJSON;
+
+    assert(decodeResumeBoundary(JSONValue.init) == resumeClosed(), "a null extra is closed");
+    assert(decodeResumeBoundary(parseJSON(`{}`)) == resumeClosed(), "an absent key is closed");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":false}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0), "a missing open is not a bool");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":"yes"}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":true}}`)) == resumeOpen(""));
+    assert(decodeResumeBoundary(
+            parseJSON(`{"resume":{"open":true,"runId":"run-9"}}`)) == resumeOpen("run-9"));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":false}}`)) == resumeClosed());
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":false,"runId":"run-9"}}`)) == ResumeBoundary(
+            ResumeState.closed, "run-9", resumeMarkerVersion));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":1,"open":true}}`)) == resumeOpen(""));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":0,"open":true}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":2,"open":true}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0), "a future schema is not guessed at");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":"1","open":true}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0));
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":1.5,"open":true}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0), "a float version is not an integer");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"v":true,"open":true}}`)) == ResumeBoundary(
+            ResumeState.unreadable, null, 0), "a bool version is not an integer");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":true,"runId":7}}`)) == resumeOpen(""));
+    assert(decodeResumeBoundary(parseJSON(`{"title":"x","resume":{"open":true,"future":[1,2]}}`)) == resumeOpen(""),
+            "unknown fields inside the marker are ignored");
+    assert(decodeResumeBoundary(parseJSON(`{"resume":{"open":false}}`)) == decodeResumeBoundary(
+            parseJSON(`{}`)), "absent equals open:false, so nothing is rewritten");
+}
+
+@("a resume marker round trips and drops an oversized run id")
+@safe unittest {
+    import std.json : parseJSON;
+
+    static JSONValue asExtra(JSONValue marker) @safe {
+        auto extra = JSONValue.emptyObject;
+        extra["resume"] = marker;
+        return extra;
+    }
+
+    const encoded = encodeResumeBoundary(resumeOpen("run-7-run"));
+    assert(encoded["v"].integer == resumeMarkerVersion);
+    assert(encoded["open"].type == JSONType.true_);
+    assert(encoded["runId"].str == "run-7-run");
+    assert(decodeResumeBoundary(asExtra(encoded)) == resumeOpen("run-7-run"));
+
+    auto oversized = new char[maxResumeRunIdBytes + 44];
+    oversized[] = 'r';
+    const longId = oversized.idup;
+    assert(resumeOpen(longId).runId.length == 0, "an oversized id is dropped on write");
+    assert(resumeOpen(longId).state == ResumeState.open);
+    const decodedLong = decodeResumeBoundary(
+            parseJSON(`{"resume":{"open":true,"runId":"` ~ longId ~ `"}}`));
+    assert(decodedLong.runId.length == 0 && decodedLong.isOpen, "and dropped on read");
+
+    const handBuilt = encodeResumeBoundary(ResumeBoundary(ResumeState.open,
+            longId, resumeMarkerVersion));
+    assert(!("runId" in handBuilt), "the encoder caps the id as well, so its output stays readable");
+    assert(handBuilt["open"].type == JSONType.true_);
+
+    const defaultEncoded = encodeResumeBoundary(ResumeBoundary.init);
+    assert(defaultEncoded["open"].type == JSONType.false_, "unknown never reaches the file");
+    assert(decodeResumeBoundary(asExtra(defaultEncoded)) == resumeClosed());
+    assert(resumeClosed().schemaVersion == resumeMarkerVersion);
+}
+
 struct PresentationOutcome {
     PresentationKind kind;
     string error;
-}
-
-/// Value-only boundary from an acknowledged committed terminal to a replacement incarnation.
-struct StableResumeCheckpoint {
-    SessionMetaSnapshot session;
-    bool resumeAllowed;
 }
 
 struct TurnTerminal {

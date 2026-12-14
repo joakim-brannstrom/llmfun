@@ -477,7 +477,7 @@ In the interactive `agent` command, the following slash commands are available (
 | `/help` | Show the help message with all slash commands |
 | `/quit`, `/q`, `/exit` | Exit the agent |
 | `/stop` | Stop the currently active query (cooperative, not a hard kill) |
-| `/continue`, `/c`, `/cont` | Resume the last query after an interrupted run |
+| `/continue`, `/c`, `/cont` | Resume the last query after an interrupted run, including after a restart. The interrupted step re-runs |
 | `/compact` | Force compress the chat history (summarize older messages to save context space) |
 | `/sessions` | List chat sessions (index, id, title, preview) |
 | `/switch <n\|id\|title>` | Switch to another session |

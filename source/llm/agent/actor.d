@@ -8,6 +8,7 @@ import std.conv : to;
 import std.datetime : Clock;
 import std.exception : collectException, ifThrown;
 import std.json : JSONType, JSONValue;
+import std.typecons : Nullable, nullable;
 
 public import llm.agent.projection : AgentInitialState;
 
@@ -47,7 +48,6 @@ struct AgentBootstrap {
     LlmConfig config;
     bool noCwdConfig;
     string agentsMdFile;
-    StableResumeCheckpoint stableResume;
 }
 
 struct AgentBootstrapReady {
@@ -101,6 +101,11 @@ interface AgentLocalResources : AgentProjectionSource {
     void beginPipelineTurn();
     void appendQuery(string query);
     void beginRun();
+    /// Reset the process-wide run facts so `!taskDone()` always describes the current turn.
+    /// Called at run acceptance (before turn-start compression) and on session load. It must not
+    /// throw, because a throwing acceptance would leave the actor inside `startTurn`'s catch with
+    /// a half-accepted run.
+    void resetRunFacts() nothrow;
     ProcessResult advance(out bool keepRunning, void delegate(ProcessResult) resultObserver);
     void observeResult(ProcessResult result);
     bool taskDone();
@@ -176,6 +181,7 @@ class StandardAgentLocalResources : AgentLocalResources {
         agent.seedBrokerFromChat();
         driver = new AgentRunDriver(agent);
         zeroRuntimeStats = false;
+        resetRunFacts();
     }
 
     override void installProjection(AgentViewProjection projection) {
@@ -349,6 +355,11 @@ class StandardAgentLocalResources : AgentLocalResources {
 
     override void beginRun() {
         driver.beginRun();
+    }
+
+    override void resetRunFacts() nothrow {
+        agent.taskDone_ = false;
+        agent.taskDoneMessage_ = null;
     }
 
     override ProcessResult advance(out bool keepRunning, void delegate(ProcessResult) observer) {
@@ -584,7 +595,11 @@ private final class ActorFinalizationPort : RunFinalizationPort {
     }
 
     override PersistenceOutcome commitClosedRun() {
-        return actor.commitActiveSession();
+        return actor.commitActiveSession(actor.resumeMarker(actor.turnStillOpen()));
+    }
+
+    override bool durableResumeAllowed() {
+        return actor.durableResumeAllowed();
     }
 
     override PresentationOutcome closeFinalView(TurnTerminal terminal) {
@@ -756,6 +771,9 @@ class AgentActor {
         bool continuationSent;
         AgentLifecycleState state = AgentLifecycleState.construction;
         string activeRunId;
+        /// Run being closed, captured before `closeCurrentRun` clears `activeRunId`.
+        /// Only names the closed marker, and nothing decides on it.
+        string closingRunId;
         string expectedContinuationId;
         /// Run IDs are unique per incarnation, and lifetime continuation IDs prevent ABA even on invalid run-ID reuse.
         ulong continuationSequence;
@@ -778,7 +796,6 @@ class AgentActor {
         resourceFactory = resources;
         sessionPort = sessions;
         this.bootstrap = bootstrap;
-        this.bootstrap.stableResume.session = ownedSessionSnapshot(bootstrap.stableResume.session);
         this.supervisor = supervisor;
         this.pipelineReplies = pipelineReplies;
         this.telemetry = telemetry;
@@ -991,7 +1008,7 @@ class AgentActor {
                     localResources.loadAssignedSession(loaded.document,
                             loaded.meta.descriptor.sessionId);
                     sessions.activateStaged();
-                    restoreStableResumeCheckpoint();
+                    restoreResumeMarker();
                 } catch (Exception e) {
                     telemetryOrCreate().recordLoadFailure();
                     recoveryNotice = recoverInitialSession(e.msg);
@@ -1345,6 +1362,10 @@ class AgentActor {
             localResources.appendQuery(command.query);
             sessions.markDirty();
             compressForTurnStart();
+            // The query and any turn-start compression are durable before the
+            // first model call, so a kill here is resumable. A failed commit is recorded
+            // and repaired by the next commit and never aborts the turn.
+            commitActiveSession(resumeMarker(true));
             projection.beginQuery(command.query);
             localResources.beginQueryProjection(command.query);
             localResources.beginRun();
@@ -1364,9 +1385,27 @@ class AgentActor {
     }
 
     private void handleResumeTurn(ResumeTurn command) {
-        if (!canAcceptRun || !resumeAllowed || command.runId.length == 0) {
+        if (!canAcceptRun) {
             rejectCommand(command.requestId,
-                    "resume requires waiting state, a stable resumable boundary and a run id");
+                    "resume requires an idle agent (state: " ~ state.to!string ~ ")");
+            return;
+        }
+        if (command.runId.length == 0) {
+            rejectCommand(command.requestId, "resume requires a run id");
+            return;
+        }
+        const boundary = sessions is null ? ResumeBoundary.init : sessions.resumeBoundary();
+        final switch (boundary.state) {
+        case ResumeState.open:
+            break;
+        case ResumeState.closed:
+            rejectCommand(command.requestId,
+                    "resume requires an open turn: the last durable turn is complete");
+            return;
+        case ResumeState.unreadable:
+        case ResumeState.unknown:
+            rejectCommand(command.requestId,
+                    "resume requires an open turn: the session resume marker is unreadable");
             return;
         }
         if (!acceptRunIdentity(command.runId)) {
@@ -1379,6 +1418,10 @@ class AgentActor {
             projection.resumeTurn();
             localResources.resumeTurnProjection();
             compressForTurnStart();
+            // The resumed query and any turn-start compression are durable before the
+            // first model call, so a kill here is resumable. A failed commit is recorded
+            // and repaired by the next commit and never aborts the turn.
+            commitActiveSession(resumeMarker(true));
             localResources.beginRun();
             publishRunStats();
             scheduleNextContinuation();
@@ -1423,7 +1466,7 @@ class AgentActor {
             kind = CommandResultKind.failed;
             error = "the actual active session does not match the deletion successor";
         } else {
-            error = publishAssignedActivation();
+            error = completeAssignedActivation();
             kind = error.length == 0 ? CommandResultKind.succeeded : CommandResultKind.failed;
             if (kind == CommandResultKind.failed)
                 telemetryOrCreate().recordDeletePartialOutcome();
@@ -1465,7 +1508,7 @@ class AgentActor {
         auto changed = sessions.activateSuccessor(command,
                 () => localResources.sessionDocument(), (JSONValue document, string sessionId) {
             localResources.loadAssignedSession(document, sessionId);
-        }, () => publishAssignedActivation());
+        }, () => completeAssignedActivation());
         if (sessions.sessionBlocked)
             state = AgentLifecycleState.blocked;
         if (changed.result.kind == CommandResultKind.failed
@@ -1617,27 +1660,10 @@ class AgentActor {
             return;
         }
 
-        state = AgentLifecycleState.waiting;
-        resumeAllowed = false;
-        viewRecoveryRequired = false;
-        string[] failures;
-        try
-            projection.replaceAssignedState();
-        catch (Exception e)
-            appendFailure(failures, "assigned-session projection", e.msg);
-        try
-            publishAssignedSessionStats();
-        catch (Exception e)
-            appendFailure(failures, "assigned-session stats", e.msg);
-        try
-            synchronizeAgentMetadata(true);
-        catch (Exception e)
-            appendFailure(failures, "assigned-session metadata", e.msg);
-        import std.array : join;
-
-        publishActiveSessionChanged(command.requestId, current.descriptor.sessionId,
-                sessions.snapshot().descriptor.sessionId, sessions.snapshot(), failures.length == 0
-                ? CommandResultKind.succeeded : CommandResultKind.failed, failures.join("; "));
+        const activationFailures = completeAssignedActivation();
+        publishActiveSessionChanged(command.requestId, current.descriptor.sessionId, sessions.snapshot()
+                .descriptor.sessionId, sessions.snapshot(), activationFailures.length == 0
+                ? CommandResultKind.succeeded : CommandResultKind.failed, activationFailures);
     }
 
     void stopTurn(StopTurn command) nothrow {
@@ -1746,7 +1772,7 @@ class AgentActor {
         } catch (Exception e)
             appendFailure(failures, "pipeline clear", e.msg);
 
-        auto persistence = commitActiveSession();
+        auto persistence = commitActiveSession(resumeMarker(false));
         if (persistence.kind == PersistenceKind.error)
             appendFailure(failures, "clear commit", persistence.error);
         try {
@@ -1755,7 +1781,9 @@ class AgentActor {
             emitStats(stats, false);
         } catch (Exception e)
             appendFailure(failures, "clear stats publication", e.msg);
-        resumeAllowed = false;
+        // The durable marker decides: on a successful clear it is closed, on a failed commit it
+        // is the last durable value.
+        resumeAllowed = durableResumeAllowed();
         if (failures.length == 0) {
             try {
                 projection.publishNotice(
@@ -1802,6 +1830,7 @@ class AgentActor {
             appendFailure(failures, "forced compression", e.msg);
         }
 
+        // Compression changes history, never the boundary.
         if (changed) {
             auto persistence = commitActiveSession();
             if (persistence.kind == PersistenceKind.error)
@@ -2109,9 +2138,11 @@ class AgentActor {
                         .stopping);
     }
 
-    private string publishAssignedActivation() {
+    /// The one activation-complete path. Every session activation ends here, so the
+    /// permission is restored from the newly loaded session exactly once.
+    private string completeAssignedActivation() {
         state = AgentLifecycleState.waiting;
-        resumeAllowed = false;
+        restoreResumeMarker();
         viewRecoveryRequired = false;
         string[] failures;
         try
@@ -2152,6 +2183,9 @@ class AgentActor {
         activeRunId = runId;
         drainAfterAdvance = false;
         lastResultAvailable = false;
+        // Before `compressForTurnStart` reads them: the new turn has no observable result yet,
+        // so a throw during turn setup must not close it as completed.
+        localResources.resetRunFacts();
         advanceResult = ProcessResult.init;
         advancePhase = AdvancePhase.beforeResult;
         resumeAllowed = false;
@@ -2184,7 +2218,13 @@ class AgentActor {
         localResources.observeResult(result);
         if (result.chat.length != 0)
             sessions.markDirty();
-        commitActiveSession();
+        // The turn is unfinished until the decision below says otherwise. A failed write
+        // must not abort the turn, but `/continue` after a restart depends on this marker, so
+        // the failure has to be visible.
+        auto persistence = commitActiveSession(resumeMarker(true));
+        if (persistence.kind == PersistenceKind.error)
+            logger.errorf("agent %s resume boundary commit failed: %s",
+                    bootstrap.agentId, persistence.error).collectException;
         publishRunStats();
         advancePhase = AdvancePhase.decision;
     }
@@ -2194,7 +2234,6 @@ class AgentActor {
         terminal.runId = activeRunId;
         terminal.execution.kind = ExecutionKind.failed;
         terminal.execution.error = "turn setup failed after run acceptance: " ~ error;
-        terminal.resumeAllowed = false;
         finishRun(terminal);
     }
 
@@ -2205,7 +2244,6 @@ class AgentActor {
             ? ExecutionKind.processResult : ExecutionKind.failed;
         terminal.execution.result = advanceResult;
         terminal.execution.error = advanceFailureLabel() ~ error;
-        terminal.resumeAllowed = lastResultAvailable && stableResumeAllowed();
         if (advancePhase == AdvancePhase.observer) {
             terminal.presentation.kind = PresentationKind.failure;
             terminal.presentation.error = "result observer failed: " ~ error;
@@ -2241,50 +2279,32 @@ class AgentActor {
         terminal.execution.kind = stopped ? ExecutionKind.stopped : completed
             ? ExecutionKind.completed : ExecutionKind.processResult;
         terminal.execution.result = advanceResult;
-        terminal.resumeAllowed = lastResultAvailable && stableResumeAllowed();
         finishRun(terminal);
     }
 
-    private void restoreStableResumeCheckpoint() {
+    /// The durable resume permission: the committed marker's `open` bit and nothing else.
+    private bool durableResumeAllowed() const @safe nothrow {
+        return sessions !is null && sessions.resumeBoundary().isOpen;
+    }
+
+    /// Re-derive the permission from the committed durable marker. No bootstrap field
+    /// and no run fact is consulted.
+    /// `nothrow` is a safety contract, not a style choice: the call at `handleStart` sits inside
+    /// a `try` whose `catch` calls `recoverInitialSession()`, which blocks the session and stages
+    /// a fresh one - a throw here would replace the user's session.
+    private void restoreResumeMarker() nothrow {
         lastResultAvailable = false;
-        resumeAllowed = false;
-        const checkpoint = bootstrap.stableResume;
-        if (!checkpoint.resumeAllowed || checkpoint.session.documentRevision.length == 0
-                || sessions.dirty
-                || bootstrap.initialSession.sessionId != checkpoint.session.descriptor.sessionId) {
-            return;
-        }
-        const loaded = sessions.snapshot();
-        if (!sameStableResumeSession(checkpoint.session, loaded) || !stableResumeAllowed()) {
-            return;
-        }
-        lastResultAvailable = true;
-        resumeAllowed = true;
-    }
-
-    private static bool sameStableResumeSession(const SessionMetaSnapshot left,
-            const SessionMetaSnapshot right) {
-        return left.descriptor.sessionId == right.descriptor.sessionId
-            && left.descriptor.absolutePath == right.descriptor.absolutePath
-            && left.descriptor.writeBlocked == right.descriptor.writeBlocked && left.documentRevision.length != 0
-            && left.documentRevision == right.documentRevision && left.title == right.title
-            && left.createdAt == right.createdAt && left.updatedAt == right.updatedAt
-            && left.messageCount == right.messageCount && left.userMessageCount == right.userMessageCount
-            && left.preview == right.preview && left.extra == right.extra;
-    }
-
-    private bool stableResumeAllowed() {
-        try
-            return !localResources.taskDone();
-        catch (Exception e) {
-            logger.errorf("agent %s resume-state inspection failed: %s",
-                    bootstrap.agentId, e.msg).collectException;
-            return false;
-        }
+        resumeAllowed = durableResumeAllowed();
+        logger.tracef("agent %s resume permission restored open:%s",
+                bootstrap.agentId, resumeAllowed).collectException;
     }
 
     private void finishRun(TurnTerminal terminal) {
-
+        // `closeCurrentRun` clears `activeRunId`, so the run being closed is captured here.
+        // The close commit names it, and nothing else reads it.
+        closingRunId = terminal.runId;
+        scope (exit)
+            closingRunId = null;
         const nextState = drainAfterAdvance ? AgentLifecycleState.draining
             : AgentLifecycleState.waiting;
         closeCurrentRun(nextState);
@@ -2322,22 +2342,69 @@ class AgentActor {
         shutdownController.beginSafePoint();
     }
 
-    private PersistenceOutcome commitActiveSession() {
+    /// The marker to write for a turn being committed. `open` is always passed explicitly by
+    /// the call site, and the run id only names the turn: nothing decides on it.
+    private ResumeBoundary resumeMarker(bool open) @safe nothrow {
+        if (!open)
+            return resumeClosed();
+        return resumeOpen(activeRunId.length != 0 ? activeRunId : closingRunId);
+    }
+
+    /// Whether the active turn is still unfinished. An uninspectable state counts as unfinished:
+    /// retrying an open turn is safe, fabricating a completed one is not.
+    private bool turnStillOpen() nothrow {
+        try
+            return !localResources.taskDone();
+        catch (Exception e)
+            logger.errorf("agent %s could not inspect the turn state, keeping it open: %s",
+                    bootstrap.agentId, e.msg).collectException;
+        return true;
+    }
+
+    /// Diagnostics only: the committed boundary, or the attempted one on error.
+    private void logResumeTransition(Nullable!ResumeBoundary boundary, PersistenceOutcome outcome) {
+        if (boundary.isNull || boundary.get.state == ResumeState.unknown
+                || outcome.kind == PersistenceKind.noOp)
+            return;
+        const current = boundary.get;
+        logger.tracef("agent %s session %s resume marker open:%s run:%s (%s)", bootstrap.agentId,
+                shortSessionId(logSessionId()), current.isOpen, current.runId, outcome.kind)
+            .collectException;
+    }
+
+    /// The assigned session id for a diagnostic line. It is total, and evaluated only when
+    /// the line is actually logged (the logger arguments are lazy).
+    private string logSessionId() nothrow {
+        try
+            return sessions is null ? null : sessions.snapshot().descriptor.sessionId;
+        catch (Exception)
+            return null;
+    }
+
+    /// An empty or `unknown` `boundary` preserves the committed marker.
+    private PersistenceOutcome commitActiveSession(
+            Nullable!ResumeBoundary boundary = Nullable!ResumeBoundary.init) {
         if (sessions is null) {
             telemetryOrCreate().recordSaveOutcome(PersistenceKind.error);
             return PersistenceOutcome(PersistenceKind.error,
                     "session controller is unavailable", true);
         }
-        if (!sessions.dirty)
+        if (!sessions.needsCommit(boundary))
             return PersistenceOutcome(PersistenceKind.noOp, null, false);
         PersistenceOutcome outcome;
         try
             outcome = sessions.commit(localResources.sessionDocument(),
-                    localResources.nextTurnId());
+                    localResources.nextTurnId(), boundary);
         catch (Exception e)
             outcome = PersistenceOutcome(PersistenceKind.error, e.msg, true);
         telemetryOrCreate().recordSaveOutcome(outcome.kind);
+        logResumeTransition(boundary, outcome);
         return outcome;
+    }
+
+    /// A known boundary is always an opinion, so it goes through the optional form.
+    private PersistenceOutcome commitActiveSession(ResumeBoundary boundary) {
+        return commitActiveSession(nullable(boundary));
     }
 
     private void synchronizeModelChangeState() {

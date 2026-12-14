@@ -27,7 +27,7 @@ private enum FailureStage {
 private struct FailureInput {
     FailureStage stage;
     bool resultAvailable;
-    bool stableResumableResult;
+    bool durableResumeAllowed;
     bool stopped;
     bool commitFailed;
     bool finalViewFailed;
@@ -50,6 +50,8 @@ private FailureDecision decideFailure(string runId, FailureInput input) @safe pu
     decision.terminal.persistence.kind = PersistenceKind.success;
     decision.terminal.presentation.kind = PresentationKind.success;
     decision.terminal.finalStats.tokensPerSecond = 0.0;
+    // The finalizer applies the port's durable answer to every terminal, whatever the stage.
+    decision.terminal.resumeAllowed = input.durableResumeAllowed;
     decision.hostNotified = !input.hostPublicationFailed;
     decision.statsPublished = !input.statsPublicationFailed;
 
@@ -57,7 +59,6 @@ private FailureDecision decideFailure(string runId, FailureInput input) @safe pu
     case FailureStage.none:
         decision.terminal.execution.kind = input.stopped
             ? ExecutionKind.stopped : ExecutionKind.completed;
-        decision.terminal.resumeAllowed = input.stableResumableResult;
         break;
     case FailureStage.setupAfterMutation:
         decision.terminal.execution.kind = ExecutionKind.failed;
@@ -71,13 +72,11 @@ private FailureDecision decideFailure(string runId, FailureInput input) @safe pu
         decision.terminal.execution.kind = input.resultAvailable
             ? ExecutionKind.processResult : ExecutionKind.failed;
         decision.terminal.execution.error = "post-process decision failed";
-        decision.terminal.resumeAllowed = input.resultAvailable && input.stableResumableResult;
         break;
     case FailureStage.observer:
         decision.terminal.execution.kind = input.resultAvailable
             ? ExecutionKind.processResult : ExecutionKind.failed;
         decision.terminal.execution.error = "result observer failed";
-        decision.terminal.resumeAllowed = input.resultAvailable && input.stableResumableResult;
         decision.terminal.presentation.kind = PresentationKind.failure;
         decision.terminal.presentation.error = "result projection failed";
         break;
@@ -1321,7 +1320,7 @@ unittest {
     const second = model.scheduleNext();
     assert(!model.advance(first), "an earlier continuation in the same run is stale");
     assert(model.advance(second));
-    auto terminal = model.finish(FailureInput(resultAvailable: true, stableResumableResult: true));
+    auto terminal = model.finish(FailureInput(resultAvailable: true, durableResumeAllowed: true));
     assert(model.publishedTerminals.length == 1);
     assert(!model.advance(second));
     assert(model.finish(FailureInput.init).terminalId == terminal.terminalId);
@@ -1341,7 +1340,7 @@ unittest {
     const next = model.scheduleNext();
     assert(model.advance(next));
     const firstTerminal = model.finish(FailureInput(resultAvailable: true,
-            stableResumableResult: true));
+            durableResumeAllowed: true));
 
     assert(model.start(StartTurn("request-2", "run-2", "replacement"))
             .kind == CommandResultKind.accepted);
@@ -1350,7 +1349,7 @@ unittest {
     assert(model.advance(replacementFirst));
     const replacementNext = model.scheduleNext();
     assert(model.advance(replacementNext));
-    const secondTerminal = model.finish(FailureInput(stopped: true, stableResumableResult: true));
+    const secondTerminal = model.finish(FailureInput(stopped: true, durableResumeAllowed: true));
 
     assert(firstTerminal.runId == "run-1" && firstTerminal.terminalId == "run-1-terminal");
     assert(secondTerminal.runId == "run-2" && secondTerminal.terminalId == "run-2-terminal");
@@ -1371,7 +1370,7 @@ unittest {
 unittest {
     auto model = new RunProtocolModel;
     model.start(StartTurn("request-1", "run-1", "query"));
-    auto terminal = model.finish(FailureInput(resultAvailable: true, stableResumableResult: true));
+    auto terminal = model.finish(FailureInput(resultAvailable: true, durableResumeAllowed: true));
     assert(model.events == [
         "accepted:run-1", "closed:run-1", "published:run-1-terminal"
     ]);
@@ -1542,24 +1541,25 @@ unittest {
     assert(success.unavailable.length == 0);
 }
 
-@("every recoverable failure row closes once with independent outcomes and resume prerequisites")
+@(
+        "every recoverable failure row closes once with independent outcomes and the durable resume permission")
 unittest {
     FailureInput[] rows = [
-        FailureInput(FailureStage.setupAfterMutation),
-        FailureInput(FailureStage.advance, resultAvailable: false),
+        FailureInput(FailureStage.setupAfterMutation, durableResumeAllowed: true),
+        FailureInput(FailureStage.advance, resultAvailable: false, durableResumeAllowed: true),
         FailureInput(FailureStage.postProcessDecision, resultAvailable: true,
-                stableResumableResult: true),
-        FailureInput(FailureStage.postProcessDecision, resultAvailable: true,
-                stableResumableResult: false),
-        FailureInput(FailureStage.observer, resultAvailable: true, stableResumableResult: true),
-        FailureInput(FailureStage.none, resultAvailable: true, stableResumableResult: true, stopped: true,
+                durableResumeAllowed: true),
+        FailureInput(FailureStage.postProcessDecision, resultAvailable: true, durableResumeAllowed: false),
+        FailureInput(FailureStage.observer, resultAvailable: true, durableResumeAllowed: true),
+        FailureInput(FailureStage.none, resultAvailable: true, durableResumeAllowed: true, stopped: true,
                 commitFailed: true),
-        FailureInput(FailureStage.advance, commitFailed: true),
-        FailureInput(FailureStage.none, resultAvailable: true, stableResumableResult: true, finalViewFailed: true),
+        FailureInput(FailureStage.advance, commitFailed: true,
+                durableResumeAllowed: true),
+        FailureInput(FailureStage.none, resultAvailable: true, durableResumeAllowed: true, finalViewFailed: true),
         FailureInput(FailureStage.none, resultAvailable: true,
-                stableResumableResult: true, statsPublicationFailed: true),
+                durableResumeAllowed: true, statsPublicationFailed: true),
         FailureInput(FailureStage.none, resultAvailable: true,
-                stableResumableResult: true, hostPublicationFailed: true)
+                durableResumeAllowed: true, hostPublicationFailed: true)
     ];
 
     foreach (index, row; rows) {
@@ -1572,6 +1572,10 @@ unittest {
         assert(!model.continuationOutstanding);
         assert(decision.hostNotified != row.hostPublicationFailed);
         assert(decision.statsPublished != row.statsPublicationFailed);
+        // The durable marker is the only permission source: like the finalizer, the model
+        // applies the port's answer to every stage.
+        assert(terminal.resumeAllowed == row.durableResumeAllowed,
+                "the durable permission is independent of the failure stage");
 
         auto host = new TerminalHostModel;
         host.expect(terminal.runId);
@@ -1585,19 +1589,18 @@ unittest {
 
         if (row.stage == FailureStage.setupAfterMutation || row.stage == FailureStage.advance) {
             assert(terminal.execution.kind == ExecutionKind.failed);
-            assert(!terminal.resumeAllowed, "uncertain advancement never authorizes /c");
+            assert(terminal.resumeAllowed,
+                    "the turn-start open marker survives a setup or advance failure");
             assert(terminal.execution.result.chat.length == 0);
             assert(decision.deferredSwitchAllowed == !row.commitFailed);
         }
         if (row.stage == FailureStage.postProcessDecision) {
             assert(terminal.execution.kind == ExecutionKind.processResult);
-            assert(terminal.resumeAllowed == row.stableResumableResult);
             assert(decision.deferredSwitchAllowed);
         }
         if (row.stage == FailureStage.observer) {
             assert(terminal.execution.kind == ExecutionKind.processResult);
             assert(terminal.presentation.kind == PresentationKind.failure);
-            assert(terminal.resumeAllowed == row.stableResumableResult);
             assert(!decision.deferredSwitchAllowed);
         }
         if (row.commitFailed) {

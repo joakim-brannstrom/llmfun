@@ -212,6 +212,11 @@ version (unittest) {
         JSONValue lastSavedDocument;
         AgentSessionDescriptor[] savedDescriptors;
         JSONValue[] savedDocuments;
+        SessionMetaSnapshot lastSavedMeta;
+        /// Meta candidate of every `save`, in call order - one entry per commit attempt.
+        SessionMetaSnapshot[] savedMetas;
+        /// Meta candidate of every `save` that landed, in call order - failed attempts excluded.
+        SessionMetaSnapshot[] landedMetas;
         string loadError;
         size_t loadCalls;
         size_t createFreshCalls;
@@ -220,6 +225,8 @@ version (unittest) {
         char[] sessionIdStorage;
         char[] absolutePathStorage;
         JSONValue extraStorage;
+        /// Per-session marker seed. A missing entry falls back to `extraStorage`.
+        JSONValue[string] extraBySessionId;
         JSONValue documentStorage;
 
         this() {
@@ -243,6 +250,8 @@ version (unittest) {
             result.meta.title = titleStorage.idup;
             result.meta.preview = previewStorage.idup;
             result.meta.extra = extraStorage;
+            if (auto seeded = descriptor.sessionId in extraBySessionId)
+                result.meta.extra = *seeded;
             result.document = documentStorage;
             result.error = loadError;
             return result;
@@ -250,6 +259,8 @@ version (unittest) {
 
         override SessionCommitResult save(AgentSessionDescriptor descriptor,
                 SessionMetaSnapshot current, JSONValue document) {
+            lastSavedMeta = current;
+            savedMetas ~= current;
             if (trace !is null)
                 trace.events ~= "save";
             ++saveCalls;
@@ -265,6 +276,7 @@ version (unittest) {
                 return result;
             }
             result.changed = true;
+            landedMetas ~= current;
             return result;
         }
 
@@ -289,6 +301,8 @@ version (unittest) {
         bool hasNextCompression;
         bool recordResultChat;
         bool rewriteNextCompression;
+        bool completeOnNextProcess;
+        bool throwOnNextCompression;
         SummaryAgent.CompressResult nextCompression;
 
         this(LlmConfig conf, SkillManager skills, MetricMonitor monitor, RagAccess ragAccess) {
@@ -308,6 +322,10 @@ version (unittest) {
                 assert(canned.length >= ordinal,
                         "the actor requested an unconfigured process result");
                 auto result = canned[ordinal - 1];
+                if (completeOnNextProcess) {
+                    completeOnNextProcess = false;
+                    taskDone_ = true;
+                }
                 if (recordResultChat) {
                     import std.conv : text;
 
@@ -324,6 +342,10 @@ version (unittest) {
         override SummaryAgent.CompressResult compress(double threshold = 0.9,
                 bool force = false, SummaryAgent.ProgressCallback callback = null) {
             ++compressionCalls;
+            if (throwOnNextCompression) {
+                throwOnNextCompression = false;
+                throw new Exception("injected compression failure");
+            }
             if (trace !is null)
                 trace.events ~= "compress";
             if (callback !is null)
@@ -676,6 +698,9 @@ version (unittest) {
         JSONValue lastSavedDocument;
         AgentSessionDescriptor[] savedDescriptors;
         JSONValue[] savedDocuments;
+        SessionMetaSnapshot lastSavedMeta;
+        /// Meta candidate of every `save` this agent made, in call order.
+        SessionMetaSnapshot[] savedMetas;
         size_t processCount;
         size_t saveCount;
         size_t compressionCount;
@@ -797,6 +822,12 @@ version (unittest) {
             observedFactory.controlledAgent.canned ~= ProcessResult(status: status);
         }
 
+        /// Queue a result that ends the turn: the next process step reports the task as done.
+        void completeResult(ProcessResult.Status status) {
+            observedFactory.controlledAgent.canned ~= ProcessResult(status: status);
+            observedFactory.controlledAgent.completeOnNextProcess = true;
+        }
+
         void seedHistory(string query) {
             observedFactory.controlledResources.appendQuery(query);
         }
@@ -820,6 +851,10 @@ version (unittest) {
 
         void failAssignedLoads(size_t count) {
             observedFactory.controlledResources.remainingAssignedLoadFailures = count;
+        }
+
+        void failCompression() {
+            observedFactory.controlledAgent.throwOnNextCompression = true;
         }
 
         void queueCompression(bool rewrite) {
@@ -870,6 +905,8 @@ version (unittest) {
             state.lastSavedDocument = parseJSON(observedSessions.lastSavedDocument.toString());
             state.savedDescriptors = observedSessions.savedDescriptors.dup;
             state.savedDocuments = observedSessions.savedDocuments.dup;
+            state.lastSavedMeta = observedSessions.lastSavedMeta;
+            state.savedMetas = observedSessions.savedMetas.dup;
             state.processCount = observedRunGate is null ? 0 : observedRunGate.count();
             state.saveCount = observedSessions.saveCalls;
             state.compressionCount = observedFactory.controlledAgent.compressionCalls;
@@ -948,6 +985,23 @@ version (unittest) {
                 actual.runId, " kind=", actual.execution.kind, "; error=",
                 actual.execution.error, "; process status=",
                 actual.execution.result.status, "; terminal=", actual));
+    }
+
+    /// Start one turn whose single process step reports the task as done and return its terminal.
+    private TurnTerminal runCompletedTurn(TypedAddress!ControlledAgentActor address,
+            ref ScopedActor supervisor, string requestId, string runId, string query) {
+        dynSend(address, "completeResult", ProcessResult.Status.ok);
+        dynSend(address, "startTurn", StartTurn(requestId, runId, query));
+        CommandResult command;
+        assert(awaitValue(supervisor, command), "the completing turn was not accepted");
+        assert(command == CommandResult(requestId, CommandResultKind.accepted), command.error);
+        ControlledStep step;
+        assert(awaitValue(supervisor, step), "the completing turn never reached the model");
+        TurnTerminal terminal;
+        assert(awaitValue(supervisor, terminal), "the completing turn produced no terminal");
+        assertTerminalExecution(terminal, runId, ExecutionKind.completed,
+                "turn that reports the task as done");
+        return terminal;
     }
 }
 
@@ -1285,6 +1339,135 @@ version (unittest) {
                 "after-failure-continuation-1"));
         assert(gate.count() == 0, "terminated actor accepted post-failure work");
     }
+}
+
+@("a restart's resume permission is read from the committed marker and nothing else")
+@system unittest {
+    auto area = testArea("agent_actor_resume_restore");
+    scope (exit)
+        area.cleanup();
+    // One system per case: the first agent's RAG must be closed before the second one opens the
+    // same fixture database.
+    foreach (open; [true, false]) {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        if (open)
+            sessions.extraStorage = parseJSON(
+                    `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions, makeBootstrap(open
+                ? "agent-resume-open" : "agent-resume-closed"), supervisor.address());
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready), "bootstrap did not publish ready");
+        assert(ready.state == AgentLifecycleState.waiting);
+        assert(decodeResumeBoundary(ready.session.extra).isOpen == open,
+                "the bootstrap snapshot must carry exactly the committed marker");
+        dynSend(address, "reportStatus", "after-bootstrap");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-bootstrap");
+        assert(status.status.resumeAllowed == open,
+                "the permission is the durable marker, not a bootstrap checkpoint");
+    }
+}
+
+@("a turn-setup throw after a completed turn keeps the durable turn open")
+@system unittest {
+    auto area = testArea("agent_actor_setup_throw_resume");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "setup-throw", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    runCompletedTurn(address, supervisor, "complete-request", "complete-run", "answered");
+    ControlledControlState state;
+    dynSend(address, "reportControlState", "completed");
+    assert(awaitValue(supervisor, state) && state.marker == "completed");
+    assert(!decodeResumeBoundary(state.lastSavedMeta.extra).isOpen,
+            "a completed turn commits the closed marker");
+
+    dynSend(address, "injectFailure", "setup");
+    dynSend(address, "startTurn", StartTurn("thrown-request", "thrown-run", "unanswered"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("thrown-request", CommandResultKind.accepted));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "thrown-run", ExecutionKind.failed,
+            "injected turn-setup failure");
+    dynSend(address, "reportControlState", "setup-throw");
+    assert(awaitValue(supervisor, state) && state.marker == "setup-throw");
+    assert(state.terminalCount == 2 && state.successfulTerminalCount == 2,
+            "the setup failure must be finalized on the host path");
+    const boundary = decodeResumeBoundary(state.lastSavedMeta.extra);
+    assert(boundary.isOpen, "a durable but unanswered turn must stay open");
+    assert(boundary.runId == "thrown-run", "the marker names the turn it opened");
+    auto users = state.lastSavedDocument["messages"].array
+        .filter!(message => message["role"].str == "user")
+        .map!(message => message["content"].str)
+        .array;
+    assert(users == ["answered", "unanswered"],
+            "the close commit carries the query it could not answer");
+}
+
+@("a session load forgets the completion fact of the previous turn")
+@system unittest {
+    auto area = testArea("agent_actor_session_load_run_facts");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "load-reset", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    runCompletedTurn(address, supervisor, "done-request", "done-run", "answered");
+    assert(resources.controlledResources.taskDone(),
+            "the completed turn leaves the completion fact set");
+
+    const target = AgentSessionDescriptor("20260101-000000-zzzz", "/tmp/load-reset-target.json");
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    dynSend(address, "assignSession", AssignSession("switch-request", target));
+    ActiveSessionChanged changed;
+    assert(awaitValue(supervisor, changed));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.newActiveId == target.sessionId);
+    assert(!resources.controlledResources.taskDone(), "a loaded session has no completed turn");
+
+    dynSend(address, "reportControlState", "after-switch");
+    ControlledControlState state;
+    assert(awaitValue(supervisor, state) && state.marker == "after-switch");
+    assert(state.status.state == AgentLifecycleState.waiting && !state.status.dirty);
+    assert(state.lastSavedMeta.descriptor.sessionId == "20260101-000000-abcd",
+            "the last recorded meta still belongs to the session the switch left");
+    assert(!decodeResumeBoundary(state.lastSavedMeta.extra).isOpen,
+            "the switch must not invent a marker for the old session");
+    assert(!state.savedMetas.map!(meta => meta.descriptor.sessionId).array.canFind(target.sessionId),
+            "a switch must not write the target session before its first commit");
 }
 
 @("start, busy rejection, between-step stop, and new-run stop ownership are deterministic")
@@ -1655,13 +1838,13 @@ version (unittest) {
         assert(awaitValue(supervisor, terminal));
         ++expectedTerminals;
         assert(terminal.runId == runId);
-        if (mode == "setup" || mode == "advance") {
+        if (mode == "setup" || mode == "advance")
             assert(terminal.execution.kind == ExecutionKind.failed);
-            assert(!terminal.resumeAllowed);
-        } else {
+        else
             assert(terminal.execution.kind == ExecutionKind.processResult);
-            assert(terminal.resumeAllowed);
-        }
+        // The durable boundary is the only permission source: the turn-start
+        // commit left this turn open and the close commit preserves it.
+        assert(terminal.resumeAllowed);
         if (mode == "observer")
             assert(terminal.presentation.kind == PresentationKind.failure,
                     terminal.presentation.error);
@@ -1698,7 +1881,9 @@ version (unittest) {
     assert(state.processCount == expectedProcesses);
 
     dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
-    dynSend(address, "failSaves", 2UL);
+    // Turn start is a commit of its own, so the run performs three commits (turn start,
+    // advance, close): all three must fail for the close to report the persistence error.
+    dynSend(address, "failSaves", 3UL);
     dynSend(address, "startTurn", StartTurn("save-request", "save-run", "save query"));
     assert(awaitValue(supervisor, command));
     assert(command.kind == CommandResultKind.accepted);
@@ -1858,28 +2043,86 @@ version (unittest) {
     dynSend(address, "reportControlState", "commit-order-final");
     ControlledControlState state;
     assert(awaitValue(supervisor, state) && state.marker == "commit-order-final");
-    assert(state.processCount == 3 && state.saveCount == 3, text("processes: ",
+    assert(state.processCount == 3 && state.saveCount == 4, text("processes: ",
             state.processCount, ", saves: ", state.saveCount, ", trace: ", state.events));
-    assert(state.savedDocuments.length == 3 && state.savedDescriptors.length == 3);
+    // The first save is the turn-start commit: the query is durable before the first model call.
+    assert(state.savedDocuments.length == 4 && state.savedDescriptors.length == 4);
     assert(state.compressionCount == 1);
     assert(state.terminalCount == 1 && state.successfulTerminalCount == 1);
     auto persistedOrder = state.events.filter!(event => event == "process"
             || event == "observer" || event == "save").array;
     assert(persistedOrder == [
-        "process", "observer", "save", "process", "observer", "save",
+        "save", "process", "observer", "save", "process", "observer", "save",
         "process", "observer", "save"
-    ], "each real result observer must save before the next model decision");
+    ], "the turn start and each real result observer must save before the next model decision");
     foreach (index, descriptor; state.savedDescriptors) {
         assert(descriptor == ready.session.descriptor);
         auto savedMessages = state.savedDocuments[index]["messages"].array;
-        assert(savedMessages.map!(entry => entry["content"].str).array.canFind("actor result " ~ (index + 1)
-                .text), "the save port did not receive the current model result");
         if (index == 0) {
+            assert(savedMessages.length == 2 && savedMessages[1]["content"].str == "commit order query",
+                    "the turn-start commit carries the appended query and no model result yet");
+            continue;
+        }
+        assert(savedMessages.map!(entry => entry["content"].str).array.canFind("actor result " ~ index.text),
+                "the save port did not receive the current model result");
+        if (index == 1) {
             assert(savedMessages[1]["content"].str == "commit order query");
             assert(savedMessages[2]["content"].str == "actor result 1");
         }
     }
     assert(state.lastSavedDocument == state.document);
+}
+
+@("an unfinished turn is committed as continuable under its run id")
+@system unittest {
+    auto area = testArea("agent_actor_resume_marker");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "resume-marker", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    // Whatever the agent committed before the turn must not count as this turn's commit.
+    dynSend(address, "reportControlState", "resume-marker-before");
+    ControlledControlState before;
+    assert(awaitValue(supervisor, before) && before.marker == "resume-marker-before");
+    const baseline = before.savedMetas.length;
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("marker-request", "marker-run", "marker query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("marker-request", CommandResultKind.accepted));
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "marker-run");
+
+    dynSend(address, "reportControlState", "resume-marker");
+    ControlledControlState state;
+    assert(awaitValue(supervisor, state) && state.marker == "resume-marker");
+    assert(state.savedMetas.length > baseline, "an unfinished turn must be committed");
+    // The fixture never completes a turn, so every commit of this turn names the same open run.
+    foreach (committed; state.savedMetas[baseline .. $]) {
+        assert("resume" in committed.extra, "every commit of a live turn carries the marker");
+        auto marker = committed.extra["resume"];
+        assert(marker["v"].integer == 1, "the marker carries the version this build reads");
+        assert(marker["open"].boolean, "an unfinished turn is durably open");
+        assert(marker["runId"].str == "marker-run", "the marker names the run that opened the turn");
+    }
+    // The close commit only had nothing to write because a commit of this turn had already
+    // stored the open marker. Otherwise it would have written it itself.
+    assert(terminal.persistence.kind == PersistenceKind.noOp,
+            "closing an unfinished turn must not rewrite the marker already stored");
 }
 
 @("close and stuck-loop notice failures still reach afterRun and afterRun failures merge errors")
@@ -2516,4 +2759,1846 @@ version (unittest) {
     assert(!rowC.canFind(generatedSummary), "row C: no payload after the summarization failure");
     assert(!rowC.canFind("For detailed explanations, architecture justifications"),
             "row C: no pointer without a payload");
+}
+
+@("turn start commits the appended query with an open marker before the first model call")
+@system unittest {
+    auto area = testArea("agent_actor_turn_start_commit");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "turn-start-commit", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    // Pause before the first continuation send: the turn-start commit has happened and no
+    // model call has run yet.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("start-request", "start-run", "durable query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("start-request", CommandResultKind.accepted));
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+
+    assert(paused.status.state == AgentLifecycleState.running);
+    assert(!paused.status.dirty, "a successful turn-start commit leaves nothing pending");
+    assert(resources.controlledAgent.compressionCalls == 0,
+            "the turn-start commit runs without attempting compression");
+    const boundary = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(boundary.isOpen, "the turn is durably open before the first model call");
+    assert(boundary.runId == "start-run", "the turn-start marker names the accepted run");
+    auto users = sessions.lastSavedDocument["messages"].array
+        .filter!(message => message["role"].str == "user")
+        .map!(message => message["content"].str)
+        .array;
+    assert(users == ["durable query"], "the turn-start commit carries the appended query");
+    assert(sessions.saveCalls == 1, "no advance commit has happened yet");
+
+    resources.continuationGate.releaseFirst();
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "start-run", ExecutionKind.processResult,
+            "turn started by a durable turn-start commit");
+}
+
+@("a failed turn-start commit still runs the turn and the next commit rewrites the document")
+@system unittest {
+    auto area = testArea("agent_actor_turn_start_commit_failure");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "turn-start-commit-failure", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "failSaves", 1UL);
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("failed-start", "failed-start-run", "retried query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("failed-start", CommandResultKind.accepted));
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+
+    assert(paused.status.state == AgentLifecycleState.running);
+    assert(paused.status.dirty, "the failed turn-start commit leaves the document pending");
+    assert(sessions.saveCalls == 1, "the turn-start commit was attempted once");
+
+    resources.continuationGate.releaseFirst();
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "failed-start-run",
+            ExecutionKind.processResult, "turn whose turn-start commit failed");
+
+    dynSend(address, "reportControlState", "after-advance");
+    ControlledControlState state;
+    assert(awaitValue(supervisor, state) && state.marker == "after-advance");
+    assert(state.saveCount == 2, "the advance commit retried the failed turn-start write");
+    assert(!state.status.dirty);
+    const boundary = decodeResumeBoundary(state.lastSavedMeta.extra);
+    assert(boundary.isOpen && boundary.runId == "failed-start-run",
+            "the retried commit writes the whole document with the open marker");
+    assert(state.lastSavedDocument["messages"].array.map!(message => message["content"].str)
+            .array.canFind("retried query"), "the retried commit carries the query");
+    assert(terminal.persistence.kind == PersistenceKind.noOp,
+            "the close commit found the retried open marker already stored");
+}
+
+@("session assignment derives the resume permission from the activated marker")
+@system unittest {
+    auto area = testArea("agent_actor_assign_resume");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "assign-resume", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    foreach (open; [true, false]) {
+        const label = open ? "open" : "closed";
+        if (open)
+            sessions.extraStorage = parseJSON(
+                    `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+        else
+            sessions.extraStorage = parseJSON(`{"next_turn_id":1}`);
+        const target = AgentSessionDescriptor("20260101-000000-" ~ (open
+                ? "aaaa" : "bbbb"), "/tmp/assign-" ~ label ~ ".json");
+        dynSend(address, "assignSession", AssignSession("assign-" ~ label, target));
+        ActiveSessionChanged changed;
+        assert(awaitValue(supervisor, changed));
+        assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+        assert(changed.newActiveId == target.sessionId);
+        dynSend(address, "reportStatus", "assign-" ~ label);
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "assign-" ~ label);
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(status.status.resumeAllowed == open,
+                "the activated marker alone decides the resume permission");
+    }
+}
+
+@("a resumed turn commits its own open marker before the first model call")
+@system unittest {
+    auto area = testArea("agent_actor_resumed_turn_commit");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    // The bootstrapped session was left open by an earlier run.
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("agent-resumed-turn-commit"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.waiting);
+    dynSend(address, "reportStatus", "seeded-open");
+    ControlledStatus seeded;
+    assert(awaitValue(supervisor, seeded) && seeded.marker == "seeded-open");
+    assert(seeded.status.resumeAllowed, "the seeded open marker is the resume permission");
+
+    // Pause before the first continuation send: the resumed turn-start commit has happened
+    // and no model call has run yet.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("resume-request", "resume-run"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-request", CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+
+    assert(paused.status.state == AgentLifecycleState.running);
+    assert(!paused.status.dirty, "a successful turn-start commit leaves nothing pending");
+    assert(sessions.saveCalls == 1, "the resumed turn start is the only commit so far");
+    const boundary = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(boundary.isOpen, "the resumed turn is durably open before the first model call");
+    assert(boundary.runId == "resume-run", "the marker names the resumed run, not the seed");
+
+    resources.continuationGate.releaseFirst();
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "resume-run", ExecutionKind.processResult,
+            "turn resumed by a durable turn-start commit");
+}
+
+@("clear closes the durable resume boundary and a restarted actor reads it as closed")
+@system unittest {
+    auto area = testArea("agent_actor_clear_resume_boundary");
+    scope (exit)
+        area.cleanup();
+    JSONValue committedDocument;
+    JSONValue committedExtra;
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = parseJSON(
+                `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("agent-clear-boundary"), supervisor.address());
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready), "bootstrap did not publish ready");
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "seeded-open");
+        ControlledStatus seeded;
+        assert(awaitValue(supervisor, seeded) && seeded.marker == "seeded-open");
+        assert(seeded.status.resumeAllowed, "the seeded open marker is the resume permission");
+
+        dynSend(address, "clearChat", ClearChat("clear-open"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("clear-open", CommandResultKind.succeeded), command.error);
+        dynSend(address, "reportStatus", "after-clear");
+        ControlledStatus cleared;
+        assert(awaitValue(supervisor, cleared) && cleared.marker == "after-clear");
+        assert(!cleared.status.resumeAllowed, "clear publishes the closed durable permission");
+        assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean == false,
+                "clear commits the closed marker into the saved meta");
+        const boundary = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+        assert(boundary.state == ResumeState.closed,
+                "clear writes the canonical closed marker, never a removed key");
+        committedDocument = parseJSON(sessions.lastSavedDocument.toString());
+        committedExtra = parseJSON(sessions.lastSavedMeta.extra.toString());
+    }
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = committedExtra;
+        sessions.documentStorage = committedDocument;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("agent-after-clear"), supervisor.address());
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready), "restarted bootstrap did not publish ready");
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "after-restart");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+        assert(!status.status.resumeAllowed,
+                "an actor bootstrapped over the committed clear result cannot resume");
+    }
+}
+
+@("forced compression preserves the committed resume marker")
+@system unittest {
+    auto area = testArea("agent_actor_compact_resume_boundary");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("agent-compact-boundary"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready), "bootstrap did not publish ready");
+    assert(ready.state == AgentLifecycleState.waiting);
+
+    dynSend(address, "seedHistory", "compress me");
+    dynSend(address, "queueCompression", true);
+    dynSend(address, "forceCompact", ForceCompact("compact-preserve"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("compact-preserve", CommandResultKind.succeeded), command.error);
+    assert(sessions.saveCalls == 1, "the rewriting compression committed the rewritten history");
+    const boundary = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(boundary.isOpen, "compression must not close the resume boundary");
+    assert(boundary.runId == "seed-run", "compression must not rewrite the marker run id");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean,
+            "the committed marker keeps open:true");
+}
+
+@("session assignment preserves the outgoing open marker and reads the incoming one")
+@system unittest {
+    auto area = testArea("agent_actor_assign_preserve_resume");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"outgoing-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("agent-assign-preserve"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready), "bootstrap did not publish ready");
+    assert(ready.state == AgentLifecycleState.waiting);
+    dynSend(address, "reportStatus", "seeded-open");
+    ControlledStatus seeded;
+    assert(awaitValue(supervisor, seeded) && seeded.marker == "seeded-open");
+    assert(seeded.status.resumeAllowed, "the seeded open marker is the resume permission");
+
+    // Leave the outgoing session dirty with a failed clear commit: the pre-switch commit then
+    // has something to write and exercises the preserve policy instead of a no-op.
+    dynSend(address, "failSaves", 1UL);
+    dynSend(address, "clearChat", ClearChat("failed-clear"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "failed-clear" && command.kind == CommandResultKind.failed);
+    assert(command.error.canFind("clear commit"));
+    dynSend(address, "reportStatus", "dirty-outgoing");
+    ControlledStatus dirty;
+    assert(awaitValue(supervisor, dirty) && dirty.marker == "dirty-outgoing");
+    assert(dirty.status.dirty, "the failed clear left the outgoing session pending");
+    assert(dirty.status.resumeAllowed, "a failed clear commit keeps the last durable permission");
+
+    sessions.extraStorage = parseJSON(`{"next_turn_id":1}`);
+    const target = AgentSessionDescriptor("20260101-000000-cccc", "/tmp/assign-preserve.json");
+    dynSend(address, "assignSession", AssignSession("assign-preserve", target));
+    ActiveSessionChanged changed;
+    assert(awaitValue(supervisor, changed));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.newActiveId == target.sessionId);
+    assert(sessions.lastSavedMeta.descriptor.sessionId == "20260101-000000-abcd",
+            "the pre-switch commit belongs to the outgoing session");
+    assert(sessions.lastSavedMeta.descriptor.absolutePath == "/tmp/agent-assign-preserve.json",
+            "the pre-switch commit targets the outgoing session file");
+    const outgoing = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(outgoing.isOpen, "switching away must not close the outgoing session's open turn");
+    assert(outgoing.runId == "outgoing-run", "the pre-switch commit preserves the marker verbatim");
+    dynSend(address, "reportStatus", "after-switch");
+    ControlledStatus after;
+    assert(awaitValue(supervisor, after) && after.marker == "after-switch");
+    assert(after.status.state == AgentLifecycleState.waiting);
+    assert(!after.status.resumeAllowed,
+            "the activated session's own closed marker decides its permission");
+
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"incoming-run"}}`);
+    const openTarget = AgentSessionDescriptor("20260101-000000-dddd",
+            "/tmp/assign-preserve-open.json");
+    dynSend(address, "assignSession", AssignSession("assign-preserve-open", openTarget));
+    assert(awaitValue(supervisor, changed));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.newActiveId == openTarget.sessionId);
+    dynSend(address, "reportStatus", "after-open-switch");
+    ControlledStatus afterOpen;
+    assert(awaitValue(supervisor, afterOpen) && afterOpen.marker == "after-open-switch");
+    assert(afterOpen.status.resumeAllowed,
+            "the activated session's own open marker grants the permission");
+}
+
+@("a failed close commit keeps the last durable open resume permission")
+@system unittest {
+    auto area = testArea("agent_actor_failed_close_durable_permission");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "failed-close-durable", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    // Pause before the second continuation: the turn-start commit already stored the open
+    // marker, and the first process step has run.
+    dynSend(address, "armSchedulePause", 2UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 2);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "queueResult", ProcessResult.Status.retryLater);
+    dynSend(address, "startTurn", StartTurn("close-fail-request",
+            "close-fail-run", "close query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("close-fail-request", CommandResultKind.accepted),
+            command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.retryLater);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 2);
+    const durable = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(durable.isOpen && durable.runId == "close-fail-run",
+            "the open marker is durable before the close");
+
+    // The second step completes the turn, and the close commit is the next write. It fails.
+    dynSend(address, "completeResult", ProcessResult.Status.ok);
+    dynSend(address, "failSaves", 1UL);
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.ok);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "close-fail-run");
+    assert(terminal.execution.kind == ExecutionKind.completed, terminal.execution.error);
+    assert(terminal.persistence.kind == PersistenceKind.error,
+            "the failed close commit is reported");
+    assert(terminal.persistence.error.canFind("injected save failure"));
+    assert(terminal.resumeAllowed,
+            "the failed close keeps the last durable open marker as the permission");
+
+    dynSend(address, "reportStatus", "after-close-failure");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-close-failure");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed,
+            "the live permission agrees with the terminal and the committed marker");
+}
+
+@("a cold restart over an open marker grants the resume permission and accepts /c")
+@system unittest {
+    auto area = testArea("agent_actor_resume_open_restart");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    sessions.documentStorage = parseJSON(
+            `{"messages":[{"role":"user","content":"interrupted query"}]}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    resources.canned = [
+        ProcessResult(status: ProcessResult.Status.unknownFailure)
+    ];
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("resume-restart"), supervisor.address(), /*deferStart*/ true);
+    ControlledSpawned spawned;
+    assert(awaitValue(supervisor, spawned) && spawned.armed);
+    dynSend(address, "startAfterMonitor");
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.waiting);
+    dynSend(address, "reportStatus", "after-restart");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the durable open marker grants the permission");
+
+    dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("r1", CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step));
+    assert(step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult,
+            "resumed turn after restart");
+    assert(terminal.resumeAllowed, "the stepped turn still has a durable open marker");
+    const committed = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(committed.isOpen && committed.runId == "run-1",
+            "the committed marker names the resumed turn, not the seed");
+}
+
+@("a cold restart over a closed or absent marker refuses /c as a completed turn")
+@system unittest {
+    auto area = testArea("agent_actor_resume_closed_restart");
+    scope (exit)
+        area.cleanup();
+    // One system per case: the first agent's RAG must be closed before the second one opens the
+    // same fixture database.
+    foreach (extra; [
+        parseJSON(`{"next_turn_id":1,"resume":{"v":1,"open":false}}`),
+        parseJSON(`{"next_turn_id":1}`)
+    ]) {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = extra;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("resume-closed"), supervisor.address(), /*deferStart*/ true);
+        ControlledSpawned spawned;
+        assert(awaitValue(supervisor, spawned) && spawned.armed);
+        dynSend(address, "startAfterMonitor");
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "after-restart");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(!status.status.resumeAllowed, "a closed or absent marker is not resumable");
+
+        dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("r1", CommandResultKind.rejected,
+                "resume requires an open turn: the last durable turn is complete"), command.error);
+    }
+}
+
+@("an unreadable resume marker bootstraps without recovery and refuses /c as unreadable")
+@system unittest {
+    auto area = testArea("agent_actor_resume_marker_unreadable");
+    scope (exit)
+        area.cleanup();
+    // One system per case: the first agent's RAG must be closed before the second one opens the
+    // same fixture database.
+    foreach (extra; [
+        parseJSON(`{"resume":"not-an-object"}`),
+        parseJSON(`{"resume":{"v":2,"open":true}}`)
+    ]) {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = extra;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto bootstrap = makeBootstrap("resume-unreadable");
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                bootstrap, supervisor.address(), /*deferStart*/ true);
+        ControlledSpawned spawned;
+        assert(awaitValue(supervisor, spawned) && spawned.armed);
+        dynSend(address, "startAfterMonitor");
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+        assert(ready.state == AgentLifecycleState.waiting);
+        AgentBootstrapFailed failed;
+        assert(!awaitValue(supervisor, failed, 20.dur!"msecs"),
+                "an unreadable marker must not fail the bootstrap");
+        assert(sessions.createFreshCalls == 0, "an unreadable marker must not cause recovery");
+        assert(ready.session.descriptor.sessionId == bootstrap.initialSession.sessionId,
+                "the selected session stays assigned, not replaced by a fresh one");
+        dynSend(address, "reportStatus", "after-unreadable");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-unreadable");
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(!status.status.resumeAllowed, "an unreadable marker is not an open turn");
+
+        dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("r1", CommandResultKind.rejected,
+                "resume requires an open turn: the session resume marker is unreadable"),
+                command.error);
+    }
+}
+
+@("a blocked session refuses /c with the idle-agent reason before the boundary check")
+@system unittest {
+    auto area = testArea("agent_actor_resume_blocked");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    sessions.loadError = "corrupt assigned history";
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("resume-blocked"), supervisor.address(), /*deferStart*/ true);
+    ControlledSpawned spawned;
+    assert(awaitValue(supervisor, spawned) && spawned.armed);
+    dynSend(address, "startAfterMonitor");
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.blocked);
+    assert(ready.error.canFind("corrupt assigned history"));
+
+    dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("r1", CommandResultKind.rejected,
+            "resume requires an idle agent (state: blocked)"), command.error);
+}
+
+@("resume requires a run id on an open marker and reports the busy lifecycle for a second /c")
+@system unittest {
+    auto area = testArea("agent_actor_resume_run_id_and_busy");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    resources.canned = [
+        ProcessResult(status: ProcessResult.Status.unknownFailure)
+    ];
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("resume-run-id"), supervisor.address(), /*deferStart*/ true);
+    ControlledSpawned spawned;
+    assert(awaitValue(supervisor, spawned) && spawned.armed);
+    dynSend(address, "startAfterMonitor");
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    dynSend(address, "resumeTurn", ResumeTurn("empty-run-id", ""));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("empty-run-id", CommandResultKind.rejected,
+            "resume requires a run id"), command.error);
+
+    // Pause before the first continuation so the resumed run stays active while the
+    // second /c is evaluated.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "resumeTurn", ResumeTurn("first-resume", "run-1"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("first-resume", CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+    assert(paused.status.state == AgentLifecycleState.running);
+
+    // The paused continuation holds the actor thread until the gate is released, so the
+    // second /c is only evaluated after the release. It queues ahead of the continuation.
+    dynSend(address, "resumeTurn", ResumeTurn("second-resume", "run-2"));
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("second-resume", CommandResultKind.rejected,
+            "resume requires an idle agent (state: running)"), command.error);
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult,
+            "resumed turn after an empty run id and a busy second resume");
+}
+
+@("a busy agent with a closed boundary reports the idle-agent reason, never a boundary text")
+@system unittest {
+    auto area = testArea("agent_actor_resume_busy_closed");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    resources.canned = [
+        ProcessResult(status: ProcessResult.Status.unknownFailure)
+    ];
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("resume-busy-closed"), supervisor.address(), /*deferStart*/ true);
+    ControlledSpawned spawned;
+    assert(awaitValue(supervisor, spawned) && spawned.armed);
+    dynSend(address, "startAfterMonitor");
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(!decodeResumeBoundary(sessions.extraStorage).isOpen,
+            "the fixture starts with a closed boundary");
+
+    // Fail the turn-start commit so the turn runs while the committed boundary stays closed.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+    dynSend(address, "failSaves", 1UL);
+    dynSend(address, "startTurn", StartTurn("busy-closed-start", "busy-closed-run", "query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("busy-closed-start", CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+    assert(paused.status.state == AgentLifecycleState.running);
+    assert(sessions.saveCalls == 1 && sessions.lastSavedMeta.extra["resume"]["open"].boolean,
+            "the failed turn-start commit attempted to open the boundary");
+    assert(!decodeResumeBoundary(sessions.extraStorage).isOpen,
+            "the failed commit leaves the stored boundary closed");
+
+    // The paused continuation holds the actor thread, and the released /c queues ahead of it.
+    dynSend(address, "resumeTurn", ResumeTurn("busy-closed-resume", "busy-closed-again"));
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("busy-closed-resume", CommandResultKind.rejected,
+            "resume requires an idle agent (state: running)"), command.error);
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "busy-closed-run",
+            ExecutionKind.processResult, "turn whose turn-start commit failed");
+    const committed = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(committed.isOpen && committed.runId == "busy-closed-run",
+            "the next successful commit opens the boundary under the running turn");
+}
+
+@("a kill after the turn-start commit is resumable from the durable pair")
+@system unittest {
+    auto area = testArea("agent_actor_resume_kill_after_turn_start");
+    scope (exit)
+        area.cleanup();
+    JSONValue killedExtra;
+    JSONValue killedDocument;
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        FixtureResourceFactory resources;
+        FixtureSessionPort sessions;
+        RunGate gate;
+        auto address = spawnControlActor(&sys, supervisor.address(),
+                area.workArea, "kill-mid-turn", resources, sessions, gate);
+        scope (exit)
+            gate.releaseFirst();
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+
+        gate.rearm();
+        dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+        dynSend(address, "startTurn", StartTurn("kill-request", "run-1", "interrupted query"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("kill-request", CommandResultKind.accepted), command.error);
+        ControlledProcessEntered entered;
+        assert(awaitValue(supervisor, entered) && entered.ordinal == 1);
+
+        // The actor thread is parked inside the first model call, so the durable state a kill
+        // here would leave is exactly what the turn-start commit wrote: no advance save yet.
+        assert(sessions.saveCalls == 1, "only the turn-start commit has been written");
+        assert(sessions.savedMetas.length == 1 && sessions.savedDocuments.length == 1);
+        const boundary = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+        assert(boundary.isOpen && boundary.runId == "run-1",
+                "the turn-start commit opens the boundary under the accepted run");
+        assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean);
+        assert(sessions.lastSavedMeta.extra["resume"]["runId"].str == "run-1");
+        auto killedUsers = sessions.lastSavedDocument["messages"].array
+            .filter!(message => message["role"].str == "user")
+            .map!(message => message["content"].str)
+            .array;
+        assert(killedUsers == ["interrupted query"],
+                "the turn-start commit carries the query before the first model call");
+
+        gate.releaseFirst();
+        ControlledStep step;
+        assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+        TurnTerminal terminal;
+        assert(awaitValue(supervisor, terminal));
+        assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult,
+                "turn killed after its committed turn start");
+        assert(terminal.resumeAllowed, "the answered-not-completed turn stays resumable");
+
+        dynSend(address, "reportControlState", "after-kill");
+        ControlledControlState state;
+        assert(awaitValue(supervisor, state) && state.marker == "after-kill");
+        assert(state.saveCount == 1, "no advance save was written after the turn start");
+        assert(state.lastSavedMeta.extra["resume"]["open"].boolean);
+        assert(state.lastSavedMeta.extra["resume"]["runId"].str == "run-1");
+        auto durableUsers = state.lastSavedDocument["messages"].array
+            .filter!(message => message["role"].str == "user")
+            .map!(message => message["content"].str)
+            .array;
+        assert(durableUsers == ["interrupted query"]);
+        assert(state.status.state == AgentLifecycleState.waiting);
+        assert(state.status.resumeAllowed);
+        killedExtra = parseJSON(state.lastSavedMeta.extra.toString());
+        killedDocument = parseJSON(state.lastSavedDocument.toString());
+    }
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = killedExtra;
+        sessions.documentStorage = killedDocument;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        resources.canned = [
+            ProcessResult(status: ProcessResult.Status.unknownFailure)
+        ];
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("kill-mid-turn-restart"), supervisor.address(), /*deferStart*/ true);
+        ControlledSpawned spawned;
+        assert(awaitValue(supervisor, spawned) && spawned.armed);
+        dynSend(address, "startAfterMonitor");
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "after-restart");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(status.status.resumeAllowed, "the killed turn's durable marker is resumable");
+
+        dynSend(address, "resumeTurn", ResumeTurn("resume-killed", "resume-killed-run"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("resume-killed", CommandResultKind.accepted), command.error);
+        ControlledStep step;
+        assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+        TurnTerminal terminal;
+        assert(awaitValue(supervisor, terminal));
+        assertTerminalExecution(terminal, "resume-killed-run",
+                ExecutionKind.processResult, "resumed turn after the killed turn start");
+    }
+}
+
+@("a compression throw at turn start keeps the durable turn open and /c legal")
+@system unittest {
+    import std.array : replicate;
+
+    auto area = testArea("agent_actor_turn_start_compression_throw");
+    scope (exit)
+        area.cleanup();
+    JSONValue thrownExtra;
+    JSONValue thrownDocument;
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        // A history past the 90% threshold makes the next turn start compress.
+        JSONValue seededMessage;
+        seededMessage["role"] = "user";
+        seededMessage["content"] = "x".replicate(16000);
+        JSONValue seededDocument;
+        seededDocument["messages"] = JSONValue([seededMessage]);
+        sessions.documentStorage = seededDocument;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("compression-throw"), supervisor.address());
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+
+        runCompletedTurn(address, supervisor, "complete-request", "complete-run", "answered");
+        dynSend(address, "reportControlState", "completed");
+        ControlledControlState state;
+        assert(awaitValue(supervisor, state) && state.marker == "completed");
+        assert(!decodeResumeBoundary(state.lastSavedMeta.extra).isOpen,
+                "the completed turn closed the boundary");
+        const processesBefore = state.processCount;
+
+        dynSend(address, "failCompression");
+        dynSend(address, "startTurn", StartTurn("thrown-request", "thrown-run", "unanswered"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("thrown-request", CommandResultKind.accepted),
+                command.error);
+        TurnTerminal terminal;
+        assert(awaitValue(supervisor, terminal));
+        assertTerminalExecution(terminal, "thrown-run", ExecutionKind.failed,
+                "turn-start compression failure");
+        assert(terminal.execution.error.canFind("injected compression failure"),
+                terminal.execution.error);
+        assert(terminal.resumeAllowed, "the failed turn start keeps the durable turn open");
+
+        dynSend(address, "reportControlState", "compression-throw");
+        assert(awaitValue(supervisor, state) && state.marker == "compression-throw");
+        assert(state.processCount == processesBefore,
+                "a turn-start compression throw must not reach the model");
+        assert(state.status.state == AgentLifecycleState.waiting);
+        assert(state.status.resumeAllowed, "the live status agrees with the durable open marker");
+        const boundary = decodeResumeBoundary(state.lastSavedMeta.extra);
+        assert(boundary.isOpen && boundary.runId == "thrown-run",
+                "the close commit opens the boundary under the failed run");
+        assert(state.lastSavedMeta.extra["resume"]["open"].boolean);
+        thrownExtra = parseJSON(state.lastSavedMeta.extra.toString());
+        thrownDocument = parseJSON(state.lastSavedDocument.toString());
+
+        dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+        dynSend(address, "resumeTurn", ResumeTurn("resume-after-throw", "resume-after-throw-run"));
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("resume-after-throw",
+                CommandResultKind.accepted), command.error);
+        ControlledStep step;
+        assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+        assert(awaitValue(supervisor, terminal));
+        assertTerminalExecution(terminal, "resume-after-throw-run",
+                ExecutionKind.processResult, "turn resumed after a compression throw");
+    }
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = thrownExtra;
+        sessions.documentStorage = thrownDocument;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        resources.canned = [
+            ProcessResult(status: ProcessResult.Status.unknownFailure)
+        ];
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("compression-throw-restart"), supervisor.address(), /*deferStart*/
+                true);
+        ControlledSpawned spawned;
+        assert(awaitValue(supervisor, spawned) && spawned.armed);
+        dynSend(address, "startAfterMonitor");
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "after-restart");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(status.status.resumeAllowed, "the failed turn start is resumable after a restart");
+
+        dynSend(address, "resumeTurn", ResumeTurn("restart-resume", "restart-resume-run"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("restart-resume", CommandResultKind.accepted),
+                command.error);
+        ControlledStep step;
+        assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+        TurnTerminal terminal;
+        assert(awaitValue(supervisor, terminal));
+        assertTerminalExecution(terminal, "restart-resume-run", ExecutionKind.processResult,
+                "resumed turn after a restart over the compression-throw pair");
+    }
+}
+
+@("a completed turn with a clean history writes the closed marker in one extra save")
+@system unittest {
+    auto area = testArea("agent_actor_resume_marker_only_close");
+    scope (exit)
+        area.cleanup();
+    JSONValue closedExtra;
+    JSONValue closedDocument;
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        FixtureResourceFactory resources;
+        FixtureSessionPort sessions;
+        RunGate gate;
+        auto address = spawnControlActor(&sys, supervisor.address(),
+                area.workArea, "marker-only-close", resources, sessions, gate);
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+
+        const terminal = runCompletedTurn(address, supervisor,
+                "completed-request", "completed-run", "answered");
+        assert(terminal.execution.kind == ExecutionKind.completed);
+        dynSend(address, "reportControlState", "completed");
+        ControlledControlState state;
+        assert(awaitValue(supervisor, state) && state.marker == "completed");
+        assert(state.status.state == AgentLifecycleState.waiting);
+        assert(state.lastSavedMeta.extra["resume"]["open"].boolean == false,
+                "the completed turn commits the closed marker");
+        assert(state.lastSavedDocument == state.document,
+                "the close is marker-only: the saved document equals the live document");
+        // A marker change is itself a pending commit. A clean history leaves the advance
+        // nothing to write (the open marker is unchanged and the result carries no chat), so
+        // the two saves are the turn start and exactly one marker-only close.
+        assert(state.saveCount == 2,
+                "turn-start commit + no advance commit + one marker-only close");
+        assert(state.savedMetas.length == 2 && state.savedDocuments.length == 2);
+        assert(state.savedDocuments[0] == state.savedDocuments[1],
+                "the marker-only close writes the same document again");
+        closedExtra = parseJSON(state.lastSavedMeta.extra.toString());
+        closedDocument = parseJSON(state.lastSavedDocument.toString());
+    }
+    {
+        auto sys = makeSystem();
+        scope (exit)
+            sys.shutdown();
+        auto supervisor = scopedActor;
+        auto construction = new ConstructionLog;
+        auto sessions = new FixtureSessionPort;
+        sessions.log = construction;
+        sessions.extraStorage = closedExtra;
+        sessions.documentStorage = closedDocument;
+        auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+                area.workArea), construction, supervisor.address(), area.workArea);
+        auto gate = new RunGate;
+        gate.releaseFirst();
+        resources.runGate = gate;
+        auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+                makeBootstrap("marker-only-close-restart"), supervisor.address(), /*deferStart*/
+                true);
+        ControlledSpawned spawned;
+        assert(awaitValue(supervisor, spawned) && spawned.armed);
+        dynSend(address, "startAfterMonitor");
+        AgentBootstrapReady ready;
+        assert(awaitValue(supervisor, ready));
+        assert(ready.state == AgentLifecycleState.waiting);
+        dynSend(address, "reportStatus", "after-restart");
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "after-restart");
+        assert(!status.status.resumeAllowed, "a closed marker is not resumable");
+
+        dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("r1", CommandResultKind.rejected,
+                "resume requires an open turn: the last durable turn is complete"), command.error);
+    }
+}
+
+@("session assignment activates a per-session open marker and accepts /c")
+@system unittest {
+    auto area = testArea("agent_actor_assign_per_session_open");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "assign-open-marker", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    const target = AgentSessionDescriptor("20260101-000000-a101",
+            "/tmp/assign-open-marker-target.json");
+    sessions.extraBySessionId[target.sessionId] = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    dynSend(address, "assignSession", AssignSession("assign-open", target));
+    ActiveSessionChanged changed;
+    assert(awaitValue(supervisor, changed));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.newActiveId == target.sessionId);
+    assert(sessions.saveCalls == 0, "assignment must not write the session file");
+    dynSend(address, "reportStatus", "assigned-open");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "assigned-open");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the target's own open marker grants the permission");
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("resume-open-target", "resume-open-run"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-open-target", CommandResultKind.accepted),
+            command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "resume-open-run",
+            ExecutionKind.processResult, "resumed turn on the assigned open target");
+}
+
+@("session assignment to a closed or unmarked session refuses /c as a completed turn")
+@system unittest {
+    auto area = testArea("agent_actor_assign_per_session_closed");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "assign-closed-marker", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    foreach (seeded; [true, false]) {
+        const label = seeded ? "marker" : "absent";
+        const target = AgentSessionDescriptor("20260101-000000-b10" ~ (seeded
+                ? "1" : "2"), "/tmp/assign-closed-" ~ label ~ ".json");
+        if (seeded)
+            sessions.extraBySessionId[target.sessionId] = parseJSON(
+                    `{"next_turn_id":1,"resume":{"v":1,"open":false}}`);
+        // The absent case has no per-session seed: the fixture's default extra has no resume key.
+        dynSend(address, "assignSession", AssignSession("assign-closed-" ~ label, target));
+        ActiveSessionChanged changed;
+        assert(awaitValue(supervisor, changed));
+        assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+        assert(changed.newActiveId == target.sessionId);
+        dynSend(address, "reportStatus", "assigned-" ~ label);
+        ControlledStatus status;
+        assert(awaitValue(supervisor, status) && status.marker == "assigned-" ~ label);
+        assert(status.status.state == AgentLifecycleState.waiting);
+        assert(!status.status.resumeAllowed, "a closed or absent marker is not resumable");
+
+        dynSend(address, "resumeTurn", ResumeTurn("resume-closed-" ~ label, "resume-closed-run"));
+        CommandResult command;
+        assert(awaitValue(supervisor, command));
+        assert(command == CommandResult("resume-closed-" ~ label, CommandResultKind.rejected,
+                "resume requires an open turn: the last durable turn is complete"), command.error);
+    }
+}
+
+@("successor activation and delete recovery restore the activated marker's permission")
+@system unittest {
+    auto area = testArea("agent_actor_successor_resume_marker");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "successor-marker", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    string activeId = ready.session.descriptor.sessionId;
+
+    foreach (index, open; [true, false]) {
+        const label = open ? "open" : "closed";
+        const successor = AgentSessionDescriptor("20260101-000000-c20" ~ (index == 0
+                ? "1" : "2"), "/tmp/successor-" ~ label ~ ".json");
+        sessions.extraBySessionId[successor.sessionId] = open
+            ? parseJSON(`{"resume":{"v":1,"open":true,"runId":"seed-run"}}`) : parseJSON(
+                    `{"resume":{"v":1,"open":false}}`);
+
+        dynSend(address, "stageSuccessor", StageSuccessor("stage-" ~ label,
+                "op-" ~ label, activeId, successor));
+        CommandResult staged;
+        assert(awaitValue(supervisor, staged));
+        assert(staged == CommandResult("stage-" ~ label, CommandResultKind.succeeded), staged.error);
+
+        dynSend(address, "activateSuccessor", ActivateSuccessor("activate-" ~ label,
+                "op-" ~ label, activeId, successor.sessionId));
+        ActiveSessionChanged changed;
+        assert(awaitValue(supervisor, changed));
+        assert(changed.operationId == "op-" ~ label);
+        assert(changed.result.requestId == "activate-" ~ label);
+        assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+        assert(changed.oldActiveId == activeId && changed.newActiveId == successor.sessionId);
+        assert(sessions.saveCalls == 0, "successor activation must not write the session file");
+        dynSend(address, "reportControlState", "after-activate-" ~ label);
+        ControlledControlState observed;
+        assert(awaitValue(supervisor, observed) && observed.marker == "after-activate-" ~ label);
+        assert(observed.status.state == AgentLifecycleState.waiting);
+        assert(observed.status.resumeAllowed == open,
+                "the activated session's own marker decides the permission");
+        const publicationsBeforeRecovery = observed.statsPublicationCount;
+
+        dynSend(address, "recoverActiveDelete", RecoverActiveDelete("recover-" ~ label,
+                "op-" ~ label, activeId, successor.sessionId));
+        ActiveSessionChanged recovered;
+        assert(awaitValue(supervisor, recovered));
+        assert(recovered.operationId == "op-" ~ label);
+        assert(recovered.result.requestId == "recover-" ~ label);
+        assert(recovered.result.kind == CommandResultKind.succeeded, recovered.result.error);
+        assert(recovered.newActiveId == successor.sessionId);
+        assert(sessions.saveCalls == 0, "delete recovery must not write the session file");
+        dynSend(address, "reportControlState", "after-recover-" ~ label);
+        assert(awaitValue(supervisor, observed) && observed.marker == "after-recover-" ~ label);
+        assert(observed.status.state == AgentLifecycleState.waiting);
+        assert(observed.status.resumeAllowed == open,
+                "delete recovery must keep the activated marker's permission");
+        assert(observed.statsPublicationCount == publicationsBeforeRecovery + 1,
+                "delete recovery must re-run the activation-complete path");
+        activeId = successor.sessionId;
+    }
+}
+
+@("a switch from a completed turn into an open target ignores the process completion fact")
+@system unittest {
+    auto area = testArea("agent_actor_switch_after_completed_turn");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "switch-after-completed", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    const completed = runCompletedTurn(address, supervisor,
+            "completed-request", "completed-run", "answered");
+    assert(completed.execution.kind == ExecutionKind.completed);
+    assert(resources.controlledResources.taskDone(),
+            "the completed turn leaves the completion fact set in this process");
+    dynSend(address, "reportStatus", "completed");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "completed");
+    assert(!status.status.resumeAllowed, "the completed turn closed its boundary");
+
+    const target = AgentSessionDescriptor("20260101-000000-d301",
+            "/tmp/switch-completed-target.json");
+    sessions.extraBySessionId[target.sessionId] = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    dynSend(address, "assignSession", AssignSession("switch-to-open", target));
+    ActiveSessionChanged changed;
+    assert(awaitValue(supervisor, changed));
+    assert(changed.result.kind == CommandResultKind.succeeded, changed.result.error);
+    assert(changed.newActiveId == target.sessionId);
+    dynSend(address, "reportStatus", "after-switch");
+    assert(awaitValue(supervisor, status) && status.marker == "after-switch");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(!resources.controlledResources.taskDone(),
+            "the switched-in session load resets the previous turn's completion fact");
+    assert(status.status.resumeAllowed,
+            "the target's open marker, not the process's completed-turn fact, decides");
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("resume-after-switch", "resume-after-switch-run"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-after-switch",
+            CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "resume-after-switch-run",
+            ExecutionKind.processResult, "resumed turn after switching from a completed turn");
+}
+
+@("forced compression with an open turn preserves the marker and keeps /c accepted")
+@system unittest {
+    auto area = testArea("agent_actor_compact_preserves_open_turn");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("compact-open-turn"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.waiting);
+
+    dynSend(address, "seedHistory", "compress me");
+    dynSend(address, "queueCompression", true);
+    dynSend(address, "forceCompact", ForceCompact("compact-open-turn"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("compact-open-turn", CommandResultKind.succeeded),
+            command.error);
+    assert(sessions.saveCalls == 1, "the rewriting compression committed the rewritten history");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean);
+    assert(sessions.lastSavedMeta.extra["resume"]["runId"].str == "seed-run");
+    const preserved = decodeResumeBoundary(sessions.lastSavedMeta.extra);
+    assert(preserved.isOpen && preserved.runId == "seed-run",
+            "compression must preserve the marker verbatim");
+
+    dynSend(address, "reportStatus", "after-compact");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-compact");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "compression must not close the open turn");
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("resume-after-compact", "resume-after-compact-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-after-compact",
+            CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "resume-after-compact-run",
+            ExecutionKind.processResult, "resumed turn after compressing an open session");
+}
+
+@("clear closes a live open turn and refuses /c as a completed turn")
+@system unittest {
+    auto area = testArea("agent_actor_clear_live_open_turn");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "clear-live-open", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    // Turn 1 stops on an incomplete result: the closed-run commit keeps the turn open.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("open-request", "open-run", "open query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("open-request", CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "open-run", ExecutionKind.processResult, "incomplete turn");
+    assert(terminal.resumeAllowed, "the incomplete turn leaves the durable boundary open");
+    dynSend(address, "reportStatus", "open-turn");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "open-turn");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed);
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean,
+            "the incomplete turn kept the durable marker open");
+
+    dynSend(address, "clearChat", ClearChat("clear-live-open-turn"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("clear-live-open-turn",
+            CommandResultKind.succeeded), command.error);
+    dynSend(address, "reportStatus", "after-clear");
+    assert(awaitValue(supervisor, status) && status.marker == "after-clear");
+    assert(!status.status.resumeAllowed, "clear publishes the closed durable permission");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean == false,
+            "clear commits the closed marker");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).state == ResumeState.closed);
+
+    dynSend(address, "resumeTurn", ResumeTurn("resume-after-clear", "resume-after-clear-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-after-clear", CommandResultKind.rejected,
+            "resume requires an open turn: the last durable turn is complete"), command.error);
+}
+
+@("a failed close commit lands nothing, keeps the seeded durable permission "
+        ~ "and /c rewrites the document")
+@system unittest {
+    auto area = testArea("agent_actor_failed_close_seeded_permission");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("failed-close-seeded"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.waiting);
+    resources.controlledAgent.recordResultChat = true;
+
+    // One queued result and no completeResult per run: the run commits at turn start, at the
+    // advance and at the close, and all three writes fail.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "failSaves", 3UL);
+    dynSend(address, "startTurn", StartTurn("failed-close-request",
+            "failed-close-run", "failed query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("failed-close-request",
+            CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "failed-close-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+    assert(terminal.persistence.kind == PersistenceKind.error,
+            "the failed close commit is reported");
+    assert(terminal.persistence.error.canFind("injected save failure"));
+    // The terminal, the status snapshot and the close candidate all report the seeded
+    // durable marker, never a fabricated permission.
+    assert(terminal.resumeAllowed,
+            "the failed close keeps the last durable value, not a fabricated permission");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
+            "the close candidate agrees with the terminal");
+    assert(sessions.saveCalls == 3, "turn start, advance and close each attempted one write");
+    // `savedMetas` records one candidate per save attempt, so "nothing landed at all" is
+    // asserted on `landedMetas`, which only records writes that did not hit the injected
+    // failure.
+    assert(sessions.savedMetas.length == 3,
+            "the fixture records one meta per save attempt, not per landing");
+    assert(sessions.landedMetas.length == 0, "nothing landed at all");
+    assert(sessions.remainingSaveFailures == 0, "every attempted write hit the injected failure");
+
+    dynSend(address, "reportStatus", "after-failed-close");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-failed-close");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the status projection reports the seeded durable value");
+    assert(status.status.dirty, "the failed commits stay pending");
+
+    // The first /c after the failed close is accepted and its turn-start commit rewrites the
+    // whole document: the query and the model result the failed commits could not write.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    const savesBeforeResume = sessions.saveCalls;
+    dynSend(address, "resumeTurn", ResumeTurn("resume-after-failed-close", "resume-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("resume-after-failed-close",
+            CommandResultKind.accepted), command.error);
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "resume-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+
+    dynSend(address, "reportControlState", "after-resume");
+    ControlledControlState state;
+    assert(awaitValue(supervisor, state) && state.marker == "after-resume");
+    assert(state.saveCount > savesBeforeResume, "the /c turn-start commit is a save of its own");
+    assert(sessions.landedMetas.length == 2,
+            "the repaired turn-start commit and the resumed advance landed");
+    auto rewritten = state.savedDocuments[savesBeforeResume]["messages"].array.map!(
+            message => message["content"].str).array;
+    assert(rewritten.canFind("failed query"),
+            "the failed turn's query lands with the repaired commit");
+    assert(rewritten.canFind("actor result 1"),
+            "the model result the failed commits could not write lands with the repaired commit");
+}
+
+@("a completed close publishes the closed durable permission on the terminal, "
+        ~ "the status and the marker")
+@system unittest {
+    auto area = testArea("agent_actor_terminal_completed_closed");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "terminal-completed", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    const terminal = runCompletedTurn(address, supervisor,
+            "terminal-completed-request", "terminal-completed-run", "answered query");
+    assert(terminal.execution.kind == ExecutionKind.completed);
+    assert(!terminal.resumeAllowed, "the completed turn publishes the closed durable permission");
+
+    dynSend(address, "reportStatus", "after-completed");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-completed");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(!status.status.resumeAllowed, "the status projection reports the closed marker");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean == false,
+            "the close commit wrote the closed marker");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).state == ResumeState.closed);
+}
+
+@("a stopped close publishes the open durable permission on the terminal, "
+        ~ "the status and the marker")
+@system unittest {
+    auto area = testArea("agent_actor_terminal_stopped_open");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "terminal-stopped", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    // The paused continuation holds the run active so the stop lands mid-turn.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "startTurn", StartTurn("terminal-stopped-request",
+            "terminal-stopped-run", "stopped query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("terminal-stopped-request",
+            CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+    assert(paused.status.state == AgentLifecycleState.running);
+
+    dynSend(address, "stopTurn", StopTurn("terminal-stopped-stop", "terminal-stopped-run"));
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("terminal-stopped-stop",
+            CommandResultKind.accepted), command.error);
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "terminal-stopped-run");
+    assert(terminal.execution.kind == ExecutionKind.stopped, terminal.execution.error);
+    assert(terminal.resumeAllowed, "a stopped turn publishes the open durable permission");
+
+    dynSend(address, "reportStatus", "after-stopped");
+    ControlledStatus status;
+    assert(awaitValue(supervisor, status) && status.marker == "after-stopped");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the status projection reports the open marker");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean,
+            "the last committed marker agrees with the terminal and the status");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen);
+}
+
+@("a failed run and a stuck-loop run stay open on terminal, status and marker and /c retries")
+@system unittest {
+    auto area = testArea("agent_actor_terminal_failed_and_stuck_open");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "terminal-failed", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    CommandResult command;
+    TurnTerminal terminal;
+    ControlledStep step;
+    ControlledStatus status;
+
+    // A failed advance: failAdvance closes with ExecutionKind.failed before any result exists.
+    dynSend(address, "injectFailure", "advance");
+    dynSend(address, "startTurn", StartTurn("failed-run-request", "failed-run", "failed query"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("failed-run-request", CommandResultKind.accepted),
+            command.error);
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "failed-run");
+    assert(terminal.execution.kind == ExecutionKind.failed, terminal.execution.error);
+    assert(terminal.resumeAllowed, "the failed run keeps the durable turn open");
+
+    dynSend(address, "reportStatus", "after-failed-run");
+    assert(awaitValue(supervisor, status) && status.marker == "after-failed-run");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the status projection reports the open marker");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
+            "terminal, status and marker agree on the open turn");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean);
+
+    // /c is accepted afterwards and retries the failed step.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("retry-after-failed", "retry-after-failed-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("retry-after-failed", CommandResultKind.accepted),
+            command.error);
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "retry-after-failed-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+
+    // A stuck-loop run: taskDone_ stays false, so the close marker stays open.
+    dynSend(address, "queueResult", ProcessResult.Status.agentStuckInLoop);
+    dynSend(address, "startTurn", StartTurn("stuck-run-request", "stuck-run", "stuck query"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("stuck-run-request", CommandResultKind.accepted), command.error);
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.agentStuckInLoop);
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "stuck-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+    assert(terminal.resumeAllowed, "a stuck-loop run leaves the turn retryable");
+
+    dynSend(address, "reportStatus", "after-stuck-run");
+    assert(awaitValue(supervisor, status) && status.marker == "after-stuck-run");
+    assert(status.status.state == AgentLifecycleState.waiting);
+    assert(status.status.resumeAllowed, "the status projection reports the open marker");
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
+            "terminal, status and marker agree on the open turn");
+    assert(sessions.lastSavedMeta.extra["resume"]["open"].boolean);
+
+    // /c is accepted afterwards and retries the stuck step.
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "resumeTurn", ResumeTurn("retry-after-stuck", "retry-after-stuck-run"));
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("retry-after-stuck", CommandResultKind.accepted), command.error);
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "retry-after-stuck-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+}
+
+@("a double /c while the resumed run is active reports only the idle-agent reason")
+@system unittest {
+    auto area = testArea("agent_actor_double_continue_open");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    sessions.extraStorage = parseJSON(
+            `{"next_turn_id":1,"resume":{"v":1,"open":true,"runId":"seed-run"}}`);
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+    resources.canned = [
+        ProcessResult(status: ProcessResult.Status.unknownFailure)
+    ];
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("double-continue-open"), supervisor.address());
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+    assert(ready.state == AgentLifecycleState.waiting);
+
+    // Pause before the first continuation so the resumed run stays active while the second
+    // /c is evaluated.
+    dynSend(address, "armSchedulePause", 1UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 1);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "resumeTurn", ResumeTurn("r1", "run-1"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("r1", CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 1);
+    assert(paused.status.state == AgentLifecycleState.running);
+
+    dynSend(address, "resumeTurn", ResumeTurn("r2", "run-2"));
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "r2" && command.kind == CommandResultKind.rejected, command.error);
+    assert(command.error.canFind("resume requires an idle agent"), command.error);
+    assert(!command.error.canFind("open turn") && !command.error.canFind("resume marker"),
+            "a busy second /c must not report a boundary reason: " ~ command.error);
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assertTerminalExecution(terminal, "run-1", ExecutionKind.processResult,
+            "first resumed run after a rejected double /c");
+}
+
+@("a double /c against a closed marker after a completed turn still reports the idle-agent text")
+@system unittest {
+    auto area = testArea("agent_actor_double_continue_closed");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "double-continue-closed", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready));
+
+    const completed = runCompletedTurn(address, supervisor,
+            "completed-request", "completed-run", "answered query");
+    assert(completed.execution.kind == ExecutionKind.completed);
+    assert(!decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
+            "the completed turn closed the durable marker");
+    const savesAfterCompletion = sessions.saveCalls;
+
+    // The next turn runs while its turn-start commit fails, so the committed boundary stays
+    // closed while a run is active: the lifecycle check must win over the boundary check.
+    // The completed turn scheduled exactly one continuation, so this turn's first schedule is
+    // ordinal 2.
+    dynSend(address, "armSchedulePause", 2UL);
+    ControlledScheduleArmed armed;
+    assert(awaitValue(supervisor, armed) && armed.ordinal == 2);
+    scope (exit)
+        resources.continuationGate.releaseFirst();
+
+    dynSend(address, "queueResult", ProcessResult.Status.unknownFailure);
+    dynSend(address, "failSaves", 1UL);
+    dynSend(address, "startTurn", StartTurn("closed-start", "closed-run", "closed query"));
+    CommandResult command;
+    assert(awaitValue(supervisor, command));
+    assert(command == CommandResult("closed-start", CommandResultKind.accepted), command.error);
+    ControlledSchedulePaused paused;
+    assert(awaitValue(supervisor, paused) && paused.ordinal == 2);
+    assert(paused.status.state == AgentLifecycleState.running);
+    assert(sessions.saveCalls == savesAfterCompletion + 1,
+            "the failed turn-start commit is the only write of the running turn");
+
+    dynSend(address, "resumeTurn", ResumeTurn("r2", "run-2"));
+    resources.continuationGate.releaseFirst();
+    assert(awaitValue(supervisor, command));
+    assert(command.requestId == "r2" && command.kind == CommandResultKind.rejected, command.error);
+    assert(command.error.canFind("resume requires an idle agent"), command.error);
+    assert(!command.error.canFind("open turn") && !command.error.canFind("resume marker"),
+            "a busy /c must report the lifecycle, not the closed boundary: " ~ command.error);
+
+    ControlledStep step;
+    assert(awaitValue(supervisor, step) && step.status == ProcessResult.Status.unknownFailure);
+    TurnTerminal terminal;
+    assert(awaitValue(supervisor, terminal));
+    assert(terminal.runId == "closed-run");
+    assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
+    assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
+            "the advance commit repairs the failed turn-start marker");
 }

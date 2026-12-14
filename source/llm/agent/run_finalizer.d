@@ -15,6 +15,7 @@ import llm.types : ProcessResult;
 
 interface RunFinalizationPort {
     PersistenceOutcome commitClosedRun();
+    bool durableResumeAllowed();
     PresentationOutcome closeFinalView(TurnTerminal terminal);
     AgentStats finalStats();
     SessionMetaSnapshot finalSession();
@@ -77,6 +78,13 @@ final class RunFinalizer {
             terminal.persistence.kind = PersistenceKind.error;
             terminal.persistence.dirty = true;
             appendError(terminal.persistence.error, "closed-run commit", e.msg);
+        }
+
+        try
+            terminal.resumeAllowed = port.durableResumeAllowed();
+        catch (Exception e) {
+            terminal.resumeAllowed = false;
+            appendError(terminal.persistence.error, "durable resume permission", e.msg);
         }
 
         try {
@@ -280,6 +288,8 @@ version (unittest) {
         bool viewThrows;
         bool statsThrows;
         bool hostThrows;
+        bool durable = true;
+        bool durableThrows;
         PersistenceOutcome commit;
         PresentationOutcome view;
         AgentStats stats;
@@ -292,6 +302,12 @@ version (unittest) {
             if (commitThrows)
                 throw new Exception("injected commit failure");
             return commit;
+        }
+
+        override bool durableResumeAllowed() {
+            if (durableThrows)
+                throw new Exception("injected durable resume permission failure");
+            return durable;
         }
 
         override PresentationOutcome closeFinalView(TurnTerminal terminal) {
@@ -539,4 +555,41 @@ version (unittest) {
     returned.terminal.execution.result.chat[1].match!((ToolMessage value) {
         assert(value.thinking == "tool-thinking", "duplicate mutation reached returned terminal");
     }, (_) { assert(false, "returned tool-call variant was not preserved"); });
+}
+
+@("the durable resume permission reaches the returned and published terminals")
+@system unittest {
+    import std.algorithm : canFind;
+
+    auto finalizer = new RunFinalizer;
+    auto port = new FakeFinalizationPort;
+    port.finalizer = finalizer;
+    port.commit = PersistenceOutcome(PersistenceKind.success, null, false);
+    port.view = PresentationOutcome(PresentationKind.success, null);
+    port.durable = false;
+    assert(finalizer.begin("run-closed-marker"));
+
+    TurnTerminal input;
+    input.runId = "run-closed-marker";
+    input.execution.kind = ExecutionKind.completed;
+    input.resumeAllowed = true;
+    auto result = finalizer.finish(input, port);
+    assert(!result.terminal.resumeAllowed, "the durable marker decides, not the request");
+    assert(result.hostPublished && !port.terminal.resumeAllowed,
+            "the published copy carries the same durable value");
+
+    assert(finalizer.begin("run-durable-failure"));
+    port.durableThrows = true;
+    TurnTerminal throwing;
+    throwing.runId = "run-durable-failure";
+    throwing.execution.kind = ExecutionKind.completed;
+    throwing.resumeAllowed = true;
+    auto degraded = finalizer.finish(throwing, port);
+    assert(!degraded.terminal.resumeAllowed, "a failing durable accessor closes the permission");
+    assert(degraded.terminal.persistence.kind == PersistenceKind.success,
+            "the commit outcome is not overwritten by the accessor failure");
+    assert(degraded.terminal.persistence.error.canFind("durable resume permission"),
+            degraded.terminal.persistence.error);
+    assert(degraded.hostPublished && !port.terminal.resumeAllowed,
+            "the published copy degrades with the returned terminal");
 }
