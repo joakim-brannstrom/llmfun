@@ -1,12 +1,29 @@
 /// Shared runtime configuration for the application entries.
-///
-/// The agent has exactly one runtime: the actor runtime. This module carries
-/// the pool capacity both of its entries give their worker pool, so neither
-/// entry owns a private copy of the number.
 module llm.app_agent.runtime_config;
 
-/// Worker-pool capacity for the actor entries. The interactive entry's pool
-/// carries the shell host, the main agent, the TUI and the dialogue worker,
-/// among other dependent owners; the one-shot entry uses the same capacity for
-/// its own owners. The main-thread supervisor blocks outside the pool.
-enum runtimePoolSize = 4;
+import std.algorithm : max;
+
+int runtimePoolSize() @safe pure nothrow {
+    import std.parallelism : totalCPUs;
+
+    return poolSizeFor(totalCPUs);
+}
+
+private int poolSizeFor(uint cpus) @safe pure nothrow @nogc {
+    return cast(int) max(4u, cpus);
+}
+
+@("the worker pool keeps a floor of four workers and follows the CPU count")
+unittest {
+    import std.parallelism : totalCPUs;
+
+    assert(poolSizeFor(0) == 4);
+    assert(poolSizeFor(1) == 4);
+    assert(poolSizeFor(3) == 4);
+    assert(poolSizeFor(4) == 4);
+    assert(poolSizeFor(5) == 5);
+    assert(poolSizeFor(8) == 8);
+    assert(poolSizeFor(64) == 64);
+    assert(runtimePoolSize() == poolSizeFor(totalCPUs));
+    assert(runtimePoolSize() >= 4);
+}

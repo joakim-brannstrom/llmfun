@@ -20,6 +20,7 @@ import logger = std.logger;
 import std.datetime : Clock, dur;
 import std.datetime.systime : SysTime;
 import std.exception : collectException;
+import std.json : JSONValue;
 import std.typecons : Tuple;
 
 import core.sys.posix.signal : SIG_BLOCK, SIGINT, SIGTERM, pthread_sigmask,
@@ -73,6 +74,43 @@ int appMain(UserConfig uconf, UserConfig.Mcp conf) {
 
 private:
 
+// Guarded schema-property reads for listTools: a raw JSON Schema property may
+// omit "type", carry several types as an array, or not be an object at all.
+
+/// The property's printed type: a JSON string as is, the string elements of
+/// a type array joined with "|", anything else as "?".
+string paramTypeText(const JSONValue param) @safe pure {
+    import std.algorithm : filter, map;
+    import std.array : array, empty, join;
+    import std.json : JSONType;
+
+    if (param.type == JSONType.object)
+        if (auto type = "type" in param) {
+            if (type.type == JSONType.string)
+                return type.str;
+            if (type.type == JSONType.array) {
+                auto parts = type.arrayNoRef
+                    .filter!(a => a.type == JSONType.string)
+                    .map!(a => a.str)
+                    .array;
+                if (!parts.empty)
+                    return parts.join("|");
+            }
+        }
+    return "?";
+}
+
+/// The property's printed description: the JSON string value, else "".
+string paramDescText(const JSONValue param) @safe pure {
+    import std.json : JSONType;
+
+    if (param.type == JSONType.object)
+        if (auto desc = "description" in param)
+            if (desc.type == JSONType.string)
+                return desc.str;
+    return "";
+}
+
 // Diagnostic mode: print filtered tool list and exit.
 int listTools(UserConfig uconf, UserConfig.Mcp conf, LlmConfig llmConf) nothrow {
     import std.algorithm : sort;
@@ -102,19 +140,16 @@ int listTools(UserConfig uconf, UserConfig.Mcp conf, LlmConfig llmConf) nothrow 
                 writeln("    ", desc);
             }
             // Print parameters if any (sorted for deterministic output).
-            if ("parameters" in func && "properties" in func["parameters"]) {
+            if ("parameters" in func && func["parameters"].type == JSONType.object
+                    && "properties" in func["parameters"]) {
                 auto props = func["parameters"]["properties"];
                 if (props.type == JSONType.object && !props.object.empty) {
                     auto paramNames = props.object.byKey.array;
                     paramNames.sort();
                     foreach (paramName; paramNames) {
                         auto param = props[paramName];
-                        string paramType = "string";
-                        if ("type" in param)
-                            paramType = param["type"].str;
-                        string paramDesc = "";
-                        if ("description" in param)
-                            paramDesc = param["description"].str;
+                        string paramType = paramTypeText(param);
+                        string paramDesc = paramDescText(param);
                         string extra = paramDesc.empty ? "" : " - " ~ paramDesc;
                         writeln("      ", paramName, " (", paramType, ")", extra);
                     }
@@ -354,4 +389,47 @@ unittest {
     assert(pumpAction(true, -1, t, deadline, 2) == PumpAction.serverStopped);
     assert(pumpAction(false, SIGTERM, t, deadline, 2) == PumpAction.requestShutdown);
     assert(pumpAction(true, SIGINT, t, deadline, 2) == PumpAction.secondSignal);
+}
+
+@("listTools property type text: a string type, a joined type array, or ?")
+unittest {
+    import std.json : parseJSON;
+
+    assert(paramTypeText(parseJSON(`{"type": "string"}`)) == "string");
+    assert(paramTypeText(parseJSON(`{"type": ["string", "null"]}`)) == "string|null");
+    assert(paramTypeText(parseJSON(`{"type": ["string", 7]}`)) == "string");
+    assert(paramTypeText(parseJSON(`{"type": []}`)) == "?");
+    assert(paramTypeText(parseJSON(`{"type": 7}`)) == "?");
+    assert(paramTypeText(parseJSON(`{"anyOf": [{"type": "string"}]}`)) == "?");
+    assert(paramTypeText(parseJSON(`true`)) == "?");
+
+    assert(paramDescText(parseJSON(`{"description": "a description"}`)) == "a description");
+    assert(paramDescText(parseJSON(`{"description": 42}`)) == "");
+    assert(paramDescText(parseJSON(`{}`)) == "");
+    assert(paramDescText(parseJSON(`"not an object"`)) == "");
+}
+
+@("listTools lists a raw-schema tool with array-typed, typeless and non-object properties")
+unittest {
+    import std.json : parseJSON;
+
+    import llm.tool_call : RegFunction, addFunction, removeFunction;
+
+    auto schema = parseJSON(`{
+        "type": "object",
+        "properties": {
+            "nullable": {"type": ["string", "null"], "description": "maybe a string"},
+            "untyped": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+            "boolschema": true,
+            "plain": {"type": "integer", "description": 42}
+        }
+    }`);
+    assert(addFunction(RegFunction(name: "mcpc_t3_list_guard", nameSnakeCase: "mcpc_t3_list_guard",
+            desc: "listTools schema guard fixture", parametersJson: schema)));
+    scope (exit)
+        removeFunction("mcpc_t3_list_guard");
+
+    LlmConfig conf;
+    conf.toolFilter.include = ["^mcpc_t3_list_guard$"];
+    assert(listTools(UserConfig.init, UserConfig.Mcp.init, conf) == 0);
 }

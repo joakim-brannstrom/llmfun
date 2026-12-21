@@ -13,7 +13,7 @@ import my.filter : ReFilter;
 
 import llm.chat : Chat, ToolMessage;
 import llm.config : GroupConfig, ToolBrokerConfig;
-import llm.tool_call : RegFunction;
+import llm.tool_call : RegFunction, toolDescription;
 
 /// Per-Agent-instance, in-memory broker state: activated tool names
 /// in activation order. alwaysOn tools are never listed here.
@@ -33,42 +33,6 @@ RegFunction[] filterRegFunctions(RegFunction[] registry, ReFilter toolFilter, st
 string[] hiddenNeverHideTools(RegFunction[] registry, ReFilter toolFilter, string[] neverHide) @safe {
     return neverHide.filter!(a => registry.canFind!(rf => rf.name == a)
             && !toolFilter.match(a)).array;
-}
-
-// TODO: this is duplicated functionality as in package.d. Refactor
-/// Renders one RegFunction as a tools-array entry: the existing
-/// descAllFunctions() shape ({"type":"function","function":{...}}).
-JSONValue toolDescription(const RegFunction f) @safe pure {
-    JSONValue jfunc;
-    jfunc["name"] = f.nameSnakeCase;
-    jfunc["description"] = f.desc;
-
-    auto jparams = JSONValue.emptyObject;
-    foreach (p; f.params) {
-        auto j = JSONValue.emptyObject;
-        j["type"] = p.type;
-        if (!p.itemsType.empty) {
-            auto items = JSONValue.emptyObject;
-            items["type"] = p.itemsType;
-            j["items"] = items;
-        }
-        if (!p.desc.empty) {
-            j["description"] = p.desc;
-        }
-        jparams[p.name] = j;
-    }
-    jfunc["parameters"] = JSONValue.emptyObject;
-    jfunc["parameters"]["type"] = "object";
-    jfunc["parameters"]["properties"] = jparams;
-    jfunc["parameters"]["required"] = JSONValue(f.params
-            .filter!(a => a.required)
-            .map!(a => a.name)
-            .array);
-
-    JSONValue jwrap;
-    jwrap["type"] = "function";
-    jwrap["function"] = jfunc;
-    return jwrap;
 }
 
 /// Group membership: the union of (a) the `tools` list of the resolved

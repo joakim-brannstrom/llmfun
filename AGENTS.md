@@ -131,7 +131,7 @@ dub build --config=llmfun_util                    # Manual test utility (runs no
 
 `app.d` is an ultra-thin dispatcher: it parses CLI args via `argparse` and routes to `appMain` overloads in `app_agent/package.d`, `app_rag.d`, `app_mcp.d`, `app_tool_metrics.d`.
 
-The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.d` for a normal invocation and `app_agent/actor_one_shot.d` for `-p`. The interactive entry builds its own actor system and worker pool, spawns the shell-only `AppAgentActor` host and waits for the root's typed `AgentDone`; the one-shot entry is synchronous to its caller, publishes one correlated `TurnTerminal` and attaches no view. Neither entry reads a runtime selector or an environment mode. Both take their pool capacity from `runtimePoolSize` (4) in `app_agent/runtime_config.d`.
+The `agent` subcommand has one runtime. `appMain` starts `app_agent/actor_entry.d` for a normal invocation and `app_agent/actor_one_shot.d` for `-p`. The interactive entry builds its own actor system and worker pool, spawns the shell-only `AppAgentActor` host and waits for the root's typed `AgentDone`; the one-shot entry is synchronous to its caller, publishes one correlated `TurnTerminal` and attaches no view. Neither entry reads a runtime selector or an environment mode. Both take their pool capacity from `runtimePoolSize()` (max(4, totalCPUs)) in `app_agent/runtime_config.d`.
 
 `-p` keeps two deliberate limits of the actor path: (1) console output is rendered from the closed run's own `ProcessResult`, so a multi-step run prints the final step's console lines and never replays session history; (2) the one-shot builds no dialogue/reasoning index worker, so it does not feed the memory tiers. It does keep the assigned session in the global state file.
 
@@ -287,5 +287,6 @@ Not: `@("validateConfig calls checkNudges first")` or `@("parses the value throu
 - `doc/slash_commands.md` - slash command registry and plugins
 - `doc/tui_design.md` - TUI architecture
 - `doc/mcp.md` - MCP protocol details
+- `doc/mcp_client.md` - MCP client (stdio) configuration and lifecycle
 - `doc/threat_model.md` - threat model
 - `doc/todo.md` - task tracking and known gaps

@@ -158,6 +158,12 @@ toolBroker:
   # neverHideTools defaults to [taskDone]:
   # neverHideTools: [taskDone]
 
+# MCP client (stdio): one entry per server; the key matches [a-z0-9_-]{1,32}
+# without "__" and the tools register as <serverKey>__<remoteToolName>.
+# Trusted config layers only; values are used verbatim.
+# mcpServers:
+#   github: { command: npx, args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_TOKEN: "..." }, cwd: "", tags: [mcp], enabled: true, timeout: "60 seconds" }
+
 ragFilter:
   include:
     - '.*\.txt'

@@ -1,7 +1,7 @@
 module llm.config;
 
 import logger = std.logger;
-import core.time : Duration, msecs;
+import core.time : Duration, msecs, seconds;
 import std.algorithm : filter, map, sort, among;
 import std.array : array, empty, appender, join;
 import std.conv : to, text;
@@ -22,6 +22,7 @@ import llm.query : RequestConfig;
 import llm.skill : SkillManager;
 import llm.environment.config : EnvironmentBackend, ExecutionConfigState, loadExecutionBackends;
 import llm.yaml : loadYamlValue;
+import llm.mcp_client.naming : isValidServerKey;
 public import llm.common.embedder;
 public import llm.common.config;
 
@@ -629,6 +630,9 @@ struct LlmConfig {
     ToolFilter toolFilter;
     RagFilter ragFilter;
 
+    /// User-configured MCP servers (stdio client); trusted config layers only.
+    McpServerConfig[string] mcpServers;
+
     /// Broker kill switch + tuning-free config.
     ToolBrokerConfig toolBroker;
 
@@ -1213,6 +1217,19 @@ struct ToolBrokerConfig {
     string[] unknownYamlKeys;
 }
 
+private enum Duration defaultMcpTimeout = 60.seconds;
+
+/// One user-configured MCP server the llmfun MCP client connects to over stdio.
+struct McpServerConfig {
+    string command; // required
+    string[] args;
+    string[string] env; // extra env vars, added to the inherited environment
+    string cwd; // empty = inherit the parent's cwd
+    string[] tags; // runtime tags -> broker group membership
+    bool enabled = true;
+    Duration timeout = defaultMcpTimeout; // initialize, tools/list and tools/call
+}
+
 /// AGENTS.md compression treatment under `mode: auto`. `auto` adapts to the
 /// document size: verbatim injection when it fits the model's context window,
 /// summary when it does not.
@@ -1629,7 +1646,16 @@ private LlmConfig readConfigInternal(Path path, bool silent = false, bool noCwdC
         if (!overlayPath.empty && overlayPath.exists) {
             logger.infof(!silent, "Reading project configuration from '%s'", overlayPath);
             try {
-                conf = applyLlmConfig(conf, loadYamlValue(overlayPath));
+                auto layer = loadYamlValue(overlayPath);
+                // mcpServers starts processes: only trusted layers may carry it
+                // (an explicit --config path or --trusted-config for the CWD overlay).
+                if (path.empty && !trustedConfig) {
+                    auto skipped = stripMcpServers(layer);
+                    if (skipped.length > 0)
+                        logger.warningf(!silent, "Ignoring mcpServers from untrusted overlay %s (servers: %s); use --trusted-config to allow it",
+                                overlayPath, skipped.join(", "));
+                }
+                conf = applyLlmConfig(conf, layer);
                 loadedAnyFile = true;
                 configDir = overlayPath.dirName;
             } catch (Exception e) {
@@ -1643,6 +1669,7 @@ private LlmConfig readConfigInternal(Path path, bool silent = false, bool noCwdC
     layerOneLoad();
     layerTwoLoad();
     if (loadedAnyFile) {
+        sanitizeMcpServers(conf, silent);
         validateConfig(conf);
     }
     conf.toolLimits.filesystemFilterRuntime = buildFilesystemFilterRuntime(conf.toolLimits);
@@ -1657,6 +1684,53 @@ private LlmConfig readConfigInternal(Path path, bool silent = false, bool noCwdC
     // User environment entries override system entries with the same tag.
     loadExecutionEnvironments(conf, path, configDir, loadedAnyFile);
     return conf;
+}
+
+/// Removes the `mcpServers` key from an untrusted layer; returns the server
+/// keys that were removed (empty when the block was absent). A non-object
+/// `mcpServers` block is removed too and yields no keys.
+string[] stripMcpServers(ref JSONValue layer) {
+    if (layer.type != JSONType.object)
+        return [];
+    auto block = "mcpServers" in layer;
+    if (block is null)
+        return [];
+    string[] keys;
+    if (block.type == JSONType.object) {
+        auto blockObj = block.objectNoRef;
+        foreach (key; blockObj.byKey)
+            keys ~= key;
+    }
+    layer.object.remove("mcpServers");
+    return keys;
+}
+
+/// Drops invalid entries (bad key, empty command) and normalises a
+/// non-positive timeout to 60 seconds; returns the dropped keys. One warning
+/// per dropped entry names the actual cause; `silent` suppresses logging.
+string[] sanitizeMcpServers(ref LlmConfig conf, bool silent = false) {
+    string[] dropped;
+    foreach (key, ref cfg; conf.mcpServers) {
+        if (!isValidServerKey(key)) {
+            logger.warningf(!silent,
+                    "Ignoring mcpServers.%s: the server key must match [a-z0-9_-]{1,32} without '__'",
+                    key);
+            dropped ~= key;
+        } else if (cfg.command.empty) {
+            logger.warningf(!silent, "Ignoring mcpServers.%s: command must not be empty", key);
+            dropped ~= key;
+        }
+    }
+    foreach (key; dropped)
+        conf.mcpServers.remove(key);
+    foreach (key, ref cfg; conf.mcpServers) {
+        if (cfg.timeout <= Duration.zero) {
+            logger.warningf(!silent, "mcpServers.%s.timeout must be positive, got %s; using %s",
+                    key, cfg.timeout, defaultMcpTimeout);
+            cfg.timeout = defaultMcpTimeout;
+        }
+    }
+    return dropped;
 }
 
 private EmbedConfig embedConfigFromValue(JSONValue json,
@@ -1785,8 +1859,15 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
 
                 if (yamlKey in json) {
                     try {
-                        logger.tracef("using config value for %s:%s - %s",
-                                ConfigT.stringof, llmMemberName, json[yamlKey]);
+                        // mcpServers entries may carry secrets in env: never log
+                        // their values in the recursive call either.
+                        static if (is(Type == McpServerConfig[string])
+                                || is(ConfigT == McpServerConfig))
+                            logger.tracef("using config value for %s:%s (values omitted)",
+                                    ConfigT.stringof, llmMemberName);
+                        else
+                            logger.tracef("using config value for %s:%s - %s",
+                                    ConfigT.stringof, llmMemberName, json[yamlKey]);
 
                         used[yamlKey] = true;
                         static if (is(Type : Path)) {
@@ -1844,6 +1925,13 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
                         } else static if (is(Type == enum)) {
                             // Enum fields are configured by member name, e.g. `mode: mixed`.
                             __traits(getMember, conf, llmMemberName) = json[yamlKey].str.to!Type;
+                        } else static if (is(Type == Duration)) {
+                            // Duration fields use the my.parse.parseDuration form,
+                            // e.g. `timeout: "1 minutes 20 seconds"`.
+                            import my.parse : parseDuration;
+
+                            __traits(getMember, conf, llmMemberName) = parseDuration(
+                                    json[yamlKey].str);
                         } else static if (isNullableType!Type && is(NullableInner!Type == long)) {
                             // Per-model AgentsMd override (Nullable!long
                             // thresholdKb): present scalar replaces, absent or
@@ -1926,6 +2014,15 @@ auto applyConfig(ConfigT)(ConfigT conf, JSONValue json,
                                 foreach (key, ref JSONValue groupVal; val.object) {
                                     __traits(getMember, conf, llmMemberName)[key] = applyConfig(GroupConfig.init,
                                             groupVal, warn);
+                                }
+                            }
+                        } else static if (is(Type == McpServerConfig[string])) {
+                            auto val = json[yamlKey];
+                            if (val.type != JSONType.NULL) {
+                                __traits(getMember, conf, llmMemberName) = Type.init;
+                                foreach (key, ref JSONValue serverVal; val.object) {
+                                    __traits(getMember, conf, llmMemberName)[key] = applyConfig(McpServerConfig.init,
+                                            serverVal, warn);
                                 }
                             }
                         } else static if (isNullableType!Type
@@ -2369,7 +2466,7 @@ private string[] brokerBlockWarnings(ToolBrokerConfig resolved,
     // grouped (a typo means it silently stays ungrouped/alwaysOn), and an
     // empty UNDESCRIBED group is inert config - an empty DESCRIBED group is
     // a valid runtime-vocabulary preset (MCP tools arrive via
-    // onMcpServerConnected after construction). Group names are sorted for a
+    // onToolRegistryChanged after construction). Group names are sorted for a
     // deterministic warning order.
     string[] groupNames;
     foreach (gname, _; resolved.groups)
@@ -5773,4 +5870,161 @@ private string dragDropTestYaml(string table) {
         assert(threw, "validateConfig must reject ragSync '" ~ line ~ "'");
         assert(msg.canFind("dragDrop.ragSync." ~ key), "unexpected error message: " ~ msg);
     }
+}
+
+@("mcpServers YAML entries bind command, args, env, cwd, tags, enabled and timeout and keep the enabled and timeout defaults") unittest {
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("mcpServers_bind");
+    scope (exit)
+        tmpDir.cleanup;
+    string yaml = `mcpServers:
+  github:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env: { GITHUB_TOKEN: "abc" }
+    cwd: /tmp/work
+    tags: [mcp]
+    enabled: false
+    timeout: "1 minutes 20 seconds"
+  minimal:
+    command: server
+`;
+    auto tmpFile = tmpDir.createFile("test.yaml", yaml);
+    auto conf = applyLlmConfig(LlmConfig.init, loadYamlValue(tmpFile));
+    assert(conf.mcpServers.length == 2,
+            "two servers must bind, got " ~ conf.mcpServers.length.to!string);
+    auto full = conf.mcpServers["github"];
+    assert(full.command == "npx", "command mismatch: " ~ full.command);
+    assert(full.args == ["-y", "@modelcontextprotocol/server-github"],
+            "args mismatch: " ~ full.args.to!string);
+    assert(full.env == ["GITHUB_TOKEN": "abc"], "env mismatch");
+    assert(full.cwd == "/tmp/work", "cwd mismatch: " ~ full.cwd);
+    assert(full.tags == ["mcp"], "tags mismatch: " ~ full.tags.to!string);
+    assert(!full.enabled, "explicit enabled: false must bind");
+    assert(full.timeout == 80.seconds, "timeout mismatch: " ~ full.timeout.to!string);
+
+    auto minimal = conf.mcpServers["minimal"];
+    assert(minimal.enabled, "enabled must default to true");
+    assert(minimal.timeout == 60.seconds,
+            "timeout must default to 60 seconds, got " ~ minimal.timeout.to!string);
+    assert(minimal.args.empty && minimal.env.empty && minimal.cwd.empty
+            && minimal.tags.empty, "absent fields must keep their empty defaults");
+}
+
+@(
+        "sanitizeMcpServers drops invalid server keys and empty commands and normalises a non-positive timeout") unittest {
+    LlmConfig conf;
+    conf.mcpServers["Bad Key"] = McpServerConfig(command: "cmd");
+    conf.mcpServers["has__dunder"] = McpServerConfig(command: "cmd");
+    conf.mcpServers["no_command"] = McpServerConfig();
+    conf.mcpServers["zero_timeout"] = McpServerConfig(command: "cmd", timeout: Duration.zero);
+    conf.mcpServers["negative_timeout"] = McpServerConfig(command: "cmd", timeout: seconds(-5));
+    conf.mcpServers["ok"] = McpServerConfig(command: "cmd", timeout: msecs(500));
+    conf.mcpServers["disabled"] = McpServerConfig(command: "cmd", enabled: false);
+
+    auto dropped = sanitizeMcpServers(conf, true);
+    dropped.sort();
+    assert(dropped == ["Bad Key", "has__dunder", "no_command"],
+            "dropped keys mismatch: " ~ dropped.to!string);
+
+    assert(conf.mcpServers.length == 4, "only the valid entries must remain");
+    assert(conf.mcpServers["zero_timeout"].timeout == 60.seconds,
+            "a zero timeout must normalise to 60 seconds");
+    assert(conf.mcpServers["negative_timeout"].timeout == 60.seconds,
+            "a negative timeout must normalise to 60 seconds");
+    assert(conf.mcpServers["ok"].timeout == msecs(500), "a positive timeout must be kept");
+    assert(!conf.mcpServers["disabled"].enabled, "an enabled: false entry must be kept");
+}
+
+@("stripMcpServers removes the mcpServers block and returns the removed server keys") unittest {
+    auto layer = parseJSON(
+            `{"mcpServers": {"b": {"command": "x"}, "a": {"command": "y"}}, "other": 42}`);
+    auto removed = stripMcpServers(layer);
+    removed.sort();
+    assert(removed == ["a", "b"], "removed keys mismatch: " ~ removed.to!string);
+    assert("mcpServers" !in layer, "the block must be removed");
+    assert(layer["other"].integer == 42, "other keys must be untouched");
+
+    auto withoutBlock = parseJSON(`{"other": 1}`);
+    assert(stripMcpServers(withoutBlock).length == 0, "an absent block must return no keys");
+    assert(withoutBlock["other"].integer == 1);
+
+    JSONValue nonObject = JSONValue(7);
+    assert(stripMcpServers(nonObject).length == 0, "a non-object layer is a no-op");
+
+    auto listBlock = parseJSON(`{"mcpServers": [1, 2], "other": 3}`);
+    assert(stripMcpServers(listBlock).length == 0, "a non-object block yields no keys");
+    assert("mcpServers" !in listBlock, "a non-object block must still be removed");
+    assert(listBlock["other"].integer == 3);
+}
+
+@("a CWD overlay with workarea != CWD loses mcpServers without trustedConfig and keeps it with it") unittest {
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("mcpServers_trust_gate");
+    scope (exit)
+        tmpDir.cleanup;
+
+    string yaml = `codeModels:
+  - modelName: test
+    display: test42
+    server:
+      url: http://localhost:8080
+mcpServers:
+  overlay_srv:
+    command: npx
+`;
+    tmpDir.createFile(".llmfun.yaml", yaml);
+
+    // CWD overlay, workarea elsewhere, untrusted: the block is dropped.
+    auto conf = readConfigInternal(Path.init, silent: true, noCwdConfig: false, trustedConfig: false,
+            userCliWorkArea: tmpDir.workArea ~ "other", cwd: tmpDir.workArea,
+            systemConfigPath: Path.init);
+    assert(!conf.codeModels.empty, "the overlay itself must load");
+    assert(conf.mcpServers.length == 0, "untrusted CWD overlay must not contribute mcpServers");
+
+    // Same overlay with --trusted-config: the block is kept.
+    auto trusted = readConfigInternal(Path.init, silent: true, noCwdConfig: false, trustedConfig: true,
+            userCliWorkArea: tmpDir.workArea ~ "other", cwd: tmpDir.workArea,
+            systemConfigPath: Path.init);
+    assert(trusted.mcpServers.length == 1 && "overlay_srv" in trusted.mcpServers,
+            "trusted CWD overlay must keep mcpServers");
+
+    // An explicit --config path is trusted even without --trusted-config.
+    auto explicitFile = tmpDir.createFile("explicit.yaml", yaml);
+    auto explicitConf = readConfigInternal(explicitFile, silent: true, noCwdConfig: true, trustedConfig: false,
+            userCliWorkArea: Path.init, cwd: Path.init, systemConfigPath: Path.init);
+    assert(explicitConf.mcpServers.length == 1 && "overlay_srv" in explicitConf.mcpServers,
+            "an explicit --config path must be trusted");
+}
+
+@("a layer-1 base config mcpServers block is honoured and survives an untrusted CWD overlay") unittest {
+    import llm.test_util : testArea;
+
+    auto tmpDir = testArea("mcpServers_layer1_trust");
+    scope (exit)
+        tmpDir.cleanup;
+
+    string baseYaml = `codeModels:
+  - modelName: test
+    display: test42
+    server:
+      url: http://localhost:8080
+mcpServers:
+  base_srv:
+    command: npx
+`;
+    auto baseFile = tmpDir.createFile("base.yaml", baseYaml);
+    tmpDir.createFile(".llmfun.yaml", `mcpServers:
+  overlay_srv:
+    command: npx
+`);
+
+    auto conf = readConfigInternal(Path.init, silent: true, noCwdConfig: false, trustedConfig: false,
+            userCliWorkArea: tmpDir.workArea ~ "other", cwd: tmpDir.workArea,
+            systemConfigPath: baseFile);
+    assert(conf.mcpServers.length == 1, "only the base config entry must remain");
+    assert("base_srv" in conf.mcpServers, "the layer-1 mcpServers block must be honoured");
+    assert("overlay_srv" !in conf.mcpServers, "the untrusted overlay mcpServers must be stripped");
 }

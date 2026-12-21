@@ -9,6 +9,7 @@ An interactive AI agent with tool calling, RAG (Retrieval-Augmented Generation),
 - [Global CLI Parameters](#global-cli-parameters)
 - [Slash Commands](#slash-commands)
 - [Chat Sessions](#chat-sessions)
+- [MCP Client](#mcp-client)
 - [Configuration](#configuration)
 - [Configuration Directory Structure](#configuration-directory-structure)
 - [Security & Configuration](#security--configuration)
@@ -511,6 +512,32 @@ The agent persists chat history as sessions — one JSON file per session under 
 
 See `doc/sessions.md` for the full design and the `SessionStore` API.
 
+## MCP Client
+
+llmfun can also act as an MCP client: each enabled `mcpServers` entry is
+connected over stdio at startup, its tools are registered under
+server-namespaced names (`<serverKey>__<remoteToolName>`) and a model tool call
+is routed to the owning server as a JSON-RPC `tools/call`.
+
+```yaml
+mcpServers:
+  github:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env: { GITHUB_TOKEN: "..." }
+    tags: [mcp]
+    enabled: true
+    timeout: "60 seconds"
+```
+
+`mcpServers` is honoured from trusted config layers only (the base config and
+an explicit `--config` path; the CWD `.llmfun.yaml` overlay needs
+`--trusted-config`). An MCP server is a user-configured program running with the
+user's privileges - it is not sandboxed.
+
+See `doc/mcp_client.md` for the fields, name policy, timeouts and caps, the
+connection lifecycle and shutdown, and the limits.
+
 ## Configuration
 
 llmfun is configured via a YAML configuration file specified with `--config <path>` or the `LLMFUN_SYSTEM_CONFIG` environment variable. See `config/example.yaml` for a complete reference of all available options.
@@ -579,6 +606,7 @@ telemetry:
 | `ragPrimary` | object | `llmfun/data/rag.sqlite3` | Primary RAG database (read/write) |
 | `ragSecondary` | object | `{}` | Additional read-only RAG databases |
 | `toolBroker` | object | disabled | Tool visibility groups and on-demand activation (see below) |
+| `mcpServers` | object | `{}` | MCP servers to connect to over stdio (see MCP Client) |
 | `toolLimits` | object | defaults | Tool execution limits (see below) |
 | `agentsMd` | object | auto / 20 KB / ragIndex on | Adaptive AGENTS.md handling (see `doc/agents_md.md`) |
 | `tui` | object | no | TUI options; `maxWidth` caps rendered width in columns (0 = unlimited, default); `fonts` sets the GUI font chain (see TUI Configuration) |

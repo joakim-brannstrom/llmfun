@@ -1182,8 +1182,8 @@ unittest {
     auto reg0 = getFunctions();
     auto agent = new Agent("integration", llmConf, null, null, null, llmConf.toolFilter.to());
 
-    // The registry is a global, append-only map shared by the whole test
-    // binary; other threads may append between the ctor's internal pool
+    // The registry is a global map shared by the whole test binary; other
+    // threads may add or remove entries between the ctor's internal pool
     // snapshot and this re-read. Only assert when the registry was static
     // during that window - otherwise skip (the wiring invariant is still
     // checked on every static run, and growth-tolerant runs keep checking
@@ -1974,7 +1974,7 @@ unittest {
             "the rebuilt tools array carries the seeded tool");
 }
 
-@("An MCP tool registered at runtime enters the pool at the connect change point, the discovery description includes its tag after the recompose, and activation makes it visible")
+@("An MCP tool registered at runtime enters the pool at the registry change point, the discovery description includes its tag after the recompose, and activation makes it visible")
 unittest {
     import std.algorithm : canFind, filter;
     import std.array : array;
@@ -2005,20 +2005,20 @@ unittest {
             "not registered yet — the ctor pools the registry as it is");
 
     // Runtime registration (the MCP client would call this when a server
-    // connects), then the connect change point: the pool is recomputed from
+    // connects), then the registry change point: the pool is recomputed from
     // the live registry and the array + discovery description rebuilt through
-    // toolCtx.rebuildTools (the MCP connect hook). The tag vocabulary is config-side and read
+    // toolCtx.rebuildTools (the registry change hook). The tag vocabulary is config-side and read
     // at rebuild time; it is preset before construction, so the recomposed
     // description carries the tag - if the hook did not recompose, the raw
     // selectTools output would carry the bare UDA text and the tag would
     // vanish.
     registerMcpTool("mcp_ext_t12_e2e", "ext tool for the e2e recompose test",
             [], (ctx, args) => ExecuteFuncResult("ok", true), [tag]);
-    agent.onMcpServerConnected();
+    agent.onToolRegistryChanged();
 
     assert(agent.toolCtx.pool.canFind!(f => f.name == "mcp_ext_t12_e2e" && f.tags == [
         tag
-    ]), "the connect hook must recompute the pool from the live registry");
+    ]), "the registry change hook must recompute the pool from the live registry");
     assert(!agent.tools.canFind!(e => e["function"]["name"].str == "mcp_ext_t12_e2e"),
             "a tagged tool is hidden until activation");
 
@@ -2035,7 +2035,7 @@ unittest {
             "the MCP tool becomes visible after its tag is activated");
 }
 
-@("Kill switch off: the MCP connect hook rebuilds the pre-broker tools array, so an MCP tool becomes visible without activation")
+@("Kill switch off: the registry change hook rebuilds the pre-broker tools array, so an MCP tool becomes visible without activation")
 unittest {
     import std.algorithm : canFind;
     import std.file : write;
@@ -2061,7 +2061,7 @@ unittest {
 
     registerMcpTool("mcp_ext_t12_legacy", "ext tool, kill switch off", [],
             (ctx, args) => ExecuteFuncResult("ok", true), [tag]);
-    agent.onMcpServerConnected();
+    agent.onToolRegistryChanged();
 
     assert(agent.tools.canFind!(e => e["function"]["name"].str == "mcp_ext_t12_legacy"),
             "the kill-switch path emits registry ∩ toolFilter regardless of tags");

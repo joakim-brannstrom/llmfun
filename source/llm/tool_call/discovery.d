@@ -30,7 +30,7 @@ import std.json : JSONValue;
 import llm.config : ToolBrokerConfig;
 import llm.tool_call : RegisterLlmFunctions, Context, ExecuteFuncResult, Function,
     RegFunction, RegParam, ParamDescription, ParamOptional, baseContextToSpecific;
-import llm.tool_call.broker : BrokerState, activateTag, inGroup, toolDescription;
+import llm.tool_call.broker : BrokerState, activateTag, inGroup;
 import llm.metric.monitor : MetricMonitor, brokerEvent;
 import llm.utility : toSnakeCase;
 

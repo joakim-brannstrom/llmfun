@@ -2,6 +2,8 @@
 
 llmfun implements an MCP (Model Context Protocol) server that exposes its tool system over JSON-RPC 2.0 via stdio. This allows MCP-compatible clients (Claude Desktop, Cursor, Continue, etc.) to use llmfun's tools.
 
+For the opposite direction - llmfun as an MCP client connecting to servers configured under `mcpServers` - see `doc/mcp_client.md`.
+
 ## Overview
 
 The MCP server bridges MCP's JSON-RPC protocol to llmfun's existing `@Function`/`RegisterLlmFunctions` tool infrastructure. It reuses `descAllFunctions()` for tool discovery and `executeFunc()` for tool execution, with `ReFilter` for tool visibility control.

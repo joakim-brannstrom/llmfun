@@ -27,9 +27,9 @@ import std.conv : text;
 import std.json : JSONValue;
 import std.string : toLower;
 
-import llm.tool_call : RegisterLlmFunctions, Context, ExecuteFuncResult,
-    Function, RegFunction, RegParam, ParamDescription, baseContextToSpecific;
-import llm.tool_call.broker : BrokerState, activateTool, toolDescription;
+import llm.tool_call : RegisterLlmFunctions, Context, ExecuteFuncResult, Function,
+    RegFunction, RegParam, ParamDescription, baseContextToSpecific, toolDescription;
+import llm.tool_call.broker : BrokerState, activateTool;
 import llm.metric.monitor : MetricMonitor, brokerEvent;
 
 mixin RegisterLlmFunctions!();

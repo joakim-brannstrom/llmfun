@@ -156,8 +156,8 @@ version (unittest) {
             clearStopAgent();
 
         // The entry runs its shell host on a TaskPool sized by the shared
-        // constant; the same pool carries the entry's other owners.
-        auto pool = new TaskPool(runtimePoolSize);
+        // runtime pool capacity; the same pool carries the entry's other owners.
+        auto pool = new TaskPool(runtimePoolSize());
         pool.isDaemon = true;
         auto sys = makeSystem(pool);
         scope (exit) {
@@ -211,7 +211,7 @@ version (unittest) {
         scope (exit)
             clearStopAgent();
 
-        auto pool = new TaskPool(runtimePoolSize);
+        auto pool = new TaskPool(runtimePoolSize());
         pool.isDaemon = true;
         auto sys = makeSystem(pool);
         scope (exit) {
@@ -624,7 +624,7 @@ version (unittest) {
         scope (exit)
             clearStopAgent();
 
-        auto pool = new TaskPool(runtimePoolSize);
+        auto pool = new TaskPool(runtimePoolSize());
         pool.isDaemon = true;
         auto sys = makeSystem(pool);
         scope (exit) {
