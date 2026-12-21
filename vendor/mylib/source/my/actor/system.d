@@ -57,6 +57,10 @@ struct System {
         DetachedExecutor[] detached;
         // Guards `detached`; actors may spawn from any pool worker.
         Mutex detachedMtx;
+        // Per-System named registry (name -> weak address). Guards only the
+        // map access, never a send while holding the lock.
+        WeakAddress[string] named_;
+        Mutex namedMtx;
     }
 
     @disable this(this);
@@ -73,6 +77,7 @@ struct System {
         this.pool = pool;
         this.ownsPool = ownsPool;
         this.detachedMtx = new Mutex;
+        this.namedMtx = new Mutex;
         this.bg = Backend(new Scheduler(conf.scheduler, pool));
 
         this.running = true;
@@ -110,6 +115,34 @@ struct System {
         pool = null;
 
         running = false;
+    }
+
+    /// Register addr under key. Throws on an empty or duplicate key (message
+    /// names the key).
+    void register(string key, WeakAddress addr) @safe {
+        if (key.length == 0)
+            throw new Exception("named registry key must not be empty");
+        synchronized (namedMtx) {
+            if (key in named_)
+                throw new Exception("named registry key '" ~ key ~ "' is already registered");
+            named_[key] = addr;
+        }
+    }
+
+    /// The address registered under key, or an empty WeakAddress when absent.
+    WeakAddress lookup(string key) @safe {
+        synchronized (namedMtx) {
+            if (auto found = key in named_)
+                return *found;
+            return WeakAddress.init;
+        }
+    }
+
+    /// Remove the entry for key. An absent key is a no-op.
+    void unregister(string key) @safe {
+        synchronized (namedMtx) {
+            named_.remove(key);
+        }
     }
 
     /// spawn a plain-class actor; the ctor runs first (on the calling thread),
@@ -871,6 +904,80 @@ unittest {
         Thread.sleep(5.dur!"msecs");
     }
     assert(atomicLoad(down2), "hook-less sendExit(userShutdown) must stop the actor");
+    sys.shutdown;
+}
+
+@(
+        "System named registry: register, lookup, unregister, duplicate and empty keys, per-System isolation")
+unittest {
+    auto sys1 = makeSystem;
+    auto sys2 = makeSystem;
+    scope (exit) {
+        sys1.shutdown;
+        sys2.shutdown;
+    }
+
+    auto a = makeAddress();
+    auto b = makeAddress();
+
+    assert(sys1.lookup("missing").empty, "absent lookup returns an empty address");
+    sys1.unregister("missing"); // absent unregister is a no-op
+
+    sys1.register("primary", a.weakRef);
+    auto found = sys1.lookup("primary");
+    assert(!found.empty, "registered address is found");
+    assert(found.toHash == a.weakRef.toHash, "lookup returns the registered target");
+    assert(sys2.lookup("primary").empty, "two Systems do not share registry entries");
+
+    sys2.register("primary", b.weakRef);
+    assert(sys2.lookup("primary").toHash == b.weakRef.toHash);
+    assert(sys1.lookup("primary").toHash == a.weakRef.toHash);
+
+    auto dupThrew = false;
+    try {
+        sys1.register("primary", b.weakRef);
+    } catch (Exception e) {
+        dupThrew = true;
+        assert(e.msg == "named registry key 'primary' is already registered", e.msg);
+    }
+    assert(dupThrew, "duplicate key must throw naming the key");
+
+    auto emptyThrew = false;
+    try {
+        sys1.register("", a.weakRef);
+    } catch (Exception e) {
+        emptyThrew = true;
+        assert(e.msg == "named registry key must not be empty", e.msg);
+    }
+    assert(emptyThrew, "empty key must throw");
+
+    sys1.unregister("primary");
+    assert(sys1.lookup("primary").empty, "unregister removes the entry");
+    assert(!sys2.lookup("primary").empty, "unregister only touches its own System");
+}
+
+@(
+        "WeakAddress.isAlive: true for a live actor, false for an empty address and after the target closed")
+unittest {
+    import std.datetime.stopwatch : StopWatch, AutoStart;
+
+    static class LivenessProbe {
+        void ping() {
+        }
+    }
+
+    auto sys = makeSystem;
+    auto addr = sys.spawn!LivenessProbe();
+
+    assert(addr.weakRef.isAlive, "a spawned actor is alive");
+    assert(!WeakAddress.init.isAlive, "an empty address is not alive");
+
+    sendExit(addr, ExitReason.kill);
+
+    auto sw = StopWatch(AutoStart.yes);
+    while (addr.weakRef.isAlive && sw.peek < 3.dur!"seconds")
+        Thread.sleep(1.dur!"msecs");
+    assert(!addr.weakRef.isAlive, "a closed address is not alive");
     sys.shutdown;
 }
 

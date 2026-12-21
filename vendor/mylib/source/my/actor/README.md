@@ -257,6 +257,28 @@ Optional class methods, called by the shell — they are never message targets.
 - An actor with no message methods self-terminates after `onSpawn`
   (empty behavior) — a one-shot task actor.
 
+## Named registry and address liveness
+
+`System` carries a per-System registry from a string key to a `WeakAddress`
+for keys that outlive the spawn call:
+
+```d
+sys.register("writer", writer.weakRef); // empty or duplicate key throws
+auto addr = sys.lookup("writer");       // WeakAddress.init when absent
+sys.unregister("writer");               // absent key is a no-op
+```
+
+`register` throws `named registry key must not be empty` for an empty key and
+`named registry key '<key>' is already registered` for a duplicate; the mutex
+is held only around the map access, never while a message is sent. Two
+Systems do not share entries.
+
+`WeakAddress.isAlive()` is an advisory liveness check: true while the target
+address is open (the actor has not shut down), false for an empty
+`WeakAddress` or a closed target. In package code, `addr.get.isOpen` is the
+same check on a `StrongAddress`. It is advisory only: a close between the
+check and a send is harmless, because a send to a closed address is a no-op.
+
 ## Bounded mailbox
 
 By default an actor's incoming queue is unbounded — sends never block and
