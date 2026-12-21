@@ -500,6 +500,13 @@ struct Address {
         synchronized (mtx)
             return MailboxSample(incoming.length, mailboxBound_, dropped_, open_);
     }
+
+    /// True while the address is open; false once shutdown()/forceShutdown closed it.
+    bool isOpen() @safe
+    in (mtx !is null) {
+        synchronized (mtx)
+            return open_;
+    }
 }
 
 struct WeakAddress {
@@ -531,6 +538,12 @@ struct WeakAddress {
         if (auto target = lock.get)
             return target.mailboxSample;
         return MailboxSample.init;
+    }
+
+    /// Advisory liveness: false for an empty address or a closed target.
+    bool isAlive() @safe {
+        auto target = lock.get;
+        return target !is null && target.isOpen();
     }
 
     void release() @safe nothrow @nogc {
@@ -619,4 +632,31 @@ template isTypedAddress(T) {
 
 StrongAddress makeAddress() @safe {
     return StrongAddress(new Address(new Mutex));
+}
+
+@("Address.isOpen and WeakAddress.isAlive follow the open/closed state")
+unittest {
+    WeakAddress empty;
+    assert(!empty.isAlive, "an empty address is never alive");
+
+    auto strong = makeAddress();
+    auto weak = strong.weakRef;
+    assert(!strong.get.isOpen, "a fresh address starts closed");
+    assert(!weak.isAlive, "a closed address is not alive");
+
+    strong.get.setOpen;
+    assert(strong.get.isOpen, "setOpen makes the address open");
+    assert(weak.isAlive, "an open address is alive");
+
+    strong.get.setClosed;
+    assert(!strong.get.isOpen, "setClosed closes the address");
+    assert(!weak.isAlive, "a closed address is not alive");
+
+    strong.get.setOpen;
+    strong.get.shutdown();
+    assert(!strong.get.isOpen, "shutdown closes the address");
+    assert(!weak.isAlive, "a shut-down address is not alive");
+
+    weak.release;
+    assert(!weak.isAlive, "a released weak address is not alive");
 }
