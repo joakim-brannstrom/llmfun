@@ -77,6 +77,15 @@
 # thread modes (the response-owned fold)
 - content lifetime differs by mode and which one is wanted is undecided: in maximal a settled batch's content folds away with its batch; in minimal the newest batch's content stays visible until the turn closes. The difference is one line in the shared visibility predicate, so either behavior is a one-line change - picking between them is a UX call, not a technical constraint.
 
+# mcp client
+- `notifications/tools/list_changed`: re-run `tools/list` and replace/add/remove the server's names, then announce (seams: `replaceFunction`/`removeFunction`, the owned name set, the announce call). See `doc/mcp_client.md`.
+- reconnect with backoff after a child exits (the tools are removed and announced, with no reconnect).
+- automatic broker group per server; per-tool tag override.
+- HTTP / streamable HTTP transport; MCP resources; prompts; sampling; roots; streaming of tool results; progress notifications; request cancellation.
+- magic-word substitution in `mcpServers` values (values are used verbatim).
+- registry-change notices for pipeline agents (`AgentExecutionPool` builds plain `Agent` objects; they keep their construction snapshot).
+- retries; a per-call timeout distinct from the server `timeout`.
+
 # accepted limitations (decided, not todos)
 - The start-location preflight (`startLocation.filter`) is a startup gate and shallow only: it forbids starting at a root, never paths below it. "`.ssh` is off limits inside my workarea" stays a `toolLimits.filesystem` job.
 - `execute_command` is outside every path filter - neither `toolLimits.filesystem` nor `startLocation.filter` is a sandbox; real exclusion belongs in the container mount set.

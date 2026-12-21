@@ -51,6 +51,11 @@ struct RegFunction {
     RegParam[] params;
     ExecuteFuncResult function(Context, JSONValue) callback;
     string[] tags; // runtime tags, filled only by MCP registration
+    // Set = this exact value is emitted as the model-facing "parameters" object.
+    // Unset (JSONType.null_) = the flat RegParam path.
+    JSONValue parametersJson;
+    // Preferred over callback when non-null; receives the matched name and raw args.
+    ExecuteFuncResult function(Context, string name, JSONValue args) namedCallback;
 }
 
 struct FunctionCall {
@@ -58,12 +63,8 @@ struct FunctionCall {
     JSONValue args;
 }
 
-/// Snapshot of the registered functions (the registry read side):
-/// the slice header is copied under the registry mutation lock — a
-/// concurrent append can reallocate the array, and a reader racing it would
-/// tear the (ptr, len) header. The returned buffer itself needs no lock: the
-/// registry is append-only, so an existing buffer is never mutated and stays
-/// GC-alive. Inline acquire/release (no delegate literal) to stay @nogc.
+/// Snapshot of the registered functions. The returned array is a
+/// copy-on-write snapshot; safe to read without holding the registry lock.
 RegFunction[] getFunctions() @trusted nothrow @nogc {
     import llm.tool_call.registry_lock : registrySpinAcquire, registrySpinRelease;
 
@@ -73,16 +74,19 @@ RegFunction[] getFunctions() @trusted nothrow @nogc {
     return cast(RegFunction[]) registeredFunc;
 }
 
-/// Register a tool function. Program start calls this single threaded via
-/// the RegisterLlmFunctions mixin; the MCP runtime registration path
-/// may call it from other threads — the registry mutation is
-/// lock-serialized through withRegistryLock (llm/tool_call/registry_lock.d) —
-/// a spin lock, no module constructor (which would not run reliably for the
-/// dub test runner and sits inside the llm.tool_call import cycle).
-/// Append-only: a duplicate name warns and is ignored, first registration wins.
-void addFunction(RegFunction f) {
+/// Outcome of replaceFunction.
+enum ReplaceOutcome : ubyte {
+    replaced,
+    appended
+}
+
+/// Register a tool function. Duplicate names warn and are ignored, first
+/// registration wins. Thread-safe.
+/// Returns: true when the entry was appended, false when ignored as a duplicate.
+bool addFunction(RegFunction f) {
     import llm.tool_call.registry_lock : withRegistryLock;
 
+    bool added;
     withRegistryLock(() {
         if (registeredFunc.canFind!(fd => fd.name == f.name)) {
             logger.warningf("Duplicate tool function '%s' registered, ignoring", f.name);
@@ -94,8 +98,46 @@ void addFunction(RegFunction f) {
                 f.nameSnakeCase);
             return;
         }
-        registeredFunc ~= cast(shared) f;
+        registeredFunc = withEntryAppended(registeredFunc, f);
+        added = true;
     });
+    return added;
+}
+
+/// Remove the entry matching `name` first, then its nameSnakeCase; the first
+/// hit wins.
+/// Returns: true when an entry was removed, false (no-op) when absent.
+bool removeFunction(string name) {
+    import llm.tool_call.registry_lock : withRegistryLock;
+
+    bool removed;
+    withRegistryLock(() {
+        // The same string is also matched against an entry's nameSnakeCase.
+        auto idx = findFunctionIndex(name, name);
+        if (idx < 0)
+            return;
+        registeredFunc = withoutEntry(registeredFunc, cast(size_t) idx);
+        removed = true;
+    });
+    return removed;
+}
+
+/// Replace the entry matching f.name first, then f.nameSnakeCase, keeping its
+/// position; append when absent. Never warns about duplicates.
+ReplaceOutcome replaceFunction(RegFunction f) {
+    import llm.tool_call.registry_lock : withRegistryLock;
+
+    auto outcome = ReplaceOutcome.appended;
+    withRegistryLock(() {
+        auto idx = findFunctionIndex(f.name, f.nameSnakeCase);
+        if (idx >= 0) {
+            registeredFunc = withEntryReplaced(registeredFunc, cast(size_t) idx, f);
+            outcome = ReplaceOutcome.replaced;
+        } else {
+            registeredFunc = withEntryAppended(registeredFunc, f);
+        }
+    });
+    return outcome;
 }
 
 // Filter the JSON tool descriptions array using ReFilter. Only tools whose name matches the filter are returned.
@@ -108,7 +150,8 @@ JSONValue filterToolDescriptions(RegFunction[] funcs, ReFilter filter_) {
 private ExecuteFuncResult executeFunc(Context ctx, string name, JSONValue args) nothrow {
     try {
         foreach (func; getFunctions.filter!(a => a.nameSnakeCase == name)) {
-            auto rval = func.callback(ctx, args);
+            auto rval = func.namedCallback !is null ? func.namedCallback(ctx,
+                    name, args) : func.callback(ctx, args);
             logger.tracef("call %s with args %s -> %s", name, args, rval.msg);
             return rval;
         }
@@ -135,19 +178,21 @@ ExecuteFuncResult executeFunc(Context ctx, string name, JSONValue args, ReFilter
     return ExecuteFuncResult("error: tool '" ~ name ~ "' is not available to this agent", false);
 }
 
-// Returns: JSON following the OpenAI format
-JSONValue descAllFunctions(RegFunction[] funcs) @safe {
-    import std.algorithm : map, filter;
-    import std.array : array, empty;
+/// The single model-tool description emitter: one tools-array entry in the
+/// OpenAI shape ({"type":"function","function":{...}}). A set parametersJson
+/// is emitted verbatim as the "parameters" object (the copy shares its payload
+/// with the registered schema, so an emitted description must never be edited
+/// in place); unset (JSONType.null_) builds the flat RegParam shape.
+JSONValue toolDescription(const RegFunction f) @safe pure {
+    JSONValue jfunc;
+    jfunc["name"] = f.nameSnakeCase;
+    jfunc["description"] = f.desc;
 
-    JSONValue[] rval;
-    foreach (func; funcs) {
-        JSONValue jfunc;
-        jfunc["name"] = func.nameSnakeCase;
-        jfunc["description"] = func.desc;
-
+    if (f.parametersJson.type != JSONType.null_) {
+        jfunc["parameters"] = f.parametersJson;
+    } else {
         auto jparams = JSONValue.emptyObject;
-        foreach (p; func.params) {
+        foreach (p; f.params) {
             auto j = JSONValue.emptyObject;
             j["type"] = p.type;
             if (!p.itemsType.empty) {
@@ -163,16 +208,23 @@ JSONValue descAllFunctions(RegFunction[] funcs) @safe {
         jfunc["parameters"] = JSONValue.emptyObject;
         jfunc["parameters"]["type"] = "object";
         jfunc["parameters"]["properties"] = jparams;
-        jfunc["parameters"]["required"] = JSONValue(func.params
+        jfunc["parameters"]["required"] = JSONValue(f.params
                 .filter!(a => a.required)
                 .map!(a => a.name)
                 .array);
-
-        JSONValue jwrap;
-        jwrap["type"] = "function";
-        jwrap["function"] = jfunc;
-        rval ~= jwrap;
     }
+
+    JSONValue jwrap;
+    jwrap["type"] = "function";
+    jwrap["function"] = jfunc;
+    return jwrap;
+}
+
+// Returns: JSON following the OpenAI format
+JSONValue descAllFunctions(RegFunction[] funcs) @safe {
+    JSONValue[] rval;
+    foreach (func; funcs)
+        rval ~= toolDescription(func);
     return JSONValue(rval);
 }
 
@@ -367,3 +419,45 @@ RegParam[] toParams(FunctionParamT)() {
 private:
 
 shared(RegFunction[]) registeredFunc;
+
+/// Caller must hold the registry mutation lock (withRegistryLock).
+/// Index of the entry matching `name` first, then `snakeMatch` against
+/// nameSnakeCase; the first hit wins. An empty snakeMatch never matches.
+ptrdiff_t findFunctionIndex(string name, string snakeMatch) {
+    foreach (i, fd; registeredFunc)
+        if (fd.name == name)
+            return i;
+    if (!snakeMatch.empty)
+        foreach (i, fd; registeredFunc)
+            if (fd.nameSnakeCase == snakeMatch)
+                return i;
+    return -1;
+}
+
+// Copy-on-write publish helpers: each mutation builds a fresh array and
+// assigns registeredFunc; a published buffer is never written again, so
+// getFunctions snapshot readers stay lock-free.
+
+shared(RegFunction)[] withEntryAppended(shared(RegFunction)[] src, RegFunction f) {
+    auto copy = new RegFunction[src.length + 1];
+    copy[0 .. src.length] = cast(RegFunction[]) src;
+    copy[$ - 1] = f;
+    return cast(shared) copy;
+}
+
+shared(RegFunction)[] withEntryReplaced(shared(RegFunction)[] src, size_t idx, RegFunction f) {
+    assert(idx < src.length);
+    auto copy = new RegFunction[src.length];
+    copy[] = cast(RegFunction[]) src;
+    copy[idx] = f;
+    return cast(shared) copy;
+}
+
+shared(RegFunction)[] withoutEntry(shared(RegFunction)[] src, size_t idx) {
+    assert(src.length > 0);
+    assert(idx < src.length);
+    auto copy = new RegFunction[src.length - 1];
+    copy[0 .. idx] = cast(RegFunction[]) src[0 .. idx];
+    copy[idx .. $] = cast(RegFunction[]) src[idx + 1 .. $];
+    return cast(shared) copy;
+}

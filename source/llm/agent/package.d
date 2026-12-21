@@ -229,10 +229,10 @@ class Agent : IBasicAgent {
         rebuildModelTools();
     }
 
-    /// MCP connect change point: an MCP server has just registered its tools
-    /// into the global registry (llm.mcp_server.registration), so the pool is
-    /// recomputed from the live registry.
-    void onMcpServerConnected() {
+    /// Registry change point: the global tool registry changed (an MCP server
+    /// registered or removed its tools), so the pool is recomputed from the
+    /// live registry and the model-facing tools array is rebuilt.
+    void onToolRegistryChanged() {
         import llm.tool_call : descAllFunctions, filterToolDescriptions, getFunctions;
         import llm.tool_call.broker : filterRegFunctions;
 

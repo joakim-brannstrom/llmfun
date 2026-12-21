@@ -33,6 +33,7 @@ import llm.rag.dialogue_index : DialogueIndex;
 import llm.rag.dialogue_worker : CompletionGate, DiDrained;
 import llm.rag.reasoning_index : ReasoningIndex;
 import llm.summary_agent : SummaryAgent;
+import llm.tool_call.announcer : ToolRegistryAnnouncer;
 import llm.types : ProcessResult;
 import llm.ui.typed : ToolFlags, buildTypedTurns;
 import llm.ui.types : TuiPhase;
@@ -119,6 +120,8 @@ interface AgentLocalResources : AgentProjectionSource {
     void closeRunProjection(bool stopped);
     void publishNotice(string text);
     void afterRun();
+    /// Recompute the tool pool and the model-facing tools array from the live registry.
+    void onToolRegistryChanged();
     bool beginShutdownDrain(WeakAddress replyTo, CompletionGate gate);
     void releaseForShutdown();
 }
@@ -177,11 +180,15 @@ class StandardAgentLocalResources : AgentLocalResources {
         agent.chat.resetResponseIndex();
         agent.syncContextFromChat();
         agent.toolContext().broker.activated = null;
-        agent.onMcpServerConnected();
+        agent.onToolRegistryChanged();
         agent.seedBrokerFromChat();
         driver = new AgentRunDriver(agent);
         zeroRuntimeStats = false;
         resetRunFacts();
+    }
+
+    override void onToolRegistryChanged() {
+        agent.onToolRegistryChanged();
     }
 
     override void installProjection(AgentViewProjection projection) {
@@ -960,6 +967,9 @@ class AgentActor {
     }
 
     void onSpawn(ActorRef self) nothrow {
+        // Register before the agent is built: a notice queued during onSpawn
+        // is handled after it returns, when the agent exists.
+        notifyAnnouncer(self, "register");
         try
             handleSpawn(self);
         catch (Exception e)
@@ -969,6 +979,23 @@ class AgentActor {
     private void handleSpawn(ActorRef self) {
         captureSelf(self);
         start();
+    }
+
+    /// Send one announcer message ("register" / "unregister") for this actor.
+    /// The announcer is looked up on the System at call time: a missing System
+    /// or announcer is a quiet no-op, a failed lookup or send is logged and
+    /// never thrown.
+    private void notifyAnnouncer(ActorRef self, string method) nothrow {
+        try {
+            auto sys = self.homeSystem();
+            if (sys is null)
+                return;
+            auto announcer = sys.lookup(ToolRegistryAnnouncer.registryKey);
+            if (!announcer.empty)
+                dynSend(announcer, method, self.address());
+        } catch (Exception e)
+            logger.errorf("agent %s announcer %s failed: %s",
+                    bootstrap.agentId, method, e.msg).collectException;
     }
 
     void start() nothrow {
@@ -1074,6 +1101,22 @@ class AgentActor {
             sessions.block(bootstrap.initialSession, "fresh session activation failed: " ~ e.msg);
             return null;
         }
+    }
+
+    /// Tool-registry change notice from the System's `ToolRegistryAnnouncer`:
+    /// recompute the tool pool and the model-facing tools array from the live
+    /// registry. Harmless when no agent exists (not yet built or already gone): a no-op.
+    void toolRegistryChanged() nothrow {
+        if (localResources is null) {
+            logger.tracef("agent %s tool registry changed without local resources",
+                    bootstrap.agentId).collectException;
+            return;
+        }
+        try
+            localResources.onToolRegistryChanged();
+        catch (Exception e)
+            logger.errorf("agent %s tool registry change failed: %s",
+                    bootstrap.agentId, e.msg).collectException;
     }
 
     void attachView(AttachView command) nothrow {
@@ -1980,6 +2023,9 @@ class AgentActor {
     }
 
     private void handleExit(ExitMsg msg) {
+        // Tell the announcer this actor is gone before the resources are
+        // dropped, so the subscription never outlives the agent.
+        notifyAnnouncer(self, "unregister");
         if (shutdownController is null || shutdownController.state != AgentLifecycleState.stopped)
             telemetryOrCreate().recordAgentStopped(false);
         notifyPipelineAgentDied("agent terminated during pipeline control");

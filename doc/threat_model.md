@@ -178,6 +178,47 @@ narrows a per-call decision and this filter never consults it; see
   checks before content open, while workarea containment and root symlink
   validation remain mandatory independently of the optional filter.
 
+### 8. Configured MCP Servers
+
+**Description**: `mcpServers` entries start user-configured MCP server
+programs over stdio. The child runs at the user's privileges and inherits
+llmfun's environment plus the entry's `env`; no sandbox is claimed. The server's
+tool descriptions, input schemas and results are untrusted text passed to the
+model.
+
+**Attack Flow**:
+1. A cloned repository ships a `.llmfun.yaml` containing an `mcpServers` entry.
+2. On a run in that repository, the configured program would be started.
+3. The program runs with the user's privileges (and its output can steer the model).
+
+**Impact**: Arbitrary program execution at user privileges, or model steering
+through server-provided data.
+
+**Mitigations**:
+- **Trusted layers only**: `mcpServers` is honoured from the base config and an
+  explicit `--config` path only. The CWD `.llmfun.yaml` overlay contributes no
+  `mcpServers` unless `--trusted-config` is given (it is skipped entirely when
+  the workarea equals the CWD without the flag); otherwise its `mcpServers`
+  block is dropped before apply with a warning naming the file and the skipped
+  servers. Any future layer source not attributable to a trusted class must go
+  through the same strip helper (there is no such source). See
+  `doc/mcp_client.md`.
+- **No sandbox claim**: an MCP server is a user-configured program running with
+  the user's privileges - review entries and their `env` before enabling them.
+  `env` values are never logged.
+- **Data, not instructions**: server-provided descriptions and schemas are
+  passed through verbatim and never interpreted.
+- **Bounded input**: an inbound line over 4 MiB fails the connection; paging
+  stops at 10 pages / 256 tools; tool result text is capped at 1 MiB; the
+  shutdown budget is 2000 ms before the process-group kill; at most
+  `max(1, runtimePoolSize() / 2)` MCP waits are in flight.
+- **Minimal server surface**: server-to-client requests are answered with
+  JSON-RPC error `-32601`; the client declares no sampling or roots capability;
+  unknown notifications are ignored.
+- **Child cleanup**: the child runs in its own process group; it is killed and
+  reaped on connection failure and shutdown (a server that daemonises outside
+  the process group is not reached).
+
 ## Mitigations Summary
 
 | Mitigation | Description | Protects Against |
@@ -190,6 +231,7 @@ narrows a per-call decision and this filter never consults it; see
 | `toolLimits.filesystem` | Regex filter on workarea file-tool paths (see `doc/tool_broker.md`) | Accidental reads/writes outside the intended workarea scope |
 | `startLocation.filter` | Startup refusal when the workarea or dataDir root matches a forbidden-root regex list (see `doc/tool_broker.md`) | Running rooted in a location that should never have been opened |
 | Magic word scoping | Fixed magic-word set, values only; job words (`@{llmfun_src}`/`@{llmfun_dst}`) resolve only at converter invocation time | Option injection |
+| `mcpServers` trusted-layer gate | MCP servers load only from the base config and explicit `--config` layers; the CWD overlay drops `mcpServers` unless `--trusted-config` (see `doc/mcp_client.md`) | Configuration poisoning; arbitrary program execution |
 
 ## User Responsibilities
 
@@ -228,3 +270,4 @@ Options map keys are **tag names** (logical groups like `"security"`, `"network"
 - Implementation: `source/llm/config.d`, `source/llm/environment/`
 - Filesystem limits for file tools: `doc/tool_broker.md` (section 6)
 - Start-location preflight: `doc/tool_broker.md` (section 7)
+- MCP client (configured servers): `doc/mcp_client.md`

@@ -43,6 +43,7 @@ import llm.common.embedder : Embedder, createEmbedder;
 import llm.config : RagConfig;
 import llm.config;
 import llm.dragdrop : DropOwner, DropReport, DropWorker, makeDropWorkerConfig;
+import llm.mcp_client : spawnMcpClients, stopMcpClients;
 import llm.query;
 import llm.rag.auto_optimize : AutoOptimizeActor;
 import llm.rag.dialogue_index : DialogueIndex;
@@ -904,6 +905,10 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
         OperationalMetrics operationalMetrics_;
         version (unittest) bool skipStartSetupForTest;
 
+        // Client actors for the enabled mcpServers entries, spawned right
+        // after the config load and stopped at shutdown without a wait.
+        WeakAddress[] mcpClients_;
+
         // The typed exit state. exiting_ latches forever, so an actor exits once.
         bool exiting_;
         ExitReason exitReason_;
@@ -1111,6 +1116,9 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
             makeLocalSetupFileStructure(LlmConfig.init);
         app.llmConf = readConfig(uconf.config, false, uconf.noCwdConfig,
                 uconf.trustedConfig, app.conf_.workArea).userToLlmConfig(app.conf_);
+        // One client actor per enabled server; spawn does not wait for any
+        // handshake, so an unresponsive server never delays startup.
+        mcpClients_ = spawnMcpClients(*sys, app.llmConf);
         // The preflight sees the merged config, so `-w` is already folded in.
         auto startRefusal = checkStartLocation(app.llmConf);
         if (startRefusal.hasValue)
@@ -1695,6 +1703,14 @@ class AppAgentActor : DropOwner, ShutdownSupervisorHost {
             return;
         exiting_ = true;
         exitReason_ = reason;
+        // The MCP clients stop in parallel with the rest of the shutdown (no
+        // per-client wait; the System join at the entry is the wait), and the
+        // announcer gets its exit message before System.shutdown().
+        stopMcpClients(mcpClients_);
+        mcpClients_ = null;
+        import llm.app_agent.actor_entry : sendToolRegistryAnnouncerExit;
+
+        sendToolRegistryAnnouncerExit(sys);
         // The supervisor always exists; with no composed root it records the
         // unconfirmed owner closure and still drives the typed shutdown.
         prepareShutdownSupervisor();

@@ -21,6 +21,8 @@ import llm.agent.telemetry : AgentTelemetrySnapshot;
 import llm.types : ProcessResult;
 import llm.app_agent.actor_command_client : ActorAgentRequestPort,
     ActorCommandCallbacks, ActorCommandClient, AgentRequest, AgentRequestPort;
+import llm.app_agent.actor_entry : installMcpInFlightCap, ignoreSigpipe,
+    spawnToolRegistryAnnouncer;
 import llm.app_agent.runtime_config : runtimePoolSize;
 import llm.app_agent.session_port_adapter : SessionPortAdapter;
 import llm.app_agent.ui : ConsoleFormatter;
@@ -28,6 +30,7 @@ import llm.app_config : UserConfig, openRagOwner, userToLlmConfig;
 import llm.composition_services : BackendAdapters, CompositionServices;
 import llm.config : LlmConfig, inheritCentralUiProfile,
     makeDefaultFileStructure, makeLocalSetupFileStructure, readConfig;
+import llm.mcp_client : spawnMcpClients, stopMcpClients;
 import llm.session : SessionId, SessionMeta, SessionStore, isValidId;
 import llm.start_location : checkStartLocation;
 import llm.subsystem : deinitLlmfunLocalModel, initLlmfunLocalModel;
@@ -35,7 +38,7 @@ import llm.telemetry : sendSyslog;
 import llmfun_tui : TuiTurnState_Done, TuiTurnState_Running;
 import llm.ui.types : UiTurnData;
 import llm.ui.typed : ToolFlags, buildTypedTurns;
-import my.actor : makeSystem, scopedActor;
+import my.actor : ExitReason, WeakAddress, makeSystem, scopedActor, sendExit;
 import my.optional : hasValue, orElse;
 import my.path : Path;
 
@@ -312,11 +315,17 @@ private void writeConsoleLines(string[] stdoutLines, string[] stderrLines) {
 /// Production one-shot entry: same root/service/session initialization as the
 /// interactive actor entry, one actor run, then the owner-close barrier.
 int appMainOneShot(UserConfig uconf, UserConfig.AgentChatConfig conf) {
-    auto pool = new TaskPool(runtimePoolSize);
+    ignoreSigpipe();
+    auto pool = new TaskPool(runtimePoolSize());
     pool.isDaemon = true;
     auto sys = makeSystem(pool);
+    auto announcer = spawnToolRegistryAnnouncer(sys);
+    installMcpInFlightCap();
+    WeakAddress[] mcpClients;
     auto root = scopedActor;
     scope (exit) {
+        stopMcpClients(mcpClients);
+        sendExit(announcer, ExitReason.userShutdown);
         sys.shutdown();
         pool.finish(true);
     }
@@ -340,6 +349,7 @@ int appMainOneShot(UserConfig uconf, UserConfig.AgentChatConfig conf) {
             makeLocalSetupFileStructure(LlmConfig.init);
         auto config = readConfig(uconf.config, !conf.prompt.empty,
                 uconf.noCwdConfig, uconf.trustedConfig, conf.workArea).userToLlmConfig(conf);
+        mcpClients = spawnMcpClients(sys, config);
         // The preflight sees the merged config, so `-w` is already folded in.
         auto startRefusal = checkStartLocation(config);
         if (startRefusal.hasValue)

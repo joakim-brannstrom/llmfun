@@ -5,11 +5,11 @@ version (unittest) {
     import core.sync.condition : Condition;
     import core.sync.mutex : Mutex;
     import core.thread : Thread;
-    import core.time : Duration;
+    import core.time : Duration, MonoTime;
     import std.algorithm : canFind, filter, map;
     import std.traits : Parameters;
     import std.array : array;
-    import std.datetime : dur;
+    import std.datetime : Clock, dur;
     import std.json : JSONValue, parseJSON;
 
     import llm.agent;
@@ -711,6 +711,18 @@ version (unittest) {
         bool stopTriggered;
     }
 
+    private struct ControlledToolSnapshot {
+        string marker;
+        string[] poolNames;
+        string[] toolNames;
+    }
+
+    /// Receives the constructed test actor, so a test can call its message
+    /// methods directly after the actor has stopped.
+    private final class ActorCapture {
+        ControlledAgentActor actor;
+    }
+
     private final class ControlledAgentActor : AgentActor {
         private WeakAddress observer;
         private RunGate observedRunGate;
@@ -729,7 +741,8 @@ version (unittest) {
 
         this(AgentResourceFactory resources, AgentSessionPort sessions,
                 AgentBootstrap bootstrap, WeakAddress supervisor, bool deferStart = false,
-                PipelineControlReplyPort pipelineReplies = null, AgentTelemetry telemetry = null) {
+                PipelineControlReplyPort pipelineReplies = null,
+                AgentTelemetry telemetry = null, ActorCapture capture = null) {
             super(resources, sessions, bootstrap, supervisor, pipelineReplies, telemetry);
             observer = supervisor;
             observedFactory = cast(FixtureResourceFactory) resources;
@@ -737,6 +750,8 @@ version (unittest) {
             if (observedFactory !is null)
                 observedRunGate = observedFactory.runGate;
             this.deferStart = deferStart;
+            if (capture !is null)
+                capture.actor = this;
         }
 
         override void requestStop() nothrow {
@@ -767,6 +782,21 @@ version (unittest) {
 
         void startAfterMonitor() {
             start();
+        }
+
+        /// Report the agent's live tool pool and model-facing tool names from
+        /// the actor thread, ordered behind every earlier message.
+        void reportTools(string marker) {
+            ControlledToolSnapshot snapshot;
+            snapshot.marker = marker;
+            auto agent = observedFactory.controlledAgent;
+            if (agent !is null) {
+                foreach (f; agent.toolContext().pool)
+                    snapshot.poolNames ~= f.name;
+                foreach (t; agent.tools)
+                    snapshot.toolNames ~= t["function"]["name"].str;
+            }
+            sendTest(observer, "controlledToolSnapshot", snapshot);
         }
 
         void reportInitialState(string marker) {
@@ -974,6 +1004,24 @@ version (unittest) {
         return supervisor.receiveTimeout(timeout, (T received) {
             value = received;
         });
+    }
+
+    /// Wait until the actor behind `addr` has closed its address.
+    private bool waitForActorDeath(WeakAddress addr, Duration timeout = 5.dur!"seconds") {
+        auto deadline = MonoTime.currTime + timeout;
+        while (addr.isAlive() && MonoTime.currTime < deadline)
+            Thread.sleep(1.dur!"msecs");
+        return !addr.isAlive();
+    }
+
+    /// The announcer's subscriber count, read through a request so the read
+    /// orders behind every earlier send in the announcer's mailbox.
+    private size_t announcerSubscriberCount(WeakAddress announcer) {
+        size_t count;
+        auto scoped = scopedActor;
+        scoped.dynRequest(announcer, Clock.currTime + 5.dur!"seconds",
+                "subscriberCount").then((size_t value) { count = value; });
+        return count;
     }
 
     private void assertTerminalExecution(TurnTerminal actual,
@@ -4601,4 +4649,143 @@ version (unittest) {
     assert(terminal.execution.kind == ExecutionKind.processResult, terminal.execution.error);
     assert(decodeResumeBoundary(sessions.lastSavedMeta.extra).isOpen,
             "the advance commit repairs the failed turn-start marker");
+}
+
+@("announcer: the agent registers at spawn, an announce adds a runtime-registered tool to its pool and model-facing tools array, and exit unregisters it")
+@system unittest {
+    import llm.mcp_server.registration : registerMcpTool;
+    import llm.tool_call : ExecuteFuncResult, removeFunction;
+    import llm.tool_call.announcer : ToolRegistryAnnouncer;
+
+    enum toolName = "mcpc_t12_announced_tool";
+
+    auto area = testArea("agent_actor_announce");
+    auto sys = makeSystem();
+    scope (exit) {
+        removeFunction(toolName);
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto announcer = sys.spawn!ToolRegistryAnnouncer;
+    sys.register(ToolRegistryAnnouncer.registryKey, announcer.weakRef);
+
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "announce", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready), "the agent did not publish ready");
+    assert(announcerSubscriberCount(announcer.weakRef) == 1,
+            "spawn must register the actor with the System's announcer");
+
+    dynSend(address, "reportTools", "before");
+    ControlledToolSnapshot before;
+    assert(awaitValue(supervisor, before) && before.marker == "before");
+    assert(!before.poolNames.canFind(toolName),
+            "the tool must not be in the pool before it is registered");
+    assert(!before.toolNames.canFind(toolName),
+            "the tool must not be visible to the model before it is registered");
+
+    registerMcpTool(toolName, "runtime MCP tool announced by the announcer",
+            [], (ctx, args) => ExecuteFuncResult("ok", true), []);
+
+    dynSend(announcer, "announce");
+    // The announcer handles announce before this request replies, so the
+    // notice is queued on the actor before the snapshot request below.
+    assert(announcerSubscriberCount(announcer.weakRef) == 1,
+            "the subscriber must stay registered across an announce");
+
+    dynSend(address, "reportTools", "after");
+    ControlledToolSnapshot after;
+    assert(awaitValue(supervisor, after) && after.marker == "after");
+    assert(after.poolNames.canFind(toolName),
+            "the notice must recompute the pool from the live registry");
+    assert(after.toolNames.canFind(toolName),
+            "the notice must rebuild the model-facing tools array");
+
+    sendExit(address.weakRef, ExitReason.userShutdown);
+    assert(waitForActorDeath(address.weakRef), "the agent did not exit");
+    assert(announcerSubscriberCount(announcer.weakRef) == 0,
+            "exit must unregister the actor from the announcer");
+    dynSend(announcer, "announce");
+    assert(announcerSubscriberCount(announcer.weakRef) == 0,
+            "an announce after exit must not reach the exited agent");
+    assert(!address.weakRef.isAlive(), "the exited agent must stay stopped");
+}
+
+@(
+        "announcer: a System without an announcer spawns the agent normally and skips the registration quietly")
+@system unittest {
+    auto area = testArea("agent_actor_announce_missing");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    FixtureResourceFactory resources;
+    FixtureSessionPort sessions;
+    RunGate gate;
+    auto address = spawnControlActor(&sys, supervisor.address(),
+            area.workArea, "announce-missing", resources, sessions, gate);
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready), "a missing announcer must not fail the spawn");
+    assert(ready.state == AgentLifecycleState.waiting);
+    assert(address.weakRef.isAlive(), "the agent stays alive without an announcer");
+}
+
+@("announcer: a toolRegistryChanged notice is harmless before the agent exists and after exit")
+@system unittest {
+    import llm.tool_call.announcer : ToolRegistryAnnouncer;
+
+    auto area = testArea("agent_actor_announce_noop");
+    auto sys = makeSystem();
+    scope (exit) {
+        sys.shutdown();
+        area.cleanup();
+    }
+    auto supervisor = scopedActor;
+    auto announcer = sys.spawn!ToolRegistryAnnouncer;
+    sys.register(ToolRegistryAnnouncer.registryKey, announcer.weakRef);
+
+    auto construction = new ConstructionLog;
+    auto sessions = new FixtureSessionPort;
+    sessions.log = construction;
+    auto resources = new FixtureResourceFactory(&sys, makeRagFactory(new OwnerLog,
+            area.workArea), construction, supervisor.address(), area.workArea);
+    auto gate = new RunGate;
+    gate.releaseFirst();
+    resources.runGate = gate;
+
+    // Before the agent exists: the deferred actor has no localResources yet
+    // when the notice is dispatched; the actor must keep running and start.
+    auto capture = new ActorCapture;
+    auto address = sys.spawn!ControlledAgentActor(resources, sessions,
+            makeBootstrap("announce-noop"), supervisor.address(), /*deferStart*/ true,
+            null, null, capture);
+    ControlledSpawned spawned;
+    assert(awaitValue(supervisor, spawned) && spawned.armed);
+    dynSend(address, "toolRegistryChanged");
+    dynSend(address, "startAfterMonitor");
+    AgentBootstrapReady ready;
+    assert(awaitValue(supervisor, ready), "the actor must start after an early notice");
+    assert(ready.state == AgentLifecycleState.waiting);
+
+    // The handler is a no-op when no agent exists behind the actor either.
+    auto unstarted = new ControlledAgentActor(resources, sessions,
+            makeBootstrap("announce-noop"), supervisor.address());
+    unstarted.toolRegistryChanged();
+
+    // After exit the exit path dropped localResources: a direct handler call
+    // stays a no-op, and a notice sent to the closed address is dropped.
+    sendExit(address.weakRef, ExitReason.userShutdown);
+    assert(waitForActorDeath(address.weakRef), "the actor did not exit");
+    assert(capture.actor !is null, "the spawned actor instance must be captured");
+    capture.actor.toolRegistryChanged();
+    dynSend(address, "toolRegistryChanged");
+    dynSend(announcer, "announce");
+    Thread.sleep(20.dur!"msecs");
+    assert(!address.weakRef.isAlive(), "the exited actor must stay stopped");
 }

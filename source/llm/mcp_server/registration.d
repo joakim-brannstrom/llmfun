@@ -2,7 +2,7 @@
 /// the broker. It registers them into the global
 /// llm.tool_call registry at runtime, when a server connects - not at program
 /// start through the RegisterLlmFunctions mixin. Each configured MCP server
-/// carries optional config tags (UserConfig.Mcp.tags, llm/app_config.d); every
+/// carries optional config tags (mcpServers.<name>.tags, llm/config.d); every
 /// tool registered from that server inherits them as RUNTIME tags on its
 /// RegFunction.
 ///
@@ -35,15 +35,15 @@ import llm.tool_call : Context, ExecuteFuncResult, RegFunction, RegParam, addFun
 ///
 /// Params:
 ///   name =      the tool name as exposed to the model (unique across the
-///               registry; duplicates warn and are ignored - the registry is
-///               append-only).
+///               registry; duplicates warn and are ignored - the first
+///               registration wins).
 ///   desc =      the tool description composed into the model-facing tools
 ///               array.
 ///   params =    the tool's parameter schema (see toParams for the shape).
 ///   callback =  dispatches a tool call for this tool: receives the tool-call
 ///               JSON arguments and returns the tool result.
 ///   serverTags = runtime tags inherited from the MCP server's config
-///               (UserConfig.Mcp.tags); free-form - the known-tag enum check
+///               (mcpServers.<name>.tags); free-form - the known-tag enum check
 ///               does not apply to this runtime path. FALLBACK membership
 ///               source: a tag matching a configured group name puts the
 ///               tool in that group; an unmatched tag leaves the tool alwaysOn
