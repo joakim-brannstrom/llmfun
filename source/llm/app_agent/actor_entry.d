@@ -39,11 +39,12 @@ AgentInvocationShape agentInvocationShape(UserConfig.AgentChatConfig conf) @safe
 /// handshake; a completion without one proves nothing about the owner's
 /// resources, so its backend flag is not trusted and the entry fails. A missing
 /// completion leaves the owner possibly live, so its backend state is kept.
+/// The timeout only bounds one wait iteration: a timed-out wait is re-armed, so
+/// an interactive session stays alive until the root sends its typed completion.
 int awaitAgentDone(T)(ref T root, ref bool backendsFinalized, Duration timeout = 30.dur!"seconds") {
     int code = 0;
-    bool done;
-    while (!done) {
-        if (!root.receiveTimeout(timeout, (AgentDone ad) {
+    while (true) {
+        if (root.receiveTimeout(timeout, (AgentDone ad) {
                 code = ad.code;
                 if (ad.shutdown.shutdownId.length == 0) {
                     backendsFinalized = false;
@@ -63,13 +64,9 @@ int awaitAgentDone(T)(ref T root, ref bool backendsFinalized, Duration timeout =
                             code = 1;
                     }
                 }
-                done = true;
-            })) {
-            logger.error("actor entry did not receive typed AgentDone before completion timeout");
-            return 1;
-        }
+            }))
+            return code;
     }
-    return code;
 }
 
 /// The process backend is destroyed only when no execution owner can still use it.
@@ -249,14 +246,29 @@ unittest {
     assert(backendsFinalized, "the entry adopts the host's backend finalization");
 }
 
-@("a missing AgentDone times out as a failed entry instead of hanging")
+@("a timed-out wait re-arms until the typed AgentDone arrives")
 unittest {
+    import core.thread : Thread;
+
     auto supervisor = scopedActor;
     bool backendsFinalized;
+    auto target = supervisor.address;
 
-    assert(awaitAgentDone(supervisor, backendsFinalized, 5.dur!"msecs") == 1,
-            "absence of typed completion must produce a nonzero entry result");
-    assert(!backendsFinalized, "the owner may still be live, so its resources stay unfinalized");
+    auto sender = new Thread({
+        Thread.sleep(20.dur!"msecs");
+        ShutdownResult shutdown;
+        shutdown.shutdownId = "actor-entry-shutdown";
+        shutdown.cleanup = ShutdownCleanupKind.clean;
+        shutdown.backendFinalized = true;
+        dynSend(target, "agentDone", AgentDone(7, shutdown));
+    });
+    sender.start();
+    scope (exit)
+        sender.join();
+
+    assert(awaitAgentDone(supervisor, backendsFinalized, 2.dur!"msecs") == 7,
+            "a timed-out wait must re-arm until the typed completion arrives");
+    assert(backendsFinalized, "the entry adopts the root's backend finalization");
 }
 
 @("the process backend is deinitialized only when no owner may be live")
